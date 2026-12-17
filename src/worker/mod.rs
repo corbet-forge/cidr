@@ -54,6 +54,19 @@ pub struct BundleInfo {
     pub size: u64,
 }
 
+/// Resolved wrangler configuration for a worker program, without building a bundle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    /// Resolved worker name from wrangler.
+    pub name: String,
+    /// Flat configuration that would be written to `wrangler.json`.
+    pub flat: Value,
+    /// Routes declared in wrangler config; held by OpenTofu, not the release.
+    pub routes_declared: Vec<Value>,
+    /// Whether the resolved config has a `main` entry.
+    pub has_main: bool,
+}
+
 /// Contents of `release.json`. Field order is the serialized order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Release {
@@ -79,6 +92,41 @@ pub struct Release {
     pub routes_declared: Vec<Value>,
     /// Durable Object migrations.
     pub migrations: Vec<Value>,
+}
+
+struct ResolvedConfig {
+    output: Resolved,
+    raw: Value,
+    entry: Option<String>,
+}
+
+/// Resolve and flatten a worker program's wrangler configuration without a build or bundle.
+pub fn resolve(repo_root: &Path, program: &WorkerDecl) -> Result<Resolved> {
+    let dir = repo_root.join(&program.dir);
+    let tmp = tempfile::tempdir()?;
+    Ok(resolve_config(&dir, program, &tmp)?.output)
+}
+
+fn resolve_config(dir: &Path, program: &WorkerDecl, tmp: &TempDir) -> Result<ResolvedConfig> {
+    let raw = read_resolved_config(program, dir, tmp)?;
+    let entry = entry_from_resolved(&raw)?;
+    let flat = flatten(raw.clone(), entry.as_deref())?;
+    let routes = routes_declared(&raw);
+    let name = flat
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Refused("flat config has no worker name".to_owned()))?
+        .to_owned();
+    Ok(ResolvedConfig {
+        output: Resolved {
+            name,
+            flat,
+            routes_declared: routes,
+            has_main: entry.is_some(),
+        },
+        raw,
+        entry,
+    })
 }
 
 /// Build a worker release from the repository into `options.out`.
@@ -124,15 +172,23 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
 
     // Step 4: resolve configuration with wrangler's own reader.
     let tmp = tempfile::tempdir()?;
-    let resolved = read_resolved_config(&decl, &dir, &tmp)?;
-    let entry = entry_from_resolved(&resolved)?;
+    let ResolvedConfig {
+        output,
+        raw: resolved,
+        entry,
+    } = resolve_config(&dir, &decl, &tmp)?;
+    let Resolved {
+        name: worker_name,
+        flat,
+        routes_declared: routes,
+        has_main,
+    } = output;
     println!(
         "step 4/9: resolved {} with wrangler's config reader",
         decl.config
     );
 
     // Step 5: bundle with wrangler deploy --dry-run when there is a main.
-    let has_main = entry.is_some();
     let dry_out = tmp.path().join("worker");
     if let Some(entry_path) = &entry {
         let mut argv = decl.wrangler.clone();
@@ -187,8 +243,6 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
     // Step 6: flat wrangler.json and assets.
     let stage = tmp.path().join("stage");
     std::fs::create_dir_all(&stage)?;
-    let flat = flatten(resolved.clone(), entry.as_deref())?;
-    let routes = routes_declared(&resolved);
     if let Some(assets_dir) = assets_directory(&resolved)? {
         let source = {
             let path = Path::new(assets_dir);
@@ -226,11 +280,6 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
 
     // Step 8: release.json.
     let wrangler_version = read_wrangler_version(&decl, &dir)?;
-    let worker_name = flat
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::Refused("flat config has no worker name".to_owned()))?
-        .to_owned();
     let release = Release {
         schema: 1,
         kind: "worker".to_owned(),
