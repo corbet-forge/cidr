@@ -1,0 +1,33 @@
+//! `cidr` cuts immutable program releases from a repository and publishes
+//! them to a forge's generic package registry.
+
+pub mod decl;
+pub mod store;
+pub mod worker;
+
+/// Errors produced by the library.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A filesystem operation failed.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// JSON could not be parsed or serialized.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// A TOML document could not be parsed.
+    #[error("toml error: {0}")]
+    Toml(#[from] toml::de::Error),
+
+    /// A release was refused because the inputs are not safe to ship.
+    #[error("{0}")]
+    Refused(String),
+
+    /// A command or other build step failed.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// Convenience result type for the library.
+pub type Result<T> = std::result::Result<T, Error>;
