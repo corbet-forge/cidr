@@ -10,6 +10,9 @@ use tempfile::TempDir;
 use crate::decl::{self, WorkerDecl};
 use crate::{validate_commit, Error, Result};
 
+/// The file every release with assets carries at its root: the full commit it was built from.
+pub const RELEASE_MARKER: &str = "__release.txt";
+
 pub mod flatten;
 pub mod pack;
 
@@ -244,21 +247,38 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
     let stage = tmp.path().join("stage");
     std::fs::create_dir_all(&stage)?;
     if let Some(assets_dir) = assets_directory(&resolved)? {
-        let source = {
-            let path = Path::new(assets_dir);
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                dir.join(path)
-            }
-        };
+        // The assets directory must lie inside the repository: a release never carries files of the machine that builds it.
+        let path = Path::new(assets_dir);
+        if path.is_absolute() {
+            return Err(Error::Refused(format!(
+                "assets directory {assets_dir:?} is absolute: it must be inside the repository"
+            )));
+        }
+        let source = dir.join(path);
         if !source.is_dir() {
             return Err(Error::Failed(format!(
                 "assets directory {} does not exist",
                 source.display()
             )));
         }
+        let root = options.repo_root.canonicalize()?;
+        if !source.canonicalize()?.starts_with(&root) {
+            return Err(Error::Refused(format!(
+                "assets directory {} is outside the repository",
+                source.display()
+            )));
+        }
+        if source.join(RELEASE_MARKER).exists() {
+            return Err(Error::Refused(format!(
+                "the assets already contain {RELEASE_MARKER}: cidr writes it"
+            )));
+        }
         copy_dir_contents(&source, &stage.join("assets"))?;
+        // The release names itself: delivery reads this file through the new version to prove that version answers.
+        std::fs::write(
+            stage.join("assets").join(RELEASE_MARKER),
+            format!("{}\n", options.commit),
+        )?;
     }
     let wrangler_json = format!("{}\n", serde_json::to_string_pretty(&flat)?);
     std::fs::write(stage.join("wrangler.json"), wrangler_json)?;

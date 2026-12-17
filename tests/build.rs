@@ -248,6 +248,11 @@ fn build_end_to_end_with_fakes() {
     assert!(archive_files.contains_key("assets/nested/app.css"));
     assert!(!archive_files.contains_key("worker/README.md"));
     assert_eq!(
+        archive_files.get("assets/__release.txt").unwrap(),
+        format!("{commit}\n").as_bytes(),
+        "every release with assets names its commit"
+    );
+    assert_eq!(
         archive_files.get("assets/index.html").unwrap(),
         b"<h1>site</h1>\n"
     );
@@ -332,4 +337,28 @@ fn build_end_to_end_with_fakes() {
         .windows(2)
         .any(|pair| pair == ["--config", "wrangler.toml"]));
     assert!(args.contains(&"--outdir"));
+}
+
+#[test]
+fn assets_outside_the_repository_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let (fake_node, _) = fixture_repo(&root);
+    std::env::set_var("CIDR_NODE", &fake_node);
+    // The fixture's assets directory becomes a symlink to a directory outside the repository.
+    let site = root.join("apps/site");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "x").unwrap();
+    std::fs::remove_dir_all(site.join("public")).unwrap();
+    std::os::unix::fs::symlink(&outside, site.join("public")).unwrap();
+    let err = build(&BuildOptions {
+        repo_root: root.clone(),
+        program: "site".to_owned(),
+        commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        out: tmp.path().join("out"),
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("outside the repository"), "{err}");
 }
