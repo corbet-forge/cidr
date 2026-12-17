@@ -41,6 +41,8 @@ const COPY_KEYS: &[&str] = &[
     "logpush",
     "upload_source_maps",
     "keep_vars",
+    // Module rules: with `no_bundle`, they decide which extra files of `worker/` are uploaded as which module type.
+    "rules",
 ];
 
 /// Top-level keys that wrangler always fills with defaults (empty
@@ -55,10 +57,8 @@ pub const IGNORED_DEFAULT_KEYS: &[&str] = &[
     "definedEnvironments",
     "targetEnvironment",
     "legacy_env",
-    "rules",
     "build",
     "dev",
-    "site",
     "env",
     "account_id",
     "define",
@@ -73,7 +73,6 @@ pub const IGNORED_DEFAULT_KEYS: &[&str] = &[
     "preserve_file_names",
     "main",
     "pages_build_output_dir",
-    "compliance_region",
     "python_modules",
 ];
 
@@ -417,6 +416,28 @@ mod tests {
         resolved["false_value"] = json!(false);
         let flat = flatten(resolved, Some("src/index.js")).unwrap();
         assert_eq!(flat["name"], json!("site-prod"));
+    }
+
+    #[test]
+    fn copies_module_rules() {
+        let mut resolved = resolved_fixture();
+        let rules = json!([{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }]);
+        resolved["rules"] = rules.clone();
+        let flat = flatten(resolved, Some("src/index.js")).unwrap();
+        assert_eq!(flat["rules"], rules);
+    }
+
+    #[test]
+    fn refuses_workers_sites_and_compliance_region() {
+        for (key, value) in [
+            ("site", json!({ "bucket": "./public" })),
+            ("compliance_region", json!("fedramp_high")),
+        ] {
+            let mut resolved = resolved_fixture();
+            resolved[key] = value;
+            let err = flatten(resolved, Some("src/index.js")).unwrap_err();
+            assert!(err.to_string().contains(key), "{err}");
+        }
     }
 
     #[test]

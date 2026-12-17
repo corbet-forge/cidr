@@ -81,126 +81,59 @@ impl Store for MemoryStore {
 }
 
 /// Forgejo generic package registry backend.
+/// The forge's generic package registry, through cidf (one HTTP stack for every forge call).
 pub struct ForgejoStore {
-    base: String,
     owner: String,
-    token: String,
-    agent: ureq::Agent,
+    api: Box<dyn cidf::Api>,
 }
 
 impl ForgejoStore {
     /// Create a store for `{forge}/api/packages/{owner}/generic/...`.
     pub fn new(forge: &str, owner: &str, token: impl Into<String>) -> Result<Self> {
-        let base = forge.trim_end_matches('/').to_owned();
-        if base.is_empty() {
-            return Err(Error::Refused("forge URL must not be empty".to_owned()));
-        }
         if owner.is_empty() {
             return Err(Error::Refused("owner must not be empty".to_owned()));
         }
-        let config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(120)))
-            .build();
-        let agent = ureq::Agent::new_with_config(config);
+        let forge = cidf::Forge::new(cidf::Kind::Forgejo, forge.trim_end_matches('/'))
+            .map_err(|err| Error::Refused(format!("forge address: {err}")))?;
+        // A release may be larger than the client's default response cap; the size is the release's own.
+        let http = std::sync::Arc::new(
+            cidf::http::Client::new(
+                concat!("cidr/", env!("CARGO_PKG_VERSION")),
+                Duration::from_secs(300),
+            )
+            .with_limit(u64::MAX),
+        );
+        let api = cidf::connect(forge, http, Some(cidf::Token::new(token.into())));
         Ok(Self {
-            base,
             owner: owner.to_owned(),
-            token: token.into(),
-            agent,
+            api,
         })
     }
 
-    fn url(&self, package: &str, version: &str, file: &str) -> String {
-        format!(
-            "{}/api/packages/{}/generic/{}/{}/{}",
-            self.base,
-            encode_component(&self.owner),
-            encode_component(package),
-            encode_component(version),
-            encode_component(file)
-        )
-    }
-
-    fn transport_error(method: &str, url: &str, err: ureq::Error) -> Error {
-        Error::Failed(format!("{method} {url} failed: {err}"))
+    fn file(&self, package: &str, version: &str, file: &str) -> Result<cidf::PackageFile> {
+        cidf::PackageFile::new(self.owner.as_str(), package, version, file)
+            .map_err(|err| Error::Refused(format!("package file name: {err}")))
     }
 }
 
 impl Store for ForgejoStore {
     fn put(&self, package: &str, version: &str, file: &str, bytes: &[u8]) -> Result<Put> {
-        let url = self.url(package, version, file);
-        let response = self
-            .agent
-            .put(&url)
-            .header("Authorization", format!("token {}", self.token))
-            .header("Content-Type", "application/octet-stream")
-            .send(bytes)
-            .map_err(|err| Self::transport_error("PUT", &url, err))?;
-        match response.status().as_u16() {
-            200 | 201 => Ok(Put::Created),
-            409 => match self.get(package, version, file)? {
-                Some(existing) if existing == bytes => Ok(Put::Same),
-                Some(_) => Err(Error::Refused(format!(
-                    "package {package} version {version} file {file} already exists with different bytes"
-                ))),
-                None => Err(Error::Failed(format!(
-                    "PUT {url} returned 409 but the stored file could not be read"
-                ))),
-            },
-            status => {
-                let mut response = response;
-                let body = response.body_mut().read_to_string().unwrap_or_default();
-                Err(Error::Failed(format!(
-                    "PUT {url} failed with HTTP {status}: {}",
-                    body.trim()
-                )))
-            }
+        let target = self.file(package, version, file)?;
+        match self.api.package_put(&target, bytes) {
+            Ok(cidf::Put::Created) => Ok(Put::Created),
+            Ok(cidf::Put::Same) => Ok(Put::Same),
+            Err(err) => Err(Error::Failed(format!(
+                "storing {package}/{version}/{file}: {err}"
+            ))),
         }
     }
 
     fn get(&self, package: &str, version: &str, file: &str) -> Result<Option<Vec<u8>>> {
-        let url = self.url(package, version, file);
-        let mut response = self
-            .agent
-            .get(&url)
-            .header("Authorization", format!("token {}", self.token))
-            .call()
-            .map_err(|err| Self::transport_error("GET", &url, err))?;
-        match response.status().as_u16() {
-            200 => {
-                let mut body = response.into_body();
-                let bytes = body
-                    .with_config()
-                    .limit(u64::MAX)
-                    .read_to_vec()
-                    .map_err(|err| {
-                        Error::Failed(format!("GET {url} failed while reading body: {err}"))
-                    })?;
-                Ok(Some(bytes))
-            }
-            404 => Ok(None),
-            status => {
-                let body = response.body_mut().read_to_string().unwrap_or_default();
-                Err(Error::Failed(format!(
-                    "GET {url} failed with HTTP {status}: {}",
-                    body.trim()
-                )))
-            }
-        }
+        let target = self.file(package, version, file)?;
+        self.api
+            .package_get(&target)
+            .map_err(|err| Error::Failed(format!("reading {package}/{version}/{file}: {err}")))
     }
-}
-
-fn encode_component(text: &str) -> String {
-    let mut encoded = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 /// Publish the release in `out` to `store`.
@@ -396,18 +329,10 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_url_encoding_keeps_token_out_of_url() {
+    fn forgejo_store_refuses_unsafe_names_before_any_request() {
         let store =
             ForgejoStore::new("https://forge.example.com/", "owner", "secret-token").unwrap();
-        assert_eq!(
-            store.url("site", COMMIT, "bundle.tar.gz"),
-            format!(
-                "https://forge.example.com/api/packages/owner/generic/site/{COMMIT}/bundle.tar.gz"
-            )
-        );
-        assert!(!store
-            .url("site", COMMIT, "bundle.tar.gz")
-            .contains("secret-token"));
-        assert_eq!(encode_component("a b/c"), "a%20b%2Fc");
+        assert!(store.put("site", COMMIT, "../x", b"x").is_err());
+        assert!(store.get("si te", COMMIT, "bundle.tar.gz").is_err());
     }
 }
