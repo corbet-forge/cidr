@@ -31,3 +31,14 @@ pub enum Error {
 
 /// Convenience result type for the library.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Check that `commit` is a full 40-character hexadecimal commit id.
+pub fn validate_commit(commit: &str) -> Result<()> {
+    if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(Error::Refused(format!(
+            "commit must be 40 hex characters, got {commit:?}"
+        )))
+    }
+}

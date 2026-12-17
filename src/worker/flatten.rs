@@ -116,7 +116,8 @@ pub fn routes_declared(resolved: &Value) -> Vec<Value> {
     routes
 }
 
-fn entry_basename(entry: &str) -> Result<&str> {
+/// File name of a worker entry path.
+pub fn entry_basename(entry: &str) -> Result<&str> {
     let name = entry.rsplit(['/', '\\']).next().unwrap_or("");
     if name.is_empty() || name == "." || name == ".." {
         return Err(Error::Refused(format!(
