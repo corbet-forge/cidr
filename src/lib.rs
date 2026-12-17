@@ -5,6 +5,8 @@ pub mod decl;
 pub mod store;
 pub mod worker;
 
+pub use decl::{load, ProgramDecl, ReleaseDecl, WorkerDecl};
+
 /// Errors produced by the library.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
