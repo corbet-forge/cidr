@@ -144,6 +144,40 @@ impl Forge {
         http: Arc<dyn Http>,
         retry_delay: Duration,
     ) -> Result<Forge> {
+        if !plain_token(token) {
+            return Err(Error::Refused(
+                "the forge job token is not a plain token".into(),
+            ));
+        }
+        Forge::connect(
+            server,
+            repository,
+            Some(token),
+            read_token,
+            http,
+            retry_delay,
+        )
+    }
+
+    /// The forge as anybody reads it, with no credential at all: the build unit's view (it runs the repository's own code, so
+    /// it must never have held a secret).
+    pub fn anonymous(
+        server: &str,
+        repository: &str,
+        http: Arc<dyn Http>,
+        retry_delay: Duration,
+    ) -> Result<Forge> {
+        Forge::connect(server, repository, None, None, http, retry_delay)
+    }
+
+    fn connect(
+        server: &str,
+        repository: &str,
+        token: Option<&str>,
+        read_token: Option<&str>,
+        http: Arc<dyn Http>,
+        retry_delay: Duration,
+    ) -> Result<Forge> {
         let server = server.trim_end_matches('/');
         // The loopback form exists for the offline fixtures only.
         if !(server.starts_with("https://") || server.starts_with("http://127.0.0.1:")) {
@@ -154,13 +188,8 @@ impl Forge {
         let repo = RepoId::parse(repository).map_err(|_| {
             Error::Refused(format!("{repository:?} is not a repository (owner/name)"))
         })?;
-        if !plain_token(token) {
-            return Err(Error::Refused(
-                "the forge job token is not a plain token".into(),
-            ));
-        }
         let address = cidf::Forge::new(Kind::Forgejo, server)?;
-        let api = cidf::connect(address.clone(), http.clone(), Some(Token::new(token)));
+        let api = cidf::connect(address.clone(), http.clone(), token.map(Token::new));
         let reader = read_token
             .filter(|token| plain_token(token))
             .map(|token| cidf::connect(address.clone(), http.clone(), Some(Token::new(token))));

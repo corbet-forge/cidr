@@ -122,6 +122,11 @@ pub struct BinaryDecl {
     /// `cidr release publish` publishes these (the permit decides which are allowed).
     #[serde(default)]
     pub channels: Vec<String>,
+    /// The package files of the package channels (`crates`, `npm`, `pypi`, `aur`): which file the program's `build` leaves
+    /// is the package of which registry. `cidr release spool` (the build unit, no credential) copies them, with a manifest,
+    /// into the spool the publication unit reads; they are never taken from the forge release.
+    #[serde(default)]
+    pub packages: Vec<PackageDecl>,
     /// The Homebrew formula generated from the release record (`cidr release tap homebrew`).
     #[serde(default)]
     pub homebrew: Option<HomebrewDecl>,
@@ -131,6 +136,22 @@ pub struct BinaryDecl {
     /// The product name of a repository that declares several binary programs (set by the reader, never declared).
     #[serde(skip)]
     pub product: Option<String>,
+}
+
+/// One package a program's build leaves for a package channel.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageDecl {
+    /// `crates`, `npm`, `pypi` or `aur`.
+    pub registry: String,
+    /// The package's name on the registry.
+    pub name: String,
+    /// The file of the build's output that is the package (the `.crate`, the npm tarball, a wheel or an sdist; the AUR's
+    /// `PKGBUILD`), a plain asset name; `{version}` stands for the released version.
+    pub file: String,
+    /// For `aur` only: the file of the build's output that is the package's `.SRCINFO`.
+    #[serde(default)]
+    pub srcinfo: Option<String>,
 }
 
 /// What a Homebrew formula needs besides the release record. The assets must be bare executables (one file per

@@ -81,6 +81,7 @@ struct Rig {
     /// Whether the unit is started with `--from` (the default), and the account it is told built the spool.
     from: std::cell::Cell<bool>,
     build_owner: std::cell::Cell<u32>,
+    sha: String,
 }
 
 impl Rig {
@@ -96,6 +97,11 @@ impl Rig {
 
     /// A released `v1.2.0` of `o/r` on the fake forge: signed tag, on main, CI green, its release public with the record.
     fn with(table: &str, permit: &str, both_platforms: bool) -> Rig {
+        Rig::at(table, permit, both_platforms, SHA)
+    }
+
+    /// The same, for a release whose tag names `sha` (a commit of a real repository for the build unit's tests).
+    fn at(table: &str, permit: &str, both_platforms: bool, sha: &str) -> Rig {
         let fake = Fake::start();
         let krate = krate();
         let linux = b"linux-binary".to_vec();
@@ -119,7 +125,7 @@ impl Rig {
             repository: "o/r".into(),
             version: "1.2.0".into(),
             class: "minor".into(),
-            commit: SHA.into(),
+            commit: sha.into(),
             tag: TAG.into(),
             release_url: format!("{base}/o/r/releases/tag/{TAG}"),
             assets,
@@ -154,12 +160,13 @@ impl Rig {
                 format!("release-sums/{TAG}"),
                 vec![("success".into(), format!("sha256:{sums_digest}"))],
             );
-            s.tags.insert(TAG.into(), SHA.into());
+            s.tags.insert(TAG.into(), sha.into());
+            s.branches.insert("main".into(), sha.into());
             s.annotated.insert(
                 TAG.into(),
                 (TAG_OBJECT.into(), true, "signer / ABCDEF".into()),
             );
-            s.ancestors.insert(SHA.into());
+            s.ancestors.insert(sha.into());
             s.statuses
                 .insert("ci".into(), vec![("success".into(), String::new())]);
             s.repo_files
@@ -169,7 +176,7 @@ impl Rig {
             s.releases.push(support::StoredRelease {
                 id,
                 tag: TAG.into(),
-                target: SHA.into(),
+                target: sha.into(),
                 draft: false,
                 prerelease: false,
                 title: "1.2.0".into(),
@@ -213,7 +220,7 @@ impl Rig {
         }
         std::fs::write(spool.join("thing-1.2.0.crate"), &krate).unwrap();
         let manifest = format!(
-            r#"{{"schema":1,"repository":"o/r","program":"prog","version":"1.2.0","tag":"{TAG}","commit":"{SHA}","packages":[{{"registry":"crates","name":"thing","file":"thing-1.2.0.crate","sha256":"{}"}}]}}"#,
+            r#"{{"schema":1,"repository":"o/r","program":"prog","version":"1.2.0","tag":"{TAG}","commit":"{sha}","packages":[{{"registry":"crates","name":"thing","file":"thing-1.2.0.crate","sha256":"{}"}}]}}"#,
             sha256(&krate)
         );
         std::fs::write(spool.join("packages.json"), manifest).unwrap();
@@ -227,6 +234,7 @@ impl Rig {
             krate,
             from: std::cell::Cell::new(true),
             build_owner: std::cell::Cell::new(me()),
+            sha: sha.to_owned(),
         }
     }
 
@@ -235,7 +243,7 @@ impl Rig {
     }
 
     fn command(&self, extra: &[&str]) -> Command {
-        self.command_for(SHA, extra)
+        self.command_for(&self.sha, extra)
     }
 
     fn command_for(&self, commit: &str, extra: &[&str]) -> Command {
@@ -1088,4 +1096,256 @@ fn only_a_binary_channel_needs_the_release_sums_status() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("has no release-sums/v1.2.0 status"));
     rig.fake.with(|s| assert!(s.tap_files.is_empty()));
+}
+
+const SOURCE_TABLE: &str = r#"
+schema = 1
+
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog-linux-x86_64" }
+build = ["sh", "build.sh"]
+channels = ["crates"]
+packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate" }]
+"#;
+
+const BUILD_SH: &str = "printf linux > \"$CIDR_RELEASE_DIR/prog-linux-x86_64\"\ncp crate.bin \"$CIDR_RELEASE_DIR/thing-$CIDR_RELEASE_VERSION.crate\"\n";
+
+const PERMIT_CRATES: &str =
+    "schema = 1\n\n[[repository]]\nname = \"o/r\"\nchannels = [\"crates\"]\n";
+
+/// A real git repository holding the table, the version file and the build script; returns it and the commit.
+fn source_repository(table: &str, build_sh: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::fs::create_dir_all(path.join(".ci")).unwrap();
+    std::fs::write(path.join(".ci/release.toml"), table).unwrap();
+    std::fs::write(
+        path.join("Cargo.toml"),
+        "[package]\nname = \"thing\"\nversion = \"1.2.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(path.join("build.sh"), build_sh).unwrap();
+    std::fs::write(path.join("crate.bin"), krate()).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "release 1.2.0",
+    ]);
+    let sha = git(&["rev-parse", "HEAD"]);
+    (dir, sha)
+}
+
+impl Rig {
+    /// The build unit's command against this rig's forge and a source repository, writing the spool at `self.spool()`.
+    fn spool_command(&self, source: &std::path::Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cidr"));
+        command
+            .args(["release", "spool", "--forge", &self.fake.base()])
+            .args(["--repo", "o/r", "--tag", TAG, "--commit", &self.sha])
+            .args(["--signer", "signer", "--ci-wait", "0", "--source-url"])
+            .arg(format!("file://{}", source.display()))
+            .arg("--out")
+            .arg(self.spool())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        command
+    }
+}
+
+#[test]
+fn the_build_unit_writes_the_spool_the_publication_unit_reads_and_the_registry_gets_its_bytes() {
+    let (source, sha) = source_repository(SOURCE_TABLE, BUILD_SH);
+    let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &sha);
+    // The rig's own hand-made spool goes: the build unit starts from nothing.
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    let out = rig.spool_command(source.path()).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.trim(),
+        format!("thing-1.2.0.crate\t{}", sha256(&rig.krate))
+    );
+    // What it wrote: the package, then the manifest, in modes only the build account can change.
+    assert_eq!(
+        std::fs::read(rig.spool().join("thing-1.2.0.crate")).unwrap(),
+        rig.krate
+    );
+    let manifest = std::fs::read_to_string(rig.spool().join("packages.json")).unwrap();
+    assert!(
+        manifest.contains(&sha) && manifest.contains("\"tag\": \"v1.2.0\""),
+        "{manifest}"
+    );
+    for (path, bits) in [
+        (rig.spool(), 0o755),
+        (rig.spool().join("packages.json"), 0o644),
+        (rig.spool().join("thing-1.2.0.crate"), 0o644),
+    ] {
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            bits,
+            "{}",
+            path.display()
+        );
+    }
+    // The publication unit takes crates.io's bytes from it, and the release's own same-named asset stays unread.
+    let published = rig.ok(&[]);
+    assert!(
+        line_of(&published, "crates:thing").contains("\tcomplete\tpublished"),
+        "{published}"
+    );
+    rig.fake.with(|s| {
+        assert_eq!(
+            s.crates[&("thing".to_owned(), "1.2.0".to_owned())],
+            sha256(&rig.krate)
+        );
+    });
+}
+
+#[test]
+fn the_build_unit_refuses_what_it_must_not_build() {
+    let (source, sha) = source_repository(SOURCE_TABLE, BUILD_SH);
+    let fresh = || {
+        let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &sha);
+        std::fs::remove_dir_all(rig.spool()).unwrap();
+        rig
+    };
+    let refused = |rig: &Rig, command: &mut Command, message: &str| {
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{message}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(message), "{message}: {error}");
+        assert!(!rig.spool().join("packages.json").exists(), "{message}");
+    };
+    // A secret in the environment of the process that would run the repository's code.
+    let rig = fresh();
+    refused(
+        &rig,
+        rig.spool_command(source.path())
+            .env("CIDR_FORGE_TOKEN", "x"),
+        "must run without any forge token",
+    );
+    // A signature the forge does not verify: the gates run here too, with no credential.
+    let rig = fresh();
+    rig.fake
+        .with(|s| s.annotated.get_mut(TAG).unwrap().1 = false);
+    refused(
+        &rig,
+        &mut rig.spool_command(source.path()),
+        "does not verify the signature",
+    );
+    // A red CI.
+    let rig = fresh();
+    rig.fake
+        .with(|s| s.statuses.get_mut("ci").unwrap()[0].0 = "failure".into());
+    refused(&rig, &mut rig.spool_command(source.path()), "CI of");
+    // A spool directory that holds something already.
+    let rig = fresh();
+    std::fs::create_dir_all(rig.spool()).unwrap();
+    std::fs::write(rig.spool().join("old"), b"x").unwrap();
+    let out = rig.spool_command(source.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a build starts from nothing"));
+    // A source that does not hold the tagged commit.
+    let rig = fresh();
+    let other = tempfile::tempdir().unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .arg(other.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let out = rig.spool_command(other.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!rig.spool().join("packages.json").exists());
+    // A table that asks for a package channel and declares no package for it.
+    let table = SOURCE_TABLE.replace("packages = [{ registry = \"crates\", name = \"thing\", file = \"thing-{version}.crate\" }]\n", "");
+    let (bare, bare_sha) = source_repository(&table, BUILD_SH);
+    let rig = Rig::at(&table, PERMIT_CRATES, false, &bare_sha);
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    refused(
+        &rig,
+        &mut rig.spool_command(bare.path()),
+        "declares no package for it",
+    );
+    // A build that leaves no file of the declared package.
+    let (empty, empty_sha) = source_repository(
+        SOURCE_TABLE,
+        "printf linux > \"$CIDR_RELEASE_DIR/prog-linux-x86_64\"\n",
+    );
+    let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &empty_sha);
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    refused(
+        &rig,
+        &mut rig.spool_command(empty.path()),
+        "the build left no thing-1.2.0.crate",
+    );
+}
+
+#[test]
+fn the_build_unit_takes_the_gates_verdicts_from_an_https_forge_only() {
+    let (source, sha) = source_repository(SOURCE_TABLE, BUILD_SH);
+    let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &sha);
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    let command = rig.spool_command(source.path());
+    let args: Vec<String> = command
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let mut replaced = Command::new(env!("CARGO_BIN_EXE_cidr"));
+    let mut next = false;
+    for arg in args {
+        replaced.arg(if std::mem::take(&mut next) {
+            "http://forge.example".to_owned()
+        } else {
+            next = arg == "--forge";
+            arg
+        });
+    }
+    replaced
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    let out = replaced.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not an https address"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!rig.spool().exists());
 }

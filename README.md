@@ -475,7 +475,7 @@ because a release asset is a file any workflow run of the repository can replace
 
 | Channels | Bytes from | Who can replace them | What binds them |
 | --- | --- | --- | --- |
-| `crates`, `npm`, `pypi`, `aur` (the package channels) | the build unit's spool, `--from DIR`: `packages.json` and the files it names, written by the credential-less build unit (`cidr release build`) | only the build unit's account and root: the unit refuses a node owned by anybody else, writable by group or others, a symlink anywhere on the path, a file with more than one link | the manifest's digests, and the manifest's repository, program, version, tag and commit against the gated release |
+| `crates`, `npm`, `pypi`, `aur` (the package channels) | the build unit's spool, `--from DIR`: `packages.json` and the files it names, written by the credential-less build unit (`cidr release spool`) | only the build unit's account and root: the unit refuses a node owned by anybody else, writable by group or others, a symlink anywhere on the path, a file with more than one link | the manifest's digests, and the manifest's repository, program, version, tag and commit against the gated release |
 | `homebrew`, `scoop`, `deb` (the binary channels) | the release's assets (a formula and a manifest name their digests; the Debian registry takes the file) | any job token of the repository, so the next column is required | the commit status `release-sums/<tag>` must carry the digest of the `SHA256SUMS` fetched (every status of that context, at least one `success`) |
 
 A package channel in the plan with no `--from` refuses the run before any credential is read; a binary channel with no or a
@@ -486,6 +486,25 @@ cidr release publish --forge https://forge.example --repo owner/name --tag v1.2.
   --signer <user> --permit /etc/release/permit.toml --state /var/lib/release-publish \
   --from /var/lib/release-build/spool/<commit> --build-owner release-build
 ```
+
+**The build unit: `cidr release spool`.** The first unit of the pair holds no credential of any kind and refuses to start while a
+secret is in its environment, because it runs the repository's own code. It re-checks the gates itself (the same ones, with the forge
+read anonymously), fetches exactly the tagged commit with `git` (`--source-url`, default the forge's address of the repository; a
+clean checkout, nothing of the host's git configuration), runs the program's own `build` command on it in a scratch directory, and
+writes the packages the table declares into `--out`, which must not exist or be empty (a build starts from nothing):
+
+```toml
+channels = ["crates", "aur"]
+packages = [
+  { registry = "crates", name = "thing", file = "thing-{version}.crate" },
+  { registry = "aur", name = "thing", file = "thing.PKGBUILD", srcinfo = "thing.SRCINFO" },
+]
+```
+
+`file` is a file the build leaves in `$CIDR_RELEASE_DIR` (`{version}` is the released version); a program that asks for a package
+channel and declares no package for it is refused. The spool gets the package files (the AUR's as `aur/<name>/PKGBUILD` and
+`.SRCINFO`), then `packages.json` last, in modes only the build account can change. The same `build` command makes the release's
+own assets in the pipeline; this unit makes the registries' bytes itself and does not read the release's.
 
 1. **Gates, before any publication credential is read** (only `forge-write`, the forge's own, is): the tag is annotated and the
    forge verifies its signature as a key of `--signer` (`--signature commit` judges the commit instead); the tagged commit is an

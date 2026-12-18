@@ -18,6 +18,7 @@
 //! 3. Every destination ([`dest`]) concurrently, each under the rules of [`engine`]: identity instead of "exists", pacing per
 //!    registry and credential ([`ledger`]), a journal per destination ([`journal`]), never a rebuild.
 //! 4. A commit status `release-publish` and the exit code.
+pub mod build;
 pub mod dest;
 pub mod engine;
 pub mod gates;

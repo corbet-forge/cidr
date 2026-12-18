@@ -129,6 +129,10 @@ enum ReleaseCommands {
     /// The command of the host unit: after a release is public, publish it to every channel its table declares and the permit
     /// allows. The credentials are the files of `$CREDENTIALS_DIRECTORY`; nothing secret is an argument or a variable.
     Publish(Box<PublishArgs>),
+    /// The command of the build unit, the first of the publication pair: with no credential at all, check the gates, fetch
+    /// the tagged commit, run the program's own build and write the program's declared package files (crates, npm, pypi,
+    /// aur) into a spool directory that `release publish --from` reads.
+    Spool(Box<SpoolArgs>),
     /// Put files into the draft of the commit: added, replaced when other bytes are held, or left alone when identical.
     Put {
         #[arg(required = true)]
@@ -155,6 +159,87 @@ enum ReleaseCommands {
         #[arg(long)]
         commit: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct SpoolArgs {
+    /// The forge's address (https).
+    #[arg(long)]
+    forge: String,
+    /// The repository, `owner/name`.
+    #[arg(long)]
+    repo: String,
+    /// The release tag (an annotated, signed tag).
+    #[arg(long)]
+    tag: String,
+    /// The commit the unit was started for; the tag must name it.
+    #[arg(long)]
+    commit: Option<String>,
+    /// The user whose key must have signed the tag (or the commit).
+    #[arg(long)]
+    signer: String,
+    /// What the signature gate judges: the `tag` or the `commit`.
+    #[arg(long, default_value = "tag")]
+    signature: String,
+    #[arg(long, default_value = "main")]
+    branch: String,
+    /// Where `git` fetches the source from (default: the forge's address of the repository).
+    #[arg(long)]
+    source_url: Option<String>,
+    /// The spool directory to write: it must not exist or be empty.
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 5400)]
+    ci_wait: u64,
+    #[arg(long, default_value_t = 60)]
+    ci_poll: u64,
+    #[arg(long, default_value = "ci.yml")]
+    ci_workflow: String,
+}
+
+fn build_spool(args: SpoolArgs) -> cidr::Result<std::process::ExitCode> {
+    use cidr::publish::{build, gates::Signature};
+    use std::time::Duration;
+    let refused = |m: String| cidr::Error::Refused(m);
+    let repo = cidf::RepoId::parse(&args.repo)
+        .map_err(|_| refused(format!("{:?} is not owner/name", args.repo)))?;
+    let signature = match args.signature.as_str() {
+        "tag" => Signature::Tag,
+        "commit" => Signature::Commit,
+        other => {
+            return Err(refused(format!(
+                "--signature is tag or commit, not {other:?}"
+            )))
+        }
+    };
+    let options = build::Options {
+        forge: args.forge.clone(),
+        repo,
+        tag: args.tag.clone(),
+        commit: args.commit.clone(),
+        signer: args.signer.clone(),
+        signature,
+        branch: args.branch.clone(),
+        ci_wait: Duration::from_secs(args.ci_wait),
+        ci_poll: Duration::from_secs(args.ci_poll),
+        ci_workflow: args.ci_workflow.clone(),
+        source_url: args.source_url.clone(),
+        out: args.out.clone(),
+    };
+    let http = std::sync::Arc::new(cidf::http::Retry::new(
+        cidf::http::Client::with(cidf::http::Settings {
+            user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
+            timeout: Duration::from_secs(3_600),
+            limit: u64::MAX,
+            ..cidf::http::Settings::default()
+        }),
+        Duration::from_secs(20),
+    ));
+    let built = build::run(&options, http)?;
+    for (file, digest) in &built.files {
+        println!("{file}\t{digest}");
+    }
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 #[derive(clap::Args)]
@@ -421,6 +506,7 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
             &Forge::from_env()?,
         ),
         C::Publish(args) => publish_release(*args),
+        C::Spool(args) => build_spool(*args),
         C::Tap {
             manager,
             which,

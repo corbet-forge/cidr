@@ -259,6 +259,78 @@ fn validate_channels(config: &Config) -> Result<()> {
             "program {name}: channels names scoop and the program declares no [scoop]"
         )));
     }
+    validate_packages(config)
+}
+
+/// The registries whose package a build leaves as a file (the channels that take their bytes from the spool).
+pub const PACKAGE_CHANNELS: [&str; 4] = ["crates", "npm", "pypi", "aur"];
+
+/// The file of a package with the version put in (`{version}` -> the version).
+pub fn package_file(template: &str, version: &str) -> String {
+    template.replace("{version}", version)
+}
+
+/// The packages a program declares: for a package channel it asks for, plain names, and nothing twice.
+fn validate_packages(config: &Config) -> Result<()> {
+    let name = &config.name;
+    let mut seen: Vec<(&str, &str, &str)> = Vec::new();
+    for package in &config.packages {
+        let registry = package.registry.as_str();
+        if !PACKAGE_CHANNELS.contains(&registry) {
+            return Err(refused(format!(
+                "program {name}: packages names the registry {registry:?}, which takes no package file ({})",
+                PACKAGE_CHANNELS.join(", ")
+            )));
+        }
+        if !config.channels.iter().any(|c| c == registry) {
+            return Err(refused(format!(
+                "program {name}: packages names a {registry} package and channels does not name {registry}"
+            )));
+        }
+        let plain_name = !package.name.is_empty()
+            && package.name.len() <= 214
+            && package
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-@/+".contains(&b));
+        if !plain_name {
+            return Err(refused(format!(
+                "program {name}: {:?} is not a package name",
+                package.name
+            )));
+        }
+        for file in std::iter::once(&package.file).chain(package.srcinfo.as_ref()) {
+            // The version stands for a plain version in a plain name.
+            if !plain_asset_name(&package_file(file, "0.0.0")) {
+                return Err(refused(format!(
+                    "program {name}: the package file {file:?} is not a plain asset name"
+                )));
+            }
+        }
+        match (registry, &package.srcinfo) {
+            ("aur", None) => {
+                return Err(refused(format!(
+                    "program {name}: the aur package {} names no srcinfo file",
+                    package.name
+                )))
+            }
+            ("aur", Some(_)) | (_, None) => {}
+            (_, Some(_)) => {
+                return Err(refused(format!(
+                    "program {name}: only an aur package has a srcinfo file ({registry} {})",
+                    package.name
+                )))
+            }
+        }
+        let key = (registry, package.name.as_str(), package.file.as_str());
+        if seen.contains(&key) {
+            return Err(refused(format!(
+                "program {name}: packages names the {registry} package {} twice",
+                package.name
+            )));
+        }
+        seen.push(key);
+    }
     Ok(())
 }
 
@@ -658,6 +730,27 @@ mod tests {
         assert!(validate(&config("")).is_err());
         let odd = config("platforms = [\"linux-x86_64\"]\nlegs = { bsd = [\"x\"] }\n");
         assert!(validate(&odd).is_err());
+    }
+
+    #[test]
+    fn packages_are_plain_files_of_a_package_channel_the_program_asks_for() {
+        let ok = config(&format!(
+            "{FULL}channels = [\"crates\", \"aur\"]\npackages = [{{ registry = \"crates\", name = \"thing\", file = \"thing-{{version}}.crate\" }}, {{ registry = \"aur\", name = \"thing\", file = \"thing.PKGBUILD\", srcinfo = \"thing.SRCINFO\" }}]\n"
+        ));
+        validate(&ok).unwrap();
+        for bad in [
+            "channels = [\"crates\"]\npackages = [{ registry = \"npm\", name = \"t\", file = \"t.tgz\" }]\n",
+            "channels = [\"homebrew\"]\npackages = [{ registry = \"homebrew\", name = \"t\", file = \"t\" }]\n",
+            "channels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"t\", file = \"../t.crate\" }]\n",
+            "channels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"t\", file = \".hidden\" }]\n",
+            "channels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"a b\", file = \"t.crate\" }]\n",
+            "channels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"t\", file = \"t.crate\", srcinfo = \"x\" }]\n",
+            "channels = [\"aur\"]\npackages = [{ registry = \"aur\", name = \"t\", file = \"PKGBUILD\" }]\n",
+            "channels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"t\", file = \"t.crate\" }, { registry = \"crates\", name = \"t\", file = \"t.crate\" }]\n",
+        ] {
+            assert!(validate(&config(&format!("{FULL}{bad}"))).is_err(), "{bad}");
+        }
+        assert_eq!(package_file("t-{version}.crate", "1.2.0"), "t-1.2.0.crate");
     }
 
     #[test]

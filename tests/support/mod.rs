@@ -319,7 +319,9 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
     }
     let writer = auth == format!("Bearer {WRITE}");
     let reader_ok = auth == format!("Bearer {READ}");
-    if !writer && !reader_ok && auth != format!("Bearer {TAP}") {
+    // The forge is public to read: a request with no credential reads (the build unit has none), and writes nothing.
+    let anonymous_read = auth.is_empty() && method == "GET";
+    if !writer && !reader_ok && !anonymous_read && auth != format!("Bearer {TAP}") {
         return respond(&mut stream, 401, b"{\"message\":\"no\"}");
     }
     if let Some(rest) = path.strip_prefix("/o/r/releases/download/") {

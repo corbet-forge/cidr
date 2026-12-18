@@ -28,7 +28,7 @@
 use crate::release::record::{Package, Record};
 use crate::worker::pack::sha256_hex;
 use crate::{Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The manifest of the spool.
@@ -78,7 +78,7 @@ fn owner_from_passwd(passwd: &str, name: &str) -> Option<u32> {
 }
 
 /// The manifest as it is read.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema: u32,

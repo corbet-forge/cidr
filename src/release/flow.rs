@@ -458,6 +458,15 @@ fn require_built_assets(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<
 /// `DIR/files`, their sums `DIR/files.sums`, what they were built from `DIR/build.json`; `upload` is the step that
 /// takes them to the forge.
 pub fn build(repo: &Path, program: Option<&str>, out: &Path) -> Result<ExitCode> {
+    Ok(if build_files(repo, program, out)? {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+/// [`build`] for a caller that is not the command line: `true` when the build command passed and left its files.
+pub fn build_files(repo: &Path, program: Option<&str>, out: &Path) -> Result<bool> {
     require_tokenless()?;
     let job = Job::load(repo, program, None)?;
     eprintln!("cidr release: {}", describe(&job));
@@ -471,7 +480,7 @@ pub fn build(repo: &Path, program: Option<&str>, out: &Path) -> Result<ExitCode>
     fs::create_dir_all(&files_dir)?;
     let extra = job.environment(&files_dir);
     if !job.run_command(&job.config.build, &extra)? {
-        return Ok(ExitCode::from(1));
+        return Ok(false);
     }
     let files = collect(&files_dir)?;
     require_built_assets(&job, &files)?;
@@ -489,7 +498,7 @@ pub fn build(repo: &Path, program: Option<&str>, out: &Path) -> Result<ExitCode>
         files.len(),
         out.display()
     );
-    Ok(ExitCode::SUCCESS)
+    Ok(true)
 }
 
 /// The files of a build directory, after checking that they are what `build` left: the commit, the program and the
