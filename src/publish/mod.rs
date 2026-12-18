@@ -1,0 +1,540 @@
+//! `cidr release publish`: what the host unit runs after a release is public.
+//!
+//! The pipeline builds, tests, packages and makes the release with its assets and `release-record.json` using the job token
+//! only. Its last step starts a host unit, and the unit runs this. It holds the publication credentials as files of its
+//! credentials directory and runs no repository code: the release table is read as data from the forge at the tagged commit,
+//! and every file that goes to a registry is an asset of the release, byte for byte.
+//!
+//! 1. [`gates`]: the tag's signature, the commit on `main`, its CI, the release record against `SHA256SUMS` and every asset's
+//!    digest: before any publication credential is read.
+//! 2. The plan: what the table asks for ([`crate::decl::BinaryDecl::channels`]) and what the [`permit`] allows; a disagreement
+//!    refuses the run by name.
+//! 3. Every destination ([`dest`]) concurrently, each under the rules of [`engine`]: identity instead of "exists", pacing per
+//!    registry and credential ([`ledger`]), a journal per destination ([`journal`]), never a rebuild.
+//! 4. A commit status `release-publish` and the exit code.
+pub mod dest;
+pub mod engine;
+pub mod gates;
+pub mod journal;
+pub mod ledger;
+pub mod permit;
+pub mod secret;
+
+use crate::decl::{self, BinaryDecl};
+use crate::release::channels::{generate, missing_platforms, Manager};
+use crate::release::forge::Forge;
+use crate::release::record::Record;
+use crate::{Error, Result};
+use cidf::http::Http;
+use cidf::{RepoId, StatusState};
+use dest::{aur, crates, deb, npm, pypi, tap, Endpoints};
+use engine::{Context, Destination, Env, Outcome};
+use journal::{Brain, ForgeJournal, Sink};
+use secret::{Credentials, FORGE_WRITE};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The Unix second now.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Everything one run needs besides the credentials and the transport.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The forge's web address (https).
+    pub forge: String,
+    pub repo: RepoId,
+    pub tag: String,
+    /// The commit the unit was started for, when it was.
+    pub commit: Option<String>,
+    pub signer: String,
+    pub signature: gates::Signature,
+    pub branch: String,
+    pub permit: PathBuf,
+    /// The unit's state directory: the pacing ledger and the journal on the host.
+    pub state: PathBuf,
+    pub endpoints: Endpoints,
+    pub dry_run: bool,
+    pub ci_wait: Duration,
+    pub ci_poll: Duration,
+    pub ci_workflow: String,
+    pub own_context_prefix: String,
+    pub pace: Duration,
+    pub visible_tries: u32,
+    pub visible_delay: Duration,
+    pub retry_after: u64,
+    /// The owner's journal repository and the file in it (one line per upload), when there is one.
+    pub brain: Option<(RepoId, String)>,
+    /// The commit identity of the journal repository's file.
+    pub identity: Option<(String, String)>,
+    /// A name for this run, unique per start.
+    pub run: String,
+}
+
+/// What a run did, destination by destination.
+#[derive(Debug)]
+pub struct Report {
+    pub commit: String,
+    pub outcomes: Vec<(String, Outcome)>,
+}
+
+/// The exit codes of the unit.
+pub const EXIT_DONE: u8 = 0;
+/// A refusal, a stop or a failure: a person looks.
+pub const EXIT_REFUSED: u8 = 1;
+/// A destination asked to be tried later (a rate limit, a registry that has not served the upload yet): start the unit again
+/// after its `not_before`; nothing is uploaded a second time.
+pub const EXIT_DEFERRED: u8 = 75;
+
+impl Report {
+    pub fn exit_code(&self) -> u8 {
+        let mut code = EXIT_DONE;
+        for (_, outcome) in &self.outcomes {
+            match outcome {
+                Outcome::Stopped(_) | Outcome::Failed(_) => return EXIT_REFUSED,
+                Outcome::Deferred { .. } => code = EXIT_DEFERRED,
+                _ => {}
+            }
+        }
+        code
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.outcomes
+            .iter()
+            .map(|(id, outcome)| {
+                let detail = match outcome {
+                    Outcome::Complete { observed: true, .. } => {
+                        "already there, same bytes".to_owned()
+                    }
+                    Outcome::Complete { .. } => "published".to_owned(),
+                    Outcome::Deferred { not_before, reason } => {
+                        format!("{reason} (not before {not_before})")
+                    }
+                    Outcome::Stopped(m)
+                    | Outcome::Failed(m)
+                    | Outcome::Planned(m)
+                    | Outcome::Unsupported(m)
+                    | Outcome::Skipped(m) => m.clone(),
+                };
+                format!("{id}\t{}\t{detail}", outcome.label())
+            })
+            .collect()
+    }
+}
+
+fn refused(message: impl Into<String>) -> Error {
+    Error::Refused(message.into())
+}
+
+/// A planned channel: a destination to publish, or the outcome it has already.
+enum Planned<'a> {
+    Destination(Box<dyn Destination + 'a>),
+    Done(String, Outcome),
+}
+
+fn packages<'r>(record: &'r Record, registry: &str) -> Vec<&'r crate::release::record::Package> {
+    record
+        .packages
+        .iter()
+        .filter(|p| p.registry == registry)
+        .collect()
+}
+
+/// The destinations of one channel, made from the verified record and the verified asset bytes.
+#[allow(clippy::too_many_arguments)]
+fn plan_channel<'a>(
+    channel: &str,
+    forge: &'a Forge,
+    options: &Options,
+    http: &Arc<dyn Http>,
+    record: &Record,
+    config: &BinaryDecl,
+    entry: &permit::Entry,
+    work: &std::path::Path,
+) -> Vec<Planned<'a>> {
+    let fail = |text: String| vec![Planned::Done(channel.to_owned(), Outcome::Failed(text))];
+    let endpoints = options.endpoints.clone();
+    let fetch = |file: &str| gates::fetch_verified(forge, &record.tag, record, file);
+    match channel {
+        "crates" | "npm" | "pypi" | "deb" => {
+            let list = packages(record, if channel == "deb" { "deb" } else { channel });
+            if list.is_empty() {
+                return fail(format!("the table asks for {channel} and the release record names no {channel} package"));
+            }
+            let mut out = Vec::new();
+            for package in list {
+                let bytes = match fetch(&package.file) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return fail(format!("{}: {error}", package.file)),
+                };
+                let destination: Box<dyn Destination + 'a> = match channel {
+                    "crates" => Box::new(crates::Crates {
+                        http: http.clone(),
+                        endpoints: endpoints.clone(),
+                        name: package.name.clone(),
+                        version: record.version.clone(),
+                        bytes,
+                    }),
+                    "npm" => Box::new(npm::Npm {
+                        http: http.clone(),
+                        endpoints: endpoints.clone(),
+                        name: package.name.clone(),
+                        version: record.version.clone(),
+                        bytes,
+                    }),
+                    "pypi" => Box::new(pypi::Pypi {
+                        http: http.clone(),
+                        endpoints: endpoints.clone(),
+                        name: package.name.clone(),
+                        version: record.version.clone(),
+                        file: package.file.clone(),
+                        bytes,
+                    }),
+                    _ => {
+                        let Some(spec) = &entry.deb else {
+                            return fail("the permit names no [deb] distribution and component".into());
+                        };
+                        let (name, version, architecture) = match deb::parse_file_name(&package.file) {
+                            Ok(parts) => parts,
+                            Err(error) => return fail(error.to_string()),
+                        };
+                        Box::new(deb::Deb {
+                            http: http.clone(),
+                            forge: options.forge.clone(),
+                            owner: options.repo.owner.clone(),
+                            distribution: spec.distribution.clone(),
+                            component: spec.component.clone(),
+                            name,
+                            version,
+                            architecture,
+                            file: package.file.clone(),
+                            bytes,
+                        })
+                    }
+                };
+                out.push(Planned::Destination(destination));
+            }
+            out
+        }
+        "aur" => {
+            let list = packages(record, "aur");
+            let names: Vec<&str> = {
+                let mut names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+                names.dedup();
+                names
+            };
+            if names.is_empty() {
+                return fail("the table asks for aur and the release record names no aur package".into());
+            }
+            let Some(spec) = &entry.aur else {
+                return fail("the permit names no [aur] author and sources".into());
+            };
+            let mut out = Vec::new();
+            for name in names {
+                let get = |file: &str| -> Result<Vec<u8>> {
+                    let package = list
+                        .iter()
+                        .find(|p| p.name == name && p.file == file)
+                        .ok_or_else(|| refused(format!("the record holds no {file} for the AUR package {name}")))?;
+                    fetch(&package.file)
+                };
+                let (pkgbuild, srcinfo) = match (get("PKGBUILD"), get(".SRCINFO")) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(e), _) | (_, Err(e)) => return fail(e.to_string()),
+                };
+                let text = String::from_utf8_lossy(&srcinfo);
+                let field = |key: &str| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix(&format!("\t{key} = ")))
+                        .map(str::to_owned)
+                        .unwrap_or_default()
+                };
+                let version = format!("{}-{}", field("pkgver"), field("pkgrel"));
+                if field("pkgver") != record.version {
+                    return fail(format!(
+                        "the AUR recipe of {name} is pkgver {}, the release is {}",
+                        field("pkgver"),
+                        record.version
+                    ));
+                }
+                let tag_exists = matches!(forge.tag_commit(&format!("v{}", field("pkgver"))), Ok(Some(_)));
+                if let Err(error) = aur::check_recipe(
+                    name,
+                    &version,
+                    &srcinfo,
+                    spec.sources.get(name).map(String::as_str),
+                    tag_exists,
+                ) {
+                    return fail(error.to_string());
+                }
+                out.push(Planned::Destination(Box::new(aur::Aur {
+                    http: http.clone(),
+                    endpoints: endpoints.clone(),
+                    name: name.to_owned(),
+                    version,
+                    pkgbuild,
+                    srcinfo,
+                    work: work.join(format!("aur-{name}")),
+                    author: (spec.author_name.clone(), spec.author_email.clone()),
+                    release: format!("{} of {}", record.tag, options.repo),
+                })));
+            }
+            out
+        }
+        "homebrew" | "scoop" => {
+            let manager = if channel == "homebrew" { Manager::Homebrew } else { Manager::Scoop };
+            let Some(spec) = (if channel == "homebrew" { &entry.homebrew } else { &entry.scoop }) else {
+                return fail(format!("the permit names no [{channel}] tap"));
+            };
+            let missing = missing_platforms(manager, config, record);
+            if !missing.is_empty() {
+                return vec![Planned::Done(
+                    format!("{channel}:{}", config.name),
+                    Outcome::Skipped(format!(
+                        "release {} lacks the assets of {}, which {} declares: the file would lose them",
+                        record.tag,
+                        missing.join(", "),
+                        config.name
+                    )),
+                )];
+            }
+            let (path, text) = match generate(manager, config, record) {
+                Ok(parts) => parts,
+                Err(error) => return fail(error.to_string()),
+            };
+            let author = match (&spec.author_name, &spec.author_email) {
+                (Some(n), Some(e)) => Some((n.clone(), e.clone())),
+                _ => None,
+            };
+            vec![Planned::Destination(Box::new(tap::Tap {
+                forge,
+                manager,
+                tap: RepoId::parse(&spec.tap).expect("the permit was checked"),
+                branch: spec.branch.clone(),
+                path,
+                text,
+                repository: record.repository.clone(),
+                program: config.name.clone(),
+                version: record.version.clone(),
+                author,
+                adopt: spec.adopt,
+            }))]
+        }
+        other => vec![Planned::Done(
+            format!("{other}:{}", config.name),
+            Outcome::Unsupported(format!(
+                "the {other} channel has no publisher in this cidr yet (a repair item): nothing is published to it"
+            )),
+        )],
+    }
+}
+
+/// Run one publication.
+pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Result<Report> {
+    // The forge's own credential comes first: the gates, the journal and the status need it; it publishes nothing.
+    let forge_token = creds.read(FORGE_WRITE)?;
+    let forge = Forge::with_http(
+        &options.forge,
+        &format!("{}/{}", options.repo.owner, options.repo.name),
+        forge_token.expose(),
+        None,
+        http.clone(),
+        Duration::from_secs(20),
+    )?;
+    let permit_text = std::fs::read_to_string(&options.permit).map_err(|e| {
+        Error::Failed(format!(
+            "cannot read the permit {}: {e}",
+            options.permit.display()
+        ))
+    })?;
+    let permit = permit::Permit::parse(&permit_text)?;
+    let repository = format!("{}/{}", options.repo.owner, options.repo.name);
+    let entry = permit
+        .entry(&repository)
+        .ok_or_else(|| refused(format!("{repository} is not in the publication permit")))?
+        .clone();
+
+    let gate = gates::Gates {
+        signer: options.signer.clone(),
+        signature: options.signature,
+        branch: options.branch.clone(),
+        ci_wait: options.ci_wait,
+        ci_poll: options.ci_poll,
+        ci_workflow: options.ci_workflow.clone(),
+        own_context_prefix: options.own_context_prefix.clone(),
+    };
+    let verified = gates::verify(
+        &forge,
+        &options.tag,
+        options.commit.as_deref(),
+        &gate,
+        &|d| std::thread::sleep(d),
+    )?;
+    let record = verified.record;
+
+    // The release table, read as data at the tagged commit.
+    let declared = forge
+        .api
+        .file(&forge.repo, ".ci/release.toml", &verified.commit)?
+        .ok_or_else(|| {
+            refused(format!(
+                "{} holds no .ci/release.toml at {}",
+                repository, verified.commit
+            ))
+        })?;
+    let release = decl::parse(&String::from_utf8_lossy(&declared))?;
+    let config = release
+        .programs
+        .iter()
+        .filter_map(|p| p.binary.as_ref())
+        .find(|b| b.name == record.program)
+        .ok_or_else(|| {
+            refused(format!(
+                "the release table declares no binary program {}",
+                record.program
+            ))
+        })?
+        .clone();
+    let channels = permit::effective(&entry, &config.channels)?;
+
+    std::fs::create_dir_all(&options.state)?;
+    let work = tempfile::Builder::new()
+        .prefix("publish-")
+        .tempdir_in(&options.state)?;
+    let mut planned: Vec<Planned<'_>> = Vec::new();
+    for channel in &channels {
+        planned.extend(plan_channel(
+            channel,
+            &forge,
+            options,
+            &http,
+            &record,
+            &config,
+            &entry,
+            work.path(),
+        ));
+    }
+
+    let journal_api = forge.api_as(forge_token.expose())?;
+    let brain = options.brain.as_ref().map(|(repo, path)| Brain {
+        repo: repo.clone(),
+        path: path.clone(),
+        author: options.identity.clone(),
+    });
+    let sink = ForgeJournal::new(
+        journal_api,
+        &options.repo.owner,
+        &options.repo.name,
+        &record.tag,
+        Some(options.state.join("journal.jsonl")),
+        brain,
+    );
+    let ledger = ledger::Ledger::new(&options.state.join("ledger"))?;
+    let context = Context {
+        repository: repository.clone(),
+        tag: record.tag.clone(),
+        commit: verified.commit.clone(),
+    };
+    let now = unix_now;
+    let env = Env {
+        creds,
+        ledger: &ledger,
+        sink: &sink as &dyn Sink,
+        dry_run: options.dry_run,
+        visible_tries: options.visible_tries,
+        visible_delay: options.visible_delay,
+        pace: options.pace,
+        retry_after: options.retry_after,
+        now: &now,
+        run: &options.run,
+        context: &context,
+    };
+
+    // Every destination at once: independent registries never wait for each other (the ledger orders those that share one).
+    let outcomes: Vec<(String, Outcome)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = planned
+            .iter()
+            .map(|planned| match planned {
+                Planned::Done(id, outcome) => {
+                    let outcome = outcome.clone();
+                    let id = id.clone();
+                    let env = &env;
+                    let sink: &dyn Sink = env.sink;
+                    scope.spawn(move || {
+                        // A channel that was not planned still leaves its record.
+                        let _ = sink.attempt(&journal::Entry {
+                            repository: env.context.repository.clone(),
+                            tag: env.context.tag.clone(),
+                            commit: env.context.commit.clone(),
+                            destination: id.clone(),
+                            registry: id.split(':').next().unwrap_or("").to_owned(),
+                            name: id.clone(),
+                            version: String::new(),
+                            expected: String::new(),
+                            observed: None,
+                            outcome: outcome.label().to_owned(),
+                            detail: format!("{outcome:?}"),
+                            not_before: None,
+                            uploaded: false,
+                            run: env.run.to_owned(),
+                            time: unix_now(),
+                        });
+                        (id, outcome)
+                    })
+                }
+                Planned::Destination(destination) => {
+                    let env = &env;
+                    scope.spawn(move || {
+                        (destination.id(), engine::publish(destination.as_ref(), env))
+                    })
+                }
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    (
+                        "a destination".into(),
+                        Outcome::Failed("a destination panicked".into()),
+                    )
+                })
+            })
+            .collect()
+    });
+
+    let report = Report {
+        commit: verified.commit.clone(),
+        outcomes,
+    };
+    if !options.dry_run {
+        let (state, text) = match report.exit_code() {
+            EXIT_DONE => (StatusState::Success, "release-publish: done".to_owned()),
+            EXIT_DEFERRED => (
+                StatusState::Pending,
+                "release-publish: a destination asks to be tried later".to_owned(),
+            ),
+            _ => (
+                StatusState::Failure,
+                "release-publish: a destination stopped or failed (see the journal)".to_owned(),
+            ),
+        };
+        let _ = forge.api.set_status(
+            &forge.repo,
+            &verified.commit,
+            &cidf::NewStatus {
+                state,
+                context: "release-publish".to_owned(),
+                description: text,
+                target_url: None,
+            },
+        );
+    }
+    Ok(report)
+}
