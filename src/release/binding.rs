@@ -21,6 +21,10 @@
 //! * a list of statuses that may be cut short is never judged: a conflicting status could be missing from it;
 //! * the status is read back, and a conflicting one that appeared meanwhile is reported.
 //!
+//! A retry after a promotion that died between making the release public and writing the status binds whatever
+//! `SHA256SUMS` the public release holds at the moment of the retry: nothing the run kept is compared. So a release replaced
+//! in that window is bound as it is, and the record then only catches a replacement made after it (tamper-evident, as above).
+//!
 //! The context and the description are the delivery tool's contract (`cidd`'s `guard::release_sums_context` and
 //! `release_sums_description`); the job needs `statuses: write` to set it.
 use crate::worker::pack::sha256_hex;
