@@ -621,6 +621,38 @@ fn a_rate_limit_defers_that_registry_alone_and_every_later_start_keeps_the_delay
 }
 
 #[test]
+fn only_the_flows_own_contexts_are_left_out_of_the_ci_a_name_that_starts_with_release_is_ci() {
+    // The release workflow's own jobs and this unit's statuses may be red or pending: they are not CI.
+    let rig = Rig::new();
+    rig.fake.with(|s| {
+        for context in [
+            "release / promote (push)",
+            "release-prog / preflight (push)",
+            "release-publish",
+        ] {
+            s.statuses
+                .insert(context.into(), vec![("failure".into(), String::new())]);
+        }
+    });
+    rig.ok(&["--dry-run"]);
+    // A CI job whose name merely starts with "release" is CI, and red.
+    let rig = Rig::new();
+    rig.fake.with(|s| {
+        s.statuses.insert(
+            "release-notes / lint (push)".into(),
+            vec![("failure".into(), String::new())],
+        );
+    });
+    let out = rig.run(&["--dry-run"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("CI of") && stderr.contains("release-notes / lint (push)=failure"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_dry_run_reads_and_plans_and_uploads_nothing_and_needs_no_publication_credential() {
     let rig = Rig::new();
     for credential in ["crates-io", "tap-write", "deb-write"] {

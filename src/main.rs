@@ -291,7 +291,6 @@ fn publish_release(args: PublishArgs) -> cidr::Result<std::process::ExitCode> {
         ci_wait: Duration::from_secs(args.ci_wait),
         ci_poll: Duration::from_secs(args.ci_poll),
         ci_workflow: args.ci_workflow.clone(),
-        own_context_prefix: "release".to_owned(),
         pace: Duration::from_secs(args.pace),
         visible_tries: args.visible_tries,
         visible_delay: Duration::from_secs(args.visible_delay),

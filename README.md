@@ -480,10 +480,17 @@ cidr release publish --forge https://forge.example --repo owner/name --tag v1.2.
 1. **Gates, before any publication credential is read** (only `forge-write`, the forge's own, is): the tag is annotated and the
    forge verifies its signature as a key of `--signer` (`--signature commit` judges the commit instead); the tagged commit is an
    ancestor of `--branch` (the tip is not judged: it is usually an unsigned queue merge); the CI of the commit is green (every
-   status but this flow's own `release*` contexts; a commit with none is judged by its newest run of `--ci-workflow`; a pending one
-   is waited for, `--ci-wait` seconds); the release is public, its `release-record.json` is the file `SHA256SUMS` covers, every
+   status but this flow's own: `release-publish`, `release-sums/<tag>`, and the jobs of the release workflow, `release / <job>` and
+   `release-<program> / <job>`; a CI job that merely starts with "release" counts; a list of statuses the forge says is longer than
+   what was read, or that stopped at the page limit, is refused, for a red status could be missing from it; a commit with none is
+   judged by its newest run of `--ci-workflow`; a pending one is waited for, `--ci-wait` seconds); the release is public, its `release-record.json` is the file `SHA256SUMS` covers, every
    asset's and package's digest in the record is the sums' digest, every size is the forge's, every address is on this forge, and
-   every file that will be uploaded is downloaded and its bytes checked.
+   every file that will be uploaded is downloaded and its bytes checked. For a channel whose bytes are the release's own assets
+   (`homebrew`, `scoop`, `deb`: the formula or manifest is generated from the record's digests and addresses, the Debian registry
+   takes the file), the status `release-sums/<tag>` of the commit must also agree with the `SHA256SUMS` just fetched: every
+   status of that context carries its digest and at least one is `success` (a release asset can be replaced by any job of the
+   repository, the binding can only be added to: tamper-evident, not tamper-proof). No status, another digest, a conflicting
+   one or a list that may be cut short refuses the run before any credential of a channel is read.
 2. **The plan.** What the program asks for (`channels = ["crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst",
    "deb"]` in `.ci/release.toml`) and what the permit allows are two things. A channel asked for and not allowed refuses the run
    by name; one allowed and not asked for is left alone. The permit is a TOML file of the owner's:

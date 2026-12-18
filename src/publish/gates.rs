@@ -38,8 +38,18 @@ pub struct Gates {
     pub ci_poll: Duration,
     /// The workflow whose newest run judges a commit that carries no status.
     pub ci_workflow: String,
-    /// Contexts of this flow's own, which never count.
-    pub own_context_prefix: String,
+}
+
+/// Whether a commit status context is this flow's own, and so never counts as CI: the status of the publication unit
+/// (`release-publish`), the bindings of the releases (`release-sums/<tag>`) and the jobs of the release workflow itself
+/// (`release / <job> (<event>)`, or `release-<program> / <job> (<event>)` where a repository holds several programs): the
+/// release run is the one that starts the unit, so waiting for it would wait for the unit's own start. A context that merely
+/// starts with "release" (a CI job `release-notes / lint`) is CI and counts.
+pub fn is_own_context(context: &str, program: &str) -> bool {
+    context == "release-publish"
+        || context.starts_with("release-sums/")
+        || context.starts_with("release / ")
+        || context.starts_with(&format!("release-{program} / "))
 }
 
 /// What the gates found.
@@ -61,11 +71,13 @@ pub enum Ci {
     None,
 }
 
-pub fn ci_from_statuses(statuses: &[cidf::CommitStatus], own_prefix: &str) -> Ci {
+/// The CI state of the statuses of a commit: the latest state of every context that is not this flow's own ([`is_own_context`],
+/// for the release of `program`).
+pub fn ci_from_statuses(statuses: &[cidf::CommitStatus], program: &str) -> Ci {
     // Newest first: the first of a context is its current state.
     let mut latest: BTreeMap<&str, StatusState> = BTreeMap::new();
     for status in statuses {
-        if status.context.starts_with(own_prefix) {
+        if is_own_context(&status.context, program) {
             continue;
         }
         latest
@@ -110,7 +122,13 @@ pub fn ci_from_runs(runs: &[cidf::WorkflowRun], workflow: &str) -> Ci {
     }
 }
 
-fn gate_ci(forge: &Forge, commit: &str, gates: &Gates, sleep: &dyn Fn(Duration)) -> Result<()> {
+fn gate_ci(
+    forge: &Forge,
+    commit: &str,
+    program: &str,
+    gates: &Gates,
+    sleep: &dyn Fn(Duration),
+) -> Result<()> {
     let mut waited = Duration::ZERO;
     loop {
         // A list that may be cut short is never judged: a red status could be missing from it.
@@ -123,7 +141,7 @@ fn gate_ci(forge: &Forge, commit: &str, gates: &Gates, sleep: &dyn Fn(Duration))
                 listing.items.len()
             )));
         }
-        let mut state = ci_from_statuses(&listing.items, &gates.own_context_prefix);
+        let mut state = ci_from_statuses(&listing.items, program);
         if state == Ci::None {
             let runs = forge.api.commit_runs(&forge.repo, commit)?;
             state = ci_from_runs(&runs, &gates.ci_workflow);
@@ -208,8 +226,8 @@ pub fn verify(
         gates.branch
     );
 
-    gate_ci(forge, &commit, gates, sleep)?;
-
+    // The record is read first: its program names the release workflow whose own statuses the CI gate leaves out. It is
+    // checked against the commit before the CI is looked at; no credential of a registry is involved anywhere here.
     let (record, sums) = read_release(forge, tag)?;
     if record.commit != commit {
         return Err(refused(format!(
@@ -217,6 +235,7 @@ pub fn verify(
             record.commit
         )));
     }
+    gate_ci(forge, &commit, &record.program, gates, sleep)?;
     Ok(Verified {
         commit,
         record,
@@ -285,24 +304,57 @@ mod tests {
             status("ci", StatusState::Success),
             status("ci", StatusState::Failure),
             status("release-publish", StatusState::Failure),
+            status("release-sums/v1.0.0", StatusState::Pending),
+            status("release / promote (push)", StatusState::Pending),
+            status("release-prog / promote (push)", StatusState::Pending),
             status("lint", StatusState::Success),
         ];
-        assert!(matches!(ci_from_statuses(&list, "release"), Ci::Success(_)));
+        assert!(matches!(ci_from_statuses(&list, "prog"), Ci::Success(_)));
         let list = [
             status("ci", StatusState::Failure),
             status("lint", StatusState::Success),
         ];
-        assert!(matches!(ci_from_statuses(&list, "release"), Ci::Failure(_)));
+        assert!(matches!(ci_from_statuses(&list, "prog"), Ci::Failure(_)));
         let list = [
             status("ci", StatusState::Pending),
             status("lint", StatusState::Success),
         ];
-        assert!(matches!(ci_from_statuses(&list, "release"), Ci::Pending(_)));
+        assert!(matches!(ci_from_statuses(&list, "prog"), Ci::Pending(_)));
         assert_eq!(
-            ci_from_statuses(&[status("release-x", StatusState::Failure)], "release"),
+            ci_from_statuses(&[status("release-publish", StatusState::Failure)], "prog"),
             Ci::None
         );
-        assert_eq!(ci_from_statuses(&[], "release"), Ci::None);
+        assert_eq!(ci_from_statuses(&[], "prog"), Ci::None);
+    }
+
+    #[test]
+    fn a_ci_context_that_merely_starts_with_release_is_ci_and_counts() {
+        for context in [
+            "release-notes / lint (push)",
+            "releases / check (push)",
+            "release-other / build (push)",
+            "release",
+            "release-sum / x",
+            "ci / release (push)",
+        ] {
+            assert!(!is_own_context(context, "prog"), "{context}");
+            assert!(
+                matches!(
+                    ci_from_statuses(&[status(context, StatusState::Failure)], "prog"),
+                    Ci::Failure(_)
+                ),
+                "{context}"
+            );
+        }
+        for context in [
+            "release-publish",
+            "release-sums/v1.2.0",
+            "release-sums/prog-v1.2.0",
+            "release / preflight (push)",
+            "release-prog / promote (push)",
+        ] {
+            assert!(is_own_context(context, "prog"), "{context}");
+        }
     }
 
     #[test]

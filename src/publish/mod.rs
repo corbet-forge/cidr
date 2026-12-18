@@ -75,7 +75,6 @@ pub struct Options {
     pub ci_wait: Duration,
     pub ci_poll: Duration,
     pub ci_workflow: String,
-    pub own_context_prefix: String,
     pub pace: Duration,
     pub visible_tries: u32,
     pub visible_delay: Duration,
@@ -451,7 +450,6 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
         ci_wait: options.ci_wait,
         ci_poll: options.ci_poll,
         ci_workflow: options.ci_workflow.clone(),
-        own_context_prefix: options.own_context_prefix.clone(),
     };
     let verified = gates::verify(
         &forge,
