@@ -3,6 +3,7 @@
 
 pub mod decl;
 pub mod deliver;
+pub mod fixture;
 pub mod release;
 pub mod store;
 pub mod worker;

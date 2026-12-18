@@ -158,6 +158,22 @@ per step:
   SHA256SUMS       checksums of bundle.tar.gz and release.json
 ```
 
+This directory is what the delivery tool `cidd` reads as its spool source (`source = "spool"`): a build unit without any
+credential runs `cidr worker build --out <spool>` and the delivery unit reads the result, so the files are written to be
+accepted by `cidd`'s checks, whatever the caller's umask:
+
+* the three files only, for one commit and one program; the same commit gives the same bytes (so a second build into the same
+  directory replaces them with equal files);
+* every file is created new (`O_EXCL`), regular, with one link, mode `0644` (never writable by group or others, readable by
+  the delivery account); a name that holds a symlink, a hard link or an older file is removed first and never written through;
+* `SHA256SUMS` is written last, so a build that stopped half way leaves no sums, which `cidd` refuses;
+* an `--out` that is a symlink, or a path that is a file, is refused; a missing directory is created with mode `0755`. The
+  directory's own owner and its parents are the caller's: `cidd` accepts a spool whose directories belong to root or to the build
+  account and cannot be written by others.
+
+`cidr::fixture` builds one small Worker release (`build_into`) with the real build; the test suites of `cidr` and of `cidd`
+both use it, so what `cidr` writes provably passes `cidd`'s spool checks.
+
 Inside `bundle.tar.gz`:
 
 ```
