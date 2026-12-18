@@ -201,6 +201,24 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             None => respond(&mut stream, 404, b""),
         };
     }
+    if path == "/api/v1/repos/o/tap" && method == "GET" {
+        return respond(
+            &mut stream,
+            200,
+            json!({"full_name": "o/tap", "private": false, "archived": false, "empty": s.tap_files.is_empty(),
+                   "default_branch": "main", "description": "", "html_url": "http://127.0.0.1/o/tap",
+                   "clone_url": "http://127.0.0.1/o/tap.git",
+                   "permissions": {"admin": false, "push": true, "pull": true}})
+            .to_string()
+            .as_bytes(),
+        );
+    }
+    if let Some(file) = path.strip_prefix("/api/v1/repos/o/tap/raw/") {
+        return match s.tap_files.get(file) {
+            Some((_, bytes)) => respond(&mut stream, 200, bytes),
+            None => respond(&mut stream, 404, b""),
+        };
+    }
     if let Some(file) = path.strip_prefix("/api/v1/repos/o/tap/contents/") {
         return tap(&mut stream, &mut s, &method, file, query, &auth, &json_body);
     }
@@ -385,6 +403,8 @@ fn tap(
                 .to_string()
                 .as_bytes(),
             ),
+            // The real forge answers a read in an EMPTY repository with an empty listing, not 404.
+            None if s.tap_files.is_empty() => respond(stream, 200, b"[]"),
             None => respond(stream, 404, b"{}"),
         },
         "POST" | "PUT" if !writer => respond(stream, 403, b"{\"message\":\"this credential does not write the tap\"}"),

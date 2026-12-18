@@ -39,6 +39,8 @@ pub struct Record {
     pub schema: u32,
     pub program: String,
     pub product: Option<String>,
+    /// The repository the release is in, `owner/name`.
+    pub repository: String,
     pub version: String,
     pub class: String,
     pub commit: String,
@@ -46,6 +48,21 @@ pub struct Record {
     pub release_url: String,
     pub assets: Vec<Asset>,
     pub packages: Vec<Package>,
+}
+
+/// The origin of a forge as a record may carry it: `https://host[:port]` (or the loopback form of the fixtures), made of
+/// the characters of a host name, so that nothing in it is syntax for Ruby, JSON or a shell.
+fn strict_origin(base: &str) -> bool {
+    let rest = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://127.0.0.1:"));
+    rest.is_some_and(|rest| {
+        !rest.is_empty()
+            && !rest.ends_with('/')
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+    })
 }
 
 /// The size and sha256 of each file of a release, by name.
@@ -98,6 +115,7 @@ pub fn build(
         schema: 1,
         program: config.name.clone(),
         product: config.product.clone(),
+        repository: repository.to_owned(),
         version,
         class: plan.class.to_string(),
         commit: commit.to_owned(),
@@ -146,27 +164,60 @@ impl Record {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
-        let address =
-            |value: &str| value.starts_with("https://") || value.starts_with("http://127.0.0.1:");
-        if !address(&record.release_url) {
+        let plain_repo = |value: &str| {
+            let mut parts = value.split('/');
+            let part = |p: Option<&str>| {
+                p.is_some_and(|p| {
+                    !p.is_empty()
+                        && !p.starts_with('.')
+                        && p.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            };
+            part(parts.next()) && part(parts.next()) && parts.next().is_none()
+        };
+        if !plain_repo(&record.repository) {
             return Err(refused(format!(
-                "{RECORD}: release_url is not an https address"
+                "{RECORD}: {:?} is not a repository (owner/name)",
+                record.repository
             )));
         }
+        if !record
+            .tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(refused(format!("{RECORD}: {:?} is not a tag", record.tag)));
+        }
+        // Every address is exactly what the forge's base, the repository, the tag and the name make: nothing else can reach
+        // a file a package manager evaluates.
+        let tail = format!("/{}/releases/tag/{}", record.repository, record.tag);
+        let base = record
+            .release_url
+            .strip_suffix(&tail)
+            .filter(|base| strict_origin(base))
+            .ok_or_else(|| {
+                refused(format!(
+                    "{RECORD}: release_url is not the address of release {}",
+                    record.tag
+                ))
+            })?
+            .to_owned();
         for asset in &record.assets {
-            if !plain_asset_name(&asset.name) || !sha(&asset.sha256) || !address(&asset.url) {
+            if !plain_asset_name(&asset.name) || !sha(&asset.sha256) {
                 return Err(refused(format!(
-                    "{RECORD}: the asset {:?} has a bad name, digest or address",
+                    "{RECORD}: the asset {:?} has a bad name or digest",
                     asset.name
                 )));
             }
-            if !asset
-                .url
-                .ends_with(&format!("/{}/{}", record.tag, asset.name))
-            {
+            let expected = format!(
+                "{base}/{}/releases/download/{}/{}",
+                record.repository, record.tag, asset.name
+            );
+            if asset.url != expected {
                 return Err(refused(format!(
-                    "{RECORD}: the address of {} does not belong to the release {}",
-                    asset.name, record.tag
+                    "{RECORD}: the address of {} is not {expected}",
+                    asset.name
                 )));
             }
         }
@@ -394,6 +445,45 @@ mod tests {
             assert!(Record::parse(bad.as_bytes()).is_err(), "{from}");
         }
         assert!(Record::parse(b"{}").is_err());
+    }
+
+    #[test]
+    fn an_address_is_exactly_what_the_forge_repository_tag_and_name_make() {
+        let good = full().to_json().unwrap();
+        let origin = "https://forge.example";
+        for hostile in [
+            // Ruby interpolation, a closing quote, a newline: nothing but the one shape is accepted.
+            "https://forge.example/#{system('id')}/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-linux-x86_64",
+            "https://forge.example/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-linux-x86_64\\nsystem 'id'",
+            "https://forge.example/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-linux-x86_64\" + system(\"id\")",
+            "https://forge.example:80@evil.example/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-linux-x86_64",
+            "https://other.example/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-linux-x86_64",
+            "https://forge.example/team/other/releases/download/v1.2.0/cdct-v1.2.0-linux-x86_64",
+        ] {
+            let bad = good.replacen(
+                &format!("{origin}/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-linux-x86_64"),
+                hostile,
+                1,
+            );
+            assert_ne!(bad, good);
+            assert!(Record::parse(bad.as_bytes()).is_err(), "{hostile}");
+        }
+        // The release address too, and the repository and the origin it is made of.
+        for (from, to) in [
+            (
+                "https://forge.example/team/cdct/releases/tag/v1.2.0",
+                "https://forge.example/#{x}/team/cdct/releases/tag/v1.2.0",
+            ),
+            (
+                "\"repository\": \"team/cdct\"",
+                "\"repository\": \"team/../cdct\"",
+            ),
+            ("\"repository\": \"team/cdct\"", "\"repository\": \"team\""),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert!(Record::parse(bad.as_bytes()).is_err(), "{to}");
+        }
+        assert!(Record::parse(good.as_bytes()).is_ok());
     }
 
     #[test]

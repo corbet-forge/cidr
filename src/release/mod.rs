@@ -284,13 +284,15 @@ fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
                 )));
             }
         }
-        if brew
-            .test_args
-            .iter()
-            .any(|arg| arg.is_empty() || arg.contains(['"', '\\', '#']))
-        {
+        // Each argument goes into a string `brew test` runs through a shell: letters, digits and `._=:/+-` only.
+        if brew.test_args.iter().any(|arg| {
+            arg.is_empty()
+                || !arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._=:/+-".contains(&b))
+        }) {
             return Err(refused(format!(
-                "program {name}: homebrew.test_args holds an empty argument or one with a quote, a backslash or a hash"
+                "program {name}: homebrew.test_args may hold only letters, digits and ._=:/+- in each argument (the test runs through a shell)"
             )));
         }
         for (key, value) in [
@@ -307,7 +309,14 @@ fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
                 "program {name}: [scoop] needs a windows platform"
             )));
         }
-        if scoop.binary.as_deref().is_some_and(|value| !plain(value)) {
+        // Scoop app names: lowercase letters, digits, `-`, `_` and `.`.
+        if scoop.binary.as_deref().is_some_and(|value| {
+            value.starts_with(['.', '-'])
+                || value.is_empty()
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        }) {
             return Err(refused(format!(
                 "program {name}: scoop.binary is not a plain name"
             )));
