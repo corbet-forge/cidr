@@ -3,9 +3,13 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use cidr::worker::pack::sha256_hex;
 use cidr::worker::{build, BuildOptions, Release};
+
+/// The tests set process-wide environment variables (the fake node): one at a time.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn write_executable(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
@@ -134,6 +138,9 @@ fn toml_string(text: &str) -> String {
 
 #[test]
 fn build_end_to_end_with_fakes() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let (fake_node, env_dump) = fixture_repo(root);
@@ -341,6 +348,9 @@ fn build_end_to_end_with_fakes() {
 
 #[test]
 fn assets_outside_the_repository_are_refused() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     std::fs::create_dir_all(&root).unwrap();
