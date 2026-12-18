@@ -1,0 +1,43 @@
+{
+  "assets": {
+    "binding": "ASSETS",
+    "directory": "assets"
+  },
+  "base_dir": "worker",
+  "compatibility_date": "2026-04-25",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "d1_databases": [
+    {
+      "binding": "APP_DB",
+      "database_id": "00000000-0000-0000-0000-00000000d1d1",
+      "database_name": "example"
+    }
+  ],
+  "find_additional_modules": true,
+  "main": "worker/index.js",
+  "name": "example-ui",
+  "no_bundle": true,
+  "preview_urls": false,
+  "r2_buckets": [
+    {
+      "binding": "APP_BUCKET",
+      "bucket_name": "example",
+      "jurisdiction": "eu"
+    }
+  ],
+  "services": [
+    {
+      "binding": "RELAY",
+      "service": "example-relay"
+    }
+  ],
+  "vars": {
+    "APP_MODE": "dev",
+    "DEFAULT_TIER": "green",
+    "PUBLIC_RELAYS": "[{\"label\":\"a\",\"url\":\"wss://a.example.com/ws\"}]",
+    "RELAY_URL": "https://relay.example.com"
+  },
+  "workers_dev": false
+}

@@ -7,13 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::decl::{self, WorkerDecl};
+use crate::decl::{self, WorkerDecl, WorkerSource};
 use crate::{validate_commit, Error, Result};
 
 /// The file every release with assets carries at its root: the full commit it was built from.
 pub const RELEASE_MARKER: &str = "__release.txt";
 
 pub mod flatten;
+pub mod output;
 pub mod pack;
 
 pub use flatten::{flatten, routes_declared, IGNORED_DEFAULT_KEYS};
@@ -95,6 +96,24 @@ pub struct Release {
     pub routes_declared: Vec<Value>,
     /// Durable Object migrations.
     pub migrations: Vec<Value>,
+    /// The environment the bundle was built for (`CLOUDFLARE_ENV`: the adapter bakes that environment's vars in at build
+    /// time), when the program declares one. Only the Build Output v1 front end records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Which front end made the release, when it was not wrangler's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+/// What a release built from the Cloudflare Build Output v1 records about itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Source {
+    /// Always `build-output`.
+    pub front_end: String,
+    /// The adapter that wrote the output, `name version`.
+    pub producer: String,
+    /// Keys of the Worker's configuration that carried a value and are not in the release (declared resources owned elsewhere).
+    pub dropped: Vec<String>,
 }
 
 struct ResolvedConfig {
@@ -106,6 +125,16 @@ struct ResolvedConfig {
 /// Resolve and flatten a worker program's wrangler configuration without a build or bundle.
 pub fn resolve(repo_root: &Path, program: &WorkerDecl) -> Result<Resolved> {
     let dir = repo_root.join(&program.dir);
+    if program.source == WorkerSource::BuildOutput {
+        // Nothing runs: the output the build left is read as it is.
+        let found = output::read(repo_root, &dir, program)?;
+        return Ok(Resolved {
+            name: found.name,
+            flat: found.flat,
+            routes_declared: Vec::new(),
+            has_main: true,
+        });
+    }
     let tmp = tempfile::tempdir()?;
     Ok(resolve_config(&dir, program, &tmp)?.output)
 }
@@ -159,7 +188,14 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
 
     // Step 3: optional build command.
     if let Some(argv) = &decl.build {
-        let output = run_command(argv, &dir)?;
+        let mut env = Vec::new();
+        if decl.source == WorkerSource::BuildOutput {
+            // The adapter bakes the environment's vars into the bundle at build time.
+            if let Some(name) = &decl.env {
+                env.push(("CLOUDFLARE_ENV", name.as_str()));
+            }
+        }
+        let output = run_command_env(argv, &dir, &env)?;
         if !output.status.success() {
             let text = command_output_text(&output);
             return Err(Error::Failed(format!(
@@ -171,6 +207,10 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
         println!("step 3/9: build command completed");
     } else {
         println!("step 3/9: no build command declared");
+    }
+
+    if decl.source == WorkerSource::BuildOutput {
+        return build_from_output(options, &decl, &dir);
     }
 
     // Step 4: resolve configuration with wrangler's own reader.
@@ -287,8 +327,91 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
         routes.len()
     );
 
-    // Step 7: deterministic bundle.
-    let (bundle_bytes, files) = pack::pack(&stage)?;
+    // Steps 7 to 9: the deterministic bundle, release.json and SHA256SUMS.
+    let wrangler_version = read_wrangler_version(&decl, &dir)?;
+    write_release(
+        options,
+        &stage,
+        Staged {
+            worker_name,
+            has_main,
+            wrangler_version,
+            routes,
+            environment: None,
+            source: None,
+        },
+    )
+}
+
+/// A worker program whose source is the Cloudflare Build Output v1: read the output the build left, without wrangler, and
+/// pack the same release as the wrangler front end does.
+fn build_from_output(options: &BuildOptions, decl: &WorkerDecl, dir: &Path) -> Result<Release> {
+    println!(
+        "step 4/9: reading the Build Output v1 ({}), without wrangler",
+        decl.output
+    );
+    let found = output::read(&options.repo_root, dir, decl)?;
+    let tmp = tempfile::tempdir()?;
+    let stage = tmp.path().join("stage");
+    let modules = output::copy_bundle(&found.bundle, &stage.join("worker"))?;
+    println!("step 5/9: copied {modules} module file(s), dotfiles dropped, source maps kept");
+    if let Some(assets) = &found.assets {
+        if assets.join(RELEASE_MARKER).exists() {
+            return Err(Error::Refused(format!(
+                "the assets already contain {RELEASE_MARKER}: cidr writes it"
+            )));
+        }
+        output::copy_assets(assets, &stage.join("assets"))?;
+        std::fs::write(
+            stage.join("assets").join(RELEASE_MARKER),
+            format!("{}\n", options.commit),
+        )?;
+    }
+    std::fs::write(
+        stage.join("wrangler.json"),
+        format!("{}\n", serde_json::to_string_pretty(&found.flat)?),
+    )?;
+    println!("step 6/9: wrote flat wrangler.json (observability, triggers and migrations are not carried)");
+    let source = Source {
+        front_end: "build-output".to_owned(),
+        producer: found.producer.clone(),
+        dropped: found.dropped.clone(),
+    };
+    write_release(
+        options,
+        &stage,
+        Staged {
+            worker_name: found.name.clone(),
+            has_main: true,
+            wrangler_version: format!("build-output-v1 {}", found.producer),
+            routes: Vec::new(),
+            environment: decl.env.clone(),
+            source: Some(source),
+        },
+    )
+}
+
+/// What a front end tells the release about the Worker it staged.
+struct Staged {
+    worker_name: String,
+    has_main: bool,
+    wrangler_version: String,
+    routes: Vec<Value>,
+    environment: Option<String>,
+    source: Option<Source>,
+}
+
+/// Steps 7 to 9, shared by both front ends: the deterministic bundle, `release.json`, `SHA256SUMS`.
+fn write_release(options: &BuildOptions, stage: &Path, staged: Staged) -> Result<Release> {
+    let Staged {
+        worker_name,
+        has_main,
+        wrangler_version,
+        routes,
+        environment,
+        source,
+    } = staged;
+    let (bundle_bytes, files) = pack::pack(stage)?;
     std::fs::create_dir_all(&options.out)?;
     std::fs::write(options.out.join("bundle.tar.gz"), &bundle_bytes)?;
     let bundle_sha = pack::sha256_hex(&bundle_bytes);
@@ -297,9 +420,6 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
         files.len(),
         bundle_bytes.len()
     );
-
-    // Step 8: release.json.
-    let wrangler_version = read_wrangler_version(&decl, &dir)?;
     let release = Release {
         schema: 1,
         kind: "worker".to_owned(),
@@ -316,20 +436,19 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
         files,
         routes_declared: routes,
         migrations: Vec::new(),
+        environment,
+        source,
     };
     let release_json = format!("{}\n", serde_json::to_string_pretty(&release)?);
     std::fs::write(options.out.join("release.json"), &release_json)?;
     println!(
-        "step 8/9: wrote release.json (worker {}, wrangler {})",
+        "step 8/9: wrote release.json (worker {}, {})",
         release.worker_name, release.wrangler_version
     );
-
-    // Step 9: checksums, sorted by file name.
     let release_sha = pack::sha256_hex(release_json.as_bytes());
     let sums = format!("{bundle_sha}  bundle.tar.gz\n{release_sha}  release.json\n");
     std::fs::write(options.out.join("SHA256SUMS"), sums)?;
     println!("step 9/9: wrote SHA256SUMS");
-
     Ok(release)
 }
 
@@ -348,11 +467,16 @@ fn child_command(program: &str, cwd: &Path) -> Command {
 }
 
 fn run_command(argv: &[String], cwd: &Path) -> Result<Output> {
+    run_command_env(argv, cwd, &[])
+}
+
+fn run_command_env(argv: &[String], cwd: &Path, env: &[(&str, &str)]) -> Result<Output> {
     let program = argv
         .first()
         .ok_or_else(|| Error::Failed("empty command in release.toml".to_owned()))?;
     child_command(program, cwd)
         .args(&argv[1..])
+        .envs(env.iter().copied())
         .output()
         .map_err(|err| Error::Failed(format!("cannot run {program}: {err}")))
 }

@@ -48,6 +48,51 @@ below and are not built by `cidr worker`; programs of any other
 kind are ignored and reported as
 `skipped: kind <kind> is not built by this version`. Schema must be `1`.
 
+## Build Output v1: a Worker without wrangler
+
+A framework adapter (`@sveltejs/adapter-cloudflare` 10 and later) writes the Cloudflare Build Output v1 instead of a
+`wrangler.toml`, and `wrangler deploy` no longer bundles it. A program with `source = "build-output"` reads that output
+directly: no node, no wrangler.
+
+```toml
+[[program]]
+name = "ui"
+kind = "worker"
+dir = "ui"                              # the build runs here; the output is below it
+source = "build-output"
+env = "production"                      # CLOUDFLARE_ENV for the build; recorded in release.json
+build = ["bun", "run", "build"]         # leaves .cloudflare/output/v1 (the default `output`)
+# output = ".cloudflare/output/v1"      # optional
+# output_worker = "default"             # optional: workers/<name> of the output
+```
+
+The output holds `config.json` (the producer), `workers/<name>/worker.config.json` (camelCase, typed), `workers/<name>/bundle/`
+and `workers/<name>/assets/`. The release is the same one the wrangler front end makes (and `cidd` reads): a flat
+`wrangler.json`, `worker/` with every module keeping its path, an optional `assets/` with `__release.txt`.
+
+| `worker.config.json` | `wrangler.json` |
+| --- | --- |
+| `name`, `compatibilityDate`, `compatibilityFlags` | `name`, `compatibility_date`, `compatibility_flags` |
+| `manifest.mainModule` | `main = "worker/<mainModule>"`, `no_bundle`, `find_additional_modules`, `base_dir = "worker"` |
+| `env.X = {type: text, value}` / `{type: json, value}` | `vars.X` |
+| `env.X = {type: d1, name, id}` | `d1_databases: {binding: X, database_name, database_id}` |
+| `env.X = {type: r2, name, jurisdiction?}` | `r2_buckets: {binding: X, bucket_name, jurisdiction?}` |
+| `env.X = {type: worker, worker}` | `services: {binding: X, service}` |
+| `env.X = {type: assets}` (and the `assets` settings) | `assets: {directory: "assets", binding: X, html_handling?, not_found_handling?, run_worker_first?}` |
+| `workersDev`, `previewUrls` | both forced `false`; a configuration that turns either on is refused |
+
+* **Dropped, never carried:** `observability` and `triggers` (declared resources owned elsewhere; `release.json` names them in
+  `source.dropped` when they had a value), D1 migrations (the format has none), the `.vite` directory and every other dotfile of
+  `bundle/`. Source maps are kept. In `assets/` only `.well-known` may be a dot path; any other dotfile is refused.
+* **Refused, not guessed:** a binding of a type the reader does not know, a key of the configuration it does not know (with a value),
+  a manifest module whose declared type does not fit its file name (the upload types a module by its extension), an assets binding with
+  no assets directory, a symbolic link, an output directory that leaves the repository.
+* **The environment** is baked into the bundle by the adapter at build time and cannot be read back from the output: the program
+  declares it (`env`), the build gets it as `CLOUDFLARE_ENV`, and `release.json` records it as the string key `environment`.
+  `release.json` also carries `source` (`front_end`, `producer`, `dropped`); `wrangler_version` reads `build-output-v1 <producer>`.
+  One release is one build for one environment: each environment is its own program.
+* `cidr::worker::resolve` reads the output as it stands (the build must have run) and runs nothing.
+
 ## How a worker release is built
 
 `cidr worker build` performs these steps in order and prints one summary line
