@@ -84,6 +84,10 @@ pub struct BinaryDecl {
     /// A file of the repository whose text is the body of the release (default: one generated line).
     #[serde(default)]
     pub notes: Option<String>,
+    /// The asset a user installs on each platform: platform -> file name, with `{version}` for the released version
+    /// (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`). Every declared platform needs one; promotion
+    /// refuses a release whose plan holds a platform without its asset, and the release record names each platform's asset.
+    pub artifacts: std::collections::BTreeMap<String, String>,
     /// The product name of a repository that declares several binary programs (set by the reader, never declared).
     #[serde(skip)]
     pub product: Option<String>,
@@ -536,6 +540,7 @@ kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
 build = ["sh", "-c", "true"]
+artifacts = { linux-x86_64 = "prog-v{version}-linux" }
 "#;
 
     #[test]
@@ -596,7 +601,7 @@ build = ["sh", "-c", "true"]
             .contains("surprise"));
         write_release(
             tmp.path(),
-            "schema = 1\n[[program]]\nname = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\n",
+            "schema = 1\n[[program]]\nname = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = \"p\" }\n",
         );
         assert!(load(tmp.path()).unwrap_err().to_string().contains("build"));
     }

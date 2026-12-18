@@ -6,7 +6,7 @@
 
 use super::forge::{require_tokenless, Forge};
 use super::settle::settle_existing;
-use super::{security, version, Config, Plan, SUMS};
+use super::{artifact_name, record, security, version, Config, Plan, RECORD, SUMS};
 use crate::{Error, Result};
 use cidf::draft::{self, snapshot, sums_text, valid_sha};
 use cidf::StatusState;
@@ -413,6 +413,11 @@ fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
             "the build left a {SUMS}: cidr writes that file itself"
         )));
     }
+    if names.contains_key(RECORD) {
+        return Err(refused(format!(
+            "the build left a {RECORD}: cidr writes that file itself when the release is promoted"
+        )));
+    }
     if let Some(name) = names.keys().find(|name| is_marker(name)) {
         return Err(refused(format!(
             "the build left {name}: names of the form leg-<os>.done belong to the legs"
@@ -787,6 +792,17 @@ fn staged(work: &Path, job: &Job) -> Result<Staged> {
     Ok(staged)
 }
 
+/// The asset a user installs on `platform` in this release.
+fn artifact_of(job: &Job, platform: &str) -> Result<String> {
+    let template = job.config.artifacts.get(platform).ok_or_else(|| {
+        refused(format!(
+            "program {}: artifacts names no asset for the platform {platform}",
+            job.config.name
+        ))
+    })?;
+    Ok(artifact_name(template, &job.plan.version.to_string()))
+}
+
 /// Every declared leg has left its marker in the draft, naming this commit. A marker that is gone is accepted only for a
 /// leg that `stage` verified (`verified`): promotion removes the markers just before it publishes. Returns the legs seen.
 fn require_legs(
@@ -876,13 +892,22 @@ pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> 
         })?;
     draft.require_draft()?;
     let legs_verified = require_legs(&draft, &job, &[])?;
+    for platform in &job.plan.platforms {
+        let name = artifact_of(&job, platform)?;
+        if draft.release().file(&name).is_none() {
+            return Err(refused(format!(
+                "the draft does not hold {name}, the asset of the {platform} platform of this release: nothing is promoted"
+            )));
+        }
+    }
     let dir = work.join("draft");
     if dir.exists() && fs::read_dir(&dir)?.next().is_some() {
         return Err(refused(format!("{} is not empty", dir.display())));
     }
     fs::create_dir_all(&dir)?;
     for file in &draft.release().files {
-        if is_marker(&file.name) || job.config.is_scratch(&file.name) {
+        // The record is cidr's own and is written again by `promote`; the seal never sees it.
+        if is_marker(&file.name) || job.config.is_scratch(&file.name) || file.name == RECORD {
             continue;
         }
         draft.fetch(&file.name, &dir.join(&file.name))?;
@@ -979,6 +1004,31 @@ pub fn promote(
             draft.put(&dir.join(name))?;
         }
     }
+    // The record of the release: every file as it is now, and the asset of every platform of the plan.
+    let mut files = record::Files::new();
+    for (name, sha) in &after {
+        if name != SUMS && name != RECORD {
+            files.insert(
+                name.clone(),
+                (fs::metadata(dir.join(name))?.len(), sha.clone()),
+            );
+        }
+    }
+    for platform in &job.plan.platforms {
+        artifact_of(&job, platform)?;
+    }
+    let repository = format!("{}/{}", forge.repo.owner, forge.repo.name);
+    let release_record = record::build(
+        &job.config,
+        &job.plan,
+        &job.sha,
+        forge.base(),
+        &repository,
+        &files,
+    )?;
+    fs::write(dir.join(RECORD), release_record.to_json()?)?;
+    draft.put(&dir.join(RECORD))?;
+    let after = snapshot(&dir)?;
     // The checksum file covers every file as it is now, so it comes last.
     let sums = sums_text(&after);
     let sums_path = dir.join(SUMS);
@@ -1226,7 +1276,7 @@ mod tests {
     #[test]
     fn scratch_files_are_gone_before_the_sums_are_computed() {
         let config: Config = toml::from_str(
-            "name = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nscratch = [\"macos-tests-*\"]\n",
+            "name = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nartifacts = {}\nscratch = [\"macos-tests-*\"]\n",
         )
         .unwrap();
         let mut held = map(&[("a.bin", "1"), ("macos-tests-x86_64.tar.gz", "2")]);

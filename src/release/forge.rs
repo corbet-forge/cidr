@@ -68,6 +68,7 @@ const EXCHANGE_TIMEOUT: u64 = 3_600;
 
 /// The release API of one repository on one forge.
 pub struct Forge {
+    address: cidf::Forge,
     pub api: Box<dyn Api>,
     pub reader: Option<Box<dyn Api>>,
     pub repo: RepoId,
@@ -161,13 +162,19 @@ impl Forge {
         let api = cidf::connect(address.clone(), http.clone(), Some(Token::new(token)));
         let reader = read_token
             .filter(|token| plain_token(token))
-            .map(|token| cidf::connect(address, http, Some(Token::new(token))));
+            .map(|token| cidf::connect(address.clone(), http.clone(), Some(Token::new(token))));
         Ok(Forge {
+            address,
             api,
             reader,
             repo,
             retry_delay,
         })
+    }
+
+    /// The web address of the forge, without a trailing slash.
+    pub fn base(&self) -> &str {
+        &self.address.base
     }
 
     /// Whether a credential that can read the files of a draft is configured.

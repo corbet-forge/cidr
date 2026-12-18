@@ -26,6 +26,7 @@
 pub mod flow;
 pub mod forge;
 mod glob;
+pub mod record;
 pub mod security;
 pub mod settle;
 pub mod tiers;
@@ -47,6 +48,14 @@ pub const DRAFT_PREFIX: &str = "build-";
 
 fn refused(message: impl Into<String>) -> Error {
     Error::Refused(message.into())
+}
+
+/// The name of the machine-readable record of a release, written by `promote` into the release.
+pub const RECORD: &str = "release-record.json";
+
+/// The asset a platform's template names for `version`.
+pub fn artifact_name(template: &str, version: &str) -> String {
+    template.replace("{version}", version)
 }
 
 /// The product names that would make a leg's name ambiguous.
@@ -121,7 +130,7 @@ pub fn validate(config: &Config) -> Result<()> {
         )));
     }
     for manifest in &config.manifests {
-        if !plain_asset_name(manifest) || manifest == SUMS {
+        if !plain_asset_name(manifest) || manifest == SUMS || manifest == RECORD {
             return Err(refused(format!(
                 "program {name}: manifests: {manifest:?} is not a plain asset name (and {SUMS} is written by cidr)"
             )));
@@ -145,7 +154,12 @@ pub fn validate(config: &Config) -> Result<()> {
                 "program {name}: scratch: {glob:?} is not a glob over plain asset names"
             )));
         }
-        for held in config.manifests.iter().map(String::as_str).chain([SUMS]) {
+        for held in config
+            .manifests
+            .iter()
+            .map(String::as_str)
+            .chain([SUMS, RECORD])
+        {
             if config.is_scratch(held) {
                 return Err(refused(format!(
                     "program {name}: scratch: {glob:?} matches {held:?}, which is a manifest or {SUMS} and ships"
@@ -203,6 +217,46 @@ pub fn validate(config: &Config) -> Result<()> {
     }
     if let Some(notes) = &config.notes {
         version::check_relative(notes)?;
+    }
+    validate_artifacts(config, &all)?;
+    Ok(())
+}
+
+/// Every declared platform has the asset a user installs there, under a name nothing else in the release can have.
+fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
+    let name = &config.name;
+    for platform in platforms {
+        if !config.artifacts.contains_key(platform) {
+            return Err(refused(format!(
+                "program {name}: artifacts names no asset for the platform {platform}: every declared platform has the file a user installs there"
+            )));
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for (platform, template) in &config.artifacts {
+        if !platforms.contains(platform) {
+            return Err(refused(format!(
+                "program {name}: artifacts names {platform}, which is not a declared platform"
+            )));
+        }
+        let rest = template.replace("{version}", "");
+        if rest.contains(['{', '}']) {
+            return Err(refused(format!(
+                "program {name}: artifacts.{platform}: {template:?} may hold {{version}} and no other placeholder"
+            )));
+        }
+        let file = artifact_name(template, "0.0.0");
+        if !plain_asset_name(&file) || file == SUMS || file == RECORD || flow::is_marker(&file) {
+            return Err(refused(format!(
+                "program {name}: artifacts.{platform}: {template:?} is not a plain asset name cidr does not keep for itself"
+            )));
+        }
+        if seen.contains(&file) {
+            return Err(refused(format!(
+                "program {name}: artifacts.{platform}: {template:?} names the same asset as another platform"
+            )));
+        }
+        seen.push(file);
     }
     Ok(())
 }
@@ -298,11 +352,39 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// A program as the tests declare it; `artifacts` is made from the platforms unless the text names it.
     fn config(extra: &str) -> Config {
         let text = format!(
             "name = \"prog\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\n{extra}"
         );
-        toml::from_str(&text).unwrap()
+        let mut value: toml::Value = toml::from_str(&text).unwrap();
+        let table = value.as_table_mut().unwrap();
+        if !table.contains_key("artifacts") {
+            let listed = |key: &str| -> Vec<String> {
+                table
+                    .get(key)
+                    .and_then(toml::Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut platforms = listed("platforms");
+            platforms.extend(listed("supported").iter().map(|id| tiers::to_platform(id)));
+            let artifacts: toml::map::Map<String, toml::Value> = platforms
+                .into_iter()
+                .map(|p| {
+                    (
+                        p.clone(),
+                        toml::Value::String(format!("prog-v{{version}}-{p}")),
+                    )
+                })
+                .collect();
+            table.insert("artifacts".into(), toml::Value::Table(artifacts));
+        }
+        value.try_into().unwrap()
     }
 
     const FULL: &str = "platforms = [\"linux-x86_64\", \"linux-aarch64\", \"macos-x86_64\", \"macos-arm64\", \"windows-x86_64\"]\n\
@@ -373,7 +455,7 @@ mod tests {
     #[test]
     fn unknown_keys_are_refused() {
         assert!(toml::from_str::<Config>(
-            "name = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nknob = 1\n"
+            "name = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nartifacts = {}\nknob = 1\n"
         )
         .is_err());
         // The build command is the program's own: a declaration without one is refused too.

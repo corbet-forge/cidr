@@ -1,0 +1,421 @@
+//! The release record: what a promoted release is, in one file every channel step reads.
+//!
+//! `cidr release promote` writes `release-record.json` into the release (before `SHA256SUMS`, so the sums cover it). The
+//! channel steps (the Homebrew formula, the Scoop manifest, the registries) read it from the PUBLIC release, check it against
+//! the release's `SHA256SUMS`, and build nothing: the record names every asset, the platform it serves, its size, its
+//! sha256 and where it is downloaded from. It holds no time and no host name of its own: the same release gives the same
+//! bytes, and the addresses come from the forge the release was made on.
+use super::{artifact_name, plain_asset_name, plain_product, Config, Plan, RECORD, SUMS};
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+fn refused(message: impl Into<String>) -> Error {
+    Error::Refused(message.into())
+}
+
+/// One file of the release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asset {
+    pub name: String,
+    /// The platform this file is what a user installs on (`linux-x86_64`), when the program's `artifacts` name it.
+    pub platform: Option<String>,
+    pub size: u64,
+    pub sha256: String,
+    pub url: String,
+}
+
+/// A package built once for a registry (a crate, a tarball, a wheel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Package {
+    pub registry: String,
+    pub name: String,
+    pub file: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub schema: u32,
+    pub program: String,
+    pub product: Option<String>,
+    pub version: String,
+    pub class: String,
+    pub commit: String,
+    pub tag: String,
+    pub release_url: String,
+    pub assets: Vec<Asset>,
+    pub packages: Vec<Package>,
+}
+
+/// The size and sha256 of each file of a release, by name.
+pub type Files = BTreeMap<String, (u64, String)>;
+
+/// The record of the release of `config` at `plan`, made of `files` (every file the release holds except the sums and
+/// the record itself). Every platform of the plan must have the asset the program's `artifacts` name.
+pub fn build(
+    config: &Config,
+    plan: &Plan,
+    commit: &str,
+    forge_base: &str,
+    repository: &str,
+    files: &Files,
+) -> Result<Record> {
+    let version = plan.version.to_string();
+    let tag = config.public_tag(&plan.version);
+    for platform in &plan.platforms {
+        let template = config.artifacts.get(platform).ok_or_else(|| {
+            refused(format!(
+                "program {}: artifacts names no asset for the platform {platform}",
+                config.name
+            ))
+        })?;
+        let name = artifact_name(template, &version);
+        if !files.contains_key(&name) {
+            return Err(refused(format!(
+                "the {platform} asset {name} is not among the files of the release: a release holds the file a user installs on every platform of its plan"
+            )));
+        }
+    }
+    let platform_of: BTreeMap<String, &String> = config
+        .artifacts
+        .iter()
+        .map(|(platform, template)| (artifact_name(template, &version), platform))
+        .collect();
+    let base = forge_base.trim_end_matches('/');
+    let assets = files
+        .iter()
+        .filter(|(name, _)| name.as_str() != SUMS && name.as_str() != RECORD)
+        .map(|(name, (size, sha256))| Asset {
+            name: name.clone(),
+            platform: platform_of.get(name).map(|platform| (*platform).clone()),
+            size: *size,
+            sha256: sha256.clone(),
+            url: format!("{base}/{repository}/releases/download/{tag}/{name}"),
+        })
+        .collect();
+    Ok(Record {
+        schema: 1,
+        program: config.name.clone(),
+        product: config.product.clone(),
+        version,
+        class: plan.class.to_string(),
+        commit: commit.to_owned(),
+        release_url: format!("{base}/{repository}/releases/tag/{tag}"),
+        tag,
+        assets,
+        packages: Vec::new(),
+    })
+}
+
+impl Record {
+    /// The record as it is written: pretty JSON, a newline at the end, fixed key order.
+    pub fn to_json(&self) -> Result<String> {
+        let mut text = serde_json::to_string_pretty(self)?;
+        text.push('\n');
+        Ok(text)
+    }
+
+    /// A record read back and checked: the schema, the commit, the names, the digests, the addresses.
+    pub fn parse(bytes: &[u8]) -> Result<Record> {
+        let record: Record = serde_json::from_slice(bytes)
+            .map_err(|error| refused(format!("{RECORD} is not a release record: {error}")))?;
+        if record.schema != 1 {
+            return Err(refused(format!(
+                "{RECORD} has schema {}, this cidr reads 1",
+                record.schema
+            )));
+        }
+        super::version::Version::parse(&record.version)?;
+        if !cidf::draft::valid_sha(&record.commit) {
+            return Err(refused(format!(
+                "{RECORD}: {:?} is not a commit",
+                record.commit
+            )));
+        }
+        if let Some(product) = &record.product {
+            if !plain_product(product) {
+                return Err(refused(format!(
+                    "{RECORD}: {product:?} is not a product name"
+                )));
+            }
+        }
+        let sha = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let address =
+            |value: &str| value.starts_with("https://") || value.starts_with("http://127.0.0.1:");
+        if !address(&record.release_url) {
+            return Err(refused(format!(
+                "{RECORD}: release_url is not an https address"
+            )));
+        }
+        for asset in &record.assets {
+            if !plain_asset_name(&asset.name) || !sha(&asset.sha256) || !address(&asset.url) {
+                return Err(refused(format!(
+                    "{RECORD}: the asset {:?} has a bad name, digest or address",
+                    asset.name
+                )));
+            }
+            if !asset
+                .url
+                .ends_with(&format!("/{}/{}", record.tag, asset.name))
+            {
+                return Err(refused(format!(
+                    "{RECORD}: the address of {} does not belong to the release {}",
+                    asset.name, record.tag
+                )));
+            }
+        }
+        for package in &record.packages {
+            if !plain_asset_name(&package.file) || !sha(&package.sha256) || package.name.is_empty()
+            {
+                return Err(refused(format!(
+                    "{RECORD}: the package {:?} is malformed",
+                    package.name
+                )));
+            }
+        }
+        Ok(record)
+    }
+
+    /// The asset a user installs on `platform`.
+    pub fn asset_for(&self, platform: &str) -> Option<&Asset> {
+        self.assets
+            .iter()
+            .find(|asset| asset.platform.as_deref() == Some(platform))
+    }
+
+    /// Whether every asset's digest is the one `SHA256SUMS` (the release's own text) lists for it: the record is only as
+    /// good as the sums that cover it.
+    pub fn check_against_sums(&self, sums: &str) -> Result<()> {
+        let listed: BTreeMap<&str, &str> = sums
+            .lines()
+            .filter_map(|line| line.split_once("  "))
+            .map(|(sha, name)| (name, sha))
+            .collect();
+        for asset in &self.assets {
+            match listed.get(asset.name.as_str()) {
+                Some(sha) if *sha == asset.sha256 => {}
+                Some(_) => {
+                    return Err(refused(format!(
+                        "{RECORD} gives {} another digest than {SUMS} does",
+                        asset.name
+                    )))
+                }
+                None => {
+                    return Err(refused(format!(
+                        "{RECORD} names {}, which {SUMS} does not list",
+                        asset.name
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release::version::Version;
+
+    fn config(extra: &str) -> Config {
+        let text = format!(
+            "name = \"cdct\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nplatforms = [\"linux-x86_64\", \"macos-arm64\", \"windows-x86_64\"]\nlegs = {{ macos = [\"m\"], windows = [\"w\"] }}\nartifacts = {{ linux-x86_64 = \"cdct-v{{version}}-linux-x86_64\", macos-arm64 = \"cdct-v{{version}}-macos-arm64\", windows-x86_64 = \"cdct-v{{version}}-windows-x86_64.exe\" }}\n{extra}"
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    fn files(names: &[&str]) -> Files {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    (*name).to_owned(),
+                    (10 + i as u64, format!("{:064x}", i + 1)),
+                )
+            })
+            .collect()
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn full() -> Record {
+        let config = config("");
+        let plan = config.plan(Version::parse("1.2.0").unwrap(), None).unwrap();
+        build(
+            &config,
+            &plan,
+            SHA,
+            "https://forge.example/",
+            "team/cdct",
+            &files(&[
+                "cdct-v1.2.0-linux-x86_64",
+                "cdct-v1.2.0-macos-arm64",
+                "cdct-v1.2.0-windows-x86_64.exe",
+                "manifest.json",
+            ]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_record_names_every_asset_its_platform_size_digest_and_address() {
+        let record = full();
+        assert_eq!(
+            (
+                record.schema,
+                record.version.as_str(),
+                record.class.as_str()
+            ),
+            (1, "1.2.0", "minor")
+        );
+        assert_eq!(record.tag, "v1.2.0");
+        assert_eq!(
+            record.release_url,
+            "https://forge.example/team/cdct/releases/tag/v1.2.0"
+        );
+        let names: Vec<&str> = record.assets.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "cdct-v1.2.0-linux-x86_64",
+                "cdct-v1.2.0-macos-arm64",
+                "cdct-v1.2.0-windows-x86_64.exe",
+                "manifest.json"
+            ]
+        );
+        let mac = record.asset_for("macos-arm64").unwrap();
+        assert_eq!(mac.name, "cdct-v1.2.0-macos-arm64");
+        assert_eq!(
+            mac.url,
+            "https://forge.example/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-macos-arm64"
+        );
+        assert_eq!(record.assets[3].platform, None);
+        assert!(record.packages.is_empty());
+    }
+
+    #[test]
+    fn a_platform_of_the_plan_without_its_asset_refuses_the_record() {
+        let config = config("");
+        let plan = config.plan(Version::parse("1.2.0").unwrap(), None).unwrap();
+        let error = build(
+            &config,
+            &plan,
+            SHA,
+            "https://forge.example",
+            "team/cdct",
+            &files(&["cdct-v1.2.0-linux-x86_64", "cdct-v1.2.0-macos-arm64"]),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("windows-x86_64 asset cdct-v1.2.0-windows-x86_64.exe"),
+            "{error}"
+        );
+        // A patch holds the Linux platform alone: the other assets are not asked for.
+        let patch = config.plan(Version::parse("1.2.1").unwrap(), None).unwrap();
+        let record = build(
+            &config,
+            &patch,
+            SHA,
+            "https://forge.example",
+            "team/cdct",
+            &files(&["cdct-v1.2.1-linux-x86_64"]),
+        )
+        .unwrap();
+        assert_eq!(record.assets.len(), 1);
+        assert_eq!(record.class, "patch");
+    }
+
+    #[test]
+    fn a_product_names_its_own_tag() {
+        let mut config = config("");
+        config.product = Some("tray".into());
+        let plan = config.plan(Version::parse("1.2.1").unwrap(), None).unwrap();
+        let record = build(
+            &config,
+            &plan,
+            SHA,
+            "https://forge.example",
+            "team/cdct",
+            &files(&["cdct-v1.2.1-linux-x86_64"]),
+        )
+        .unwrap();
+        assert_eq!(
+            (record.tag.as_str(), record.product.as_deref()),
+            ("tray-v1.2.1", Some("tray"))
+        );
+        assert!(record.assets[0]
+            .url
+            .contains("/releases/download/tray-v1.2.1/"));
+    }
+
+    #[test]
+    fn the_same_release_gives_the_same_bytes_and_reads_back() {
+        let record = full();
+        let text = record.to_json().unwrap();
+        assert_eq!(text, full().to_json().unwrap());
+        assert!(text.ends_with("}\n"));
+        assert_eq!(Record::parse(text.as_bytes()).unwrap(), record);
+        // The key order is fixed: schema first, packages last.
+        assert!(text.starts_with("{\n  \"schema\": 1,\n  \"program\": \"cdct\""));
+        assert!(text.contains("\"packages\": []\n}"));
+    }
+
+    #[test]
+    fn a_malformed_record_is_refused() {
+        let good = full().to_json().unwrap();
+        for (from, to) in [
+            ("\"schema\": 1", "\"schema\": 2"),
+            ("\"version\": \"1.2.0\"", "\"version\": \"1.2\""),
+            (SHA, "abc"),
+            (
+                "https://forge.example/team/cdct/releases/tag",
+                "ftp://x/tag",
+            ),
+            (
+                "releases/download/v1.2.0/cdct-v1.2.0-linux-x86_64",
+                "releases/download/v9.9.9/cdct-v1.2.0-linux-x86_64",
+            ),
+            (
+                "\"cdct-v1.2.0-linux-x86_64\",\n      \"platform\"",
+                "\"../x\",\n      \"platform\"",
+            ),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "{from}");
+            assert!(Record::parse(bad.as_bytes()).is_err(), "{from}");
+        }
+        assert!(Record::parse(b"{}").is_err());
+    }
+
+    #[test]
+    fn the_record_is_checked_against_the_sums_that_cover_it() {
+        let record = full();
+        let sums: String = record
+            .assets
+            .iter()
+            .map(|a| format!("{}  {}\n", a.sha256, a.name))
+            .collect();
+        record.check_against_sums(&sums).unwrap();
+        let other = sums.replacen(&record.assets[0].sha256, &"f".repeat(64), 1);
+        assert!(record
+            .check_against_sums(&other)
+            .unwrap_err()
+            .to_string()
+            .contains("another digest"));
+        let without: String = sums.lines().skip(1).map(|l| format!("{l}\n")).collect();
+        assert!(record
+            .check_against_sums(&without)
+            .unwrap_err()
+            .to_string()
+            .contains("does not list"));
+    }
+}

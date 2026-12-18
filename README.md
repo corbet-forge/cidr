@@ -194,6 +194,7 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"             # Cargo.toml, package.json or pyproject.toml (a path inside the repository)
 platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]   # or supported = [...] (catalog ids, tiered)
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64", macos-arm64 = "prog-v{version}-macos-arm64", windows-x86_64 = "prog-v{version}-windows-x86_64.exe" }
 build = ["sh", ".ci/release-build.sh"]           # argv, no shell; leaves the files in $CIDR_RELEASE_DIR
 legs = { macos = ["sh", ".ci/leg-macos.sh"], windows = ["sh", ".ci/leg-windows.sh"] }
 seal = ["sh", ".ci/seal.sh"]       # optional: derives the manifests from the complete draft
@@ -213,6 +214,7 @@ notes = true                       # the release notes end with "Security and de
 | `name`, `kind` | yes | The program; `kind = "binary"`. With several binary programs each is a product (a name of lowercase letters and digits, starting with a letter): its draft is `build-<name>-<commit>` and its tag `<name>-v<version>`; a single program releases as `build-<commit>` and `v<version>`. |
 | `version` | yes | The file the version is read from (a literal version; workspace inheritance is followed; dynamic versions are refused). |
 | `platforms` or `supported` | one of them | `platforms` lists every platform of a full release (`linux-x86_64` required): a patch builds `linux-x86_64` alone, a minor or major every platform. `supported` lists catalog ids (`linux-x64`, `macos-arm64`) and the release-platforms catalog decides which a release builds: a patch builds tier `vip`, a minor `vip` and `major`, a major everything. |
+| `artifacts` | yes | The file a user installs on each declared platform: platform to name, `{version}` for the version. A platform with no entry is refused when the program is read; a release whose plan holds a platform without its asset is refused at `stage` and `promote`. |
 | `build` | yes | The build command (argv). |
 | `legs` | per OS of `platforms` | The command each platform leg runs on its label (`windows`, `macos`). |
 | `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion and may only replace the declared manifests. |
@@ -259,6 +261,15 @@ credential's file must reach only the token steps (the runner's duty).
 
 **The checkout of the job must not keep the job's credential**: the workflow's checkout step sets
 `persist-credentials: false`; otherwise the token sits in `.git/config` of the directory the build command runs in.
+
+### The release record
+
+`promote` writes `release-record.json` into the release before `SHA256SUMS`, so the sums cover it. It names the program (and
+product), version, class, commit, tag, the release's address, every asset (name, the platform it serves, size, sha256, download
+address) and the packages built for registries (none yet). It holds no time and no host name of its own: the same release gives the
+same bytes. Every channel step reads it from the public release, checks it against the release's `SHA256SUMS`, and builds
+nothing. `release-record.json` is a name cidr keeps: a build may not leave it and a manifest may not be named so; `stage` does not
+download it for the seal, and `upload` keeps one a failed promotion left.
 
 ### The flow
 

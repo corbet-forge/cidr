@@ -49,7 +49,10 @@ pub fn settle_existing(
             if config.is_receipt(&file.name) {
                 continue; // the evidence of a leg
             }
-            if file.name == super::SUMS || super::flow::is_marker(&file.name) {
+            if file.name == super::SUMS
+                || file.name == super::RECORD
+                || super::flow::is_marker(&file.name)
+            {
                 continue; // promotion's sums of an earlier try, a leg's marker: both are cidr's own and are written again
             }
             return Err(refused(format!(
