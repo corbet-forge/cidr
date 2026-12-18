@@ -469,12 +469,22 @@ a leg's command also `CIDR_RELEASE_IN`.
 The pipeline builds, tests, packages and makes the release (its assets and `release-record.json`) with the job token only. No
 publication credential is an Actions secret. The last step of the pipeline starts a host unit, and the unit runs
 `cidr release publish`: it holds the credentials as files of its credentials directory and runs no repository code. The release
-table is read as data from the forge at the tagged commit; every file that goes to a registry is an asset of the release,
-checked against the record and uploaded byte for byte through the registry's own HTTP interface (never a tool that repackages).
+table is read as data from the forge at the tagged commit; every file that goes to a registry is uploaded byte for byte
+through the registry's own HTTP interface (never a tool that repackages). Where the bytes come from depends on the channel,
+because a release asset is a file any workflow run of the repository can replace:
+
+| Channels | Bytes from | Who can replace them | What binds them |
+| --- | --- | --- | --- |
+| `crates`, `npm`, `pypi`, `aur` (the package channels) | the build unit's spool, `--from DIR`: `packages.json` and the files it names, written by the credential-less build unit (`cidr release build`) | only the build unit's account and root: the unit refuses a node owned by anybody else, writable by group or others, a symlink anywhere on the path, a file with more than one link | the manifest's digests, and the manifest's repository, program, version, tag and commit against the gated release |
+| `homebrew`, `scoop`, `deb` (the binary channels) | the release's assets (a formula and a manifest name their digests; the Debian registry takes the file) | any job token of the repository, so the next column is required | the commit status `release-sums/<tag>` must carry the digest of the `SHA256SUMS` fetched (every status of that context, at least one `success`) |
+
+A package channel in the plan with no `--from` refuses the run before any credential is read; a binary channel with no or a
+conflicting `release-sums/<tag>` status does the same.
 
 ```sh
 cidr release publish --forge https://forge.example --repo owner/name --tag v1.2.0 --commit <40 hex> \
-  --signer <user> --permit /etc/release/permit.toml --state /var/lib/release-publish
+  --signer <user> --permit /etc/release/permit.toml --state /var/lib/release-publish \
+  --from /var/lib/release-build/spool/<commit> --build-owner release-build
 ```
 
 1. **Gates, before any publication credential is read** (only `forge-write`, the forge's own, is): the tag is annotated and the
@@ -483,14 +493,16 @@ cidr release publish --forge https://forge.example --repo owner/name --tag v1.2.
    status but this flow's own: `release-publish`, `release-sums/<tag>`, and the jobs of the release workflow, `release / <job>` and
    `release-<program> / <job>`; a CI job that merely starts with "release" counts; a list of statuses the forge says is longer than
    what was read, or that stopped at the page limit, is refused, for a red status could be missing from it; a commit with none is
-   judged by its newest run of `--ci-workflow`; a pending one is waited for, `--ci-wait` seconds); the release is public, its `release-record.json` is the file `SHA256SUMS` covers, every
-   asset's and package's digest in the record is the sums' digest, every size is the forge's, every address is on this forge, and
-   every file that will be uploaded is downloaded and its bytes checked. For a channel whose bytes are the release's own assets
-   (`homebrew`, `scoop`, `deb`: the formula or manifest is generated from the record's digests and addresses, the Debian registry
-   takes the file), the status `release-sums/<tag>` of the commit must also agree with the `SHA256SUMS` just fetched: every
-   status of that context carries its digest and at least one is `success` (a release asset can be replaced by any job of the
-   repository, the binding can only be added to: tamper-evident, not tamper-proof). No status, another digest, a conflicting
-   one or a list that may be cut short refuses the run before any credential of a channel is read.
+   judged by its newest run of `--ci-workflow`; a pending one is waited for, `--ci-wait` seconds); the release is public, its
+   `release-record.json` is the file `SHA256SUMS` covers, every asset's and package's digest in the record is the sums' digest,
+   every size is the forge's, every address is on this forge. For a channel whose bytes are the release's own assets (`homebrew`,
+   `scoop`, `deb`: the formula or manifest is generated from the record's digests and addresses, the Debian registry takes the
+   file) the status `release-sums/<tag>` of the commit must also agree with the `SHA256SUMS` just fetched: every status of that
+   context carries its digest and at least one is `success` (a release asset can be replaced by any job of the repository, the
+   binding can only be added to: tamper-evident, not tamper-proof), and the files are downloaded and checked against the record.
+   No status, another digest, a conflicting one or a list that may be cut short refuses the run before any credential of a channel
+   is read. For a package channel (`crates`, `npm`, `pypi`, `aur`) the spool is opened (ownership, modes, links, digests, the
+   release it was built for) and every file read once.
 2. **The plan.** What the program asks for (`channels = ["crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst",
    "deb"]` in `.ci/release.toml`) and what the permit allows are two things. A channel asked for and not allowed refuses the run
    by name; one allowed and not asked for is left alone. The permit is a TOML file of the owner's:

@@ -185,6 +185,17 @@ struct PublishArgs {
     /// The unit's state directory: the pacing ledger and the local journal.
     #[arg(long)]
     state: PathBuf,
+    /// The build unit's spool: where crates, npm, PyPI and the AUR take their bytes (`packages.json` and its files). An
+    /// absolute path without a symlink; only read. Required when the plan holds one of those channels.
+    #[arg(long, requires = "build_owner")]
+    from: Option<PathBuf>,
+    /// The build unit's account (a name or a numeric uid): the spool must be owned by it or by root.
+    #[arg(long, requires = "from")]
+    build_owner: Option<String>,
+    /// Further uids accepted as owners of the directories ABOVE the spool, for a host where root is not uid 0 (a user
+    /// namespace or a container).
+    #[arg(long = "from-trust-above", requires = "from")]
+    from_trust_above: Vec<u32>,
     /// Read and plan only: no credential is read, nothing is uploaded.
     #[arg(long)]
     dry_run: bool,
@@ -285,6 +296,14 @@ fn publish_release(args: PublishArgs) -> cidr::Result<std::process::ExitCode> {
         branch: args.branch.clone(),
         permit: args.permit.clone(),
         state: args.state.clone(),
+        from: match (&args.from, &args.build_owner) {
+            (Some(dir), Some(owner)) => Some(cidr::publish::spool::SpoolConfig {
+                dir: dir.clone(),
+                owner: cidr::publish::spool::resolve_owner(owner)?,
+                ancestors_also_owned_by: args.from_trust_above.clone(),
+            }),
+            _ => None,
+        },
         endpoints,
         aur_known_hosts: args.aur_known_hosts.clone(),
         dry_run: args.dry_run,

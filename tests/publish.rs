@@ -6,6 +6,7 @@ mod support;
 use cidr::release::record::{Asset, Package, Record};
 use sha2::{Digest, Sha256};
 use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use support::{Fake, SHA};
@@ -77,6 +78,15 @@ struct Rig {
     fake: Fake,
     dir: tempfile::TempDir,
     krate: Vec<u8>,
+    /// Whether the unit is started with `--from` (the default), and the account it is told built the spool.
+    from: std::cell::Cell<bool>,
+    build_owner: std::cell::Cell<u32>,
+}
+
+impl Rig {
+    fn spool(&self) -> PathBuf {
+        self.dir.path().join("build").join("spool")
+    }
 }
 
 impl Rig {
@@ -113,25 +123,18 @@ impl Rig {
             tag: TAG.into(),
             release_url: format!("{base}/o/r/releases/tag/{TAG}"),
             assets,
-            packages: vec![
-                Package {
-                    registry: "crates".into(),
-                    name: "thing".into(),
-                    file: "thing-1.2.0.crate".into(),
-                    sha256: sha256(&krate),
-                },
-                Package {
-                    registry: "deb".into(),
-                    name: "prog".into(),
-                    file: DEB_FILE.into(),
-                    sha256: sha256(DEB_BYTES),
-                },
-            ],
+            packages: vec![Package {
+                registry: "deb".into(),
+                name: "prog".into(),
+                file: DEB_FILE.into(),
+                sha256: sha256(DEB_BYTES),
+            }],
         };
         let record_bytes = record.to_json().unwrap().into_bytes();
         let mut files: Vec<(String, Vec<u8>)> = vec![
             ("prog-linux-x86_64".into(), linux),
-            ("thing-1.2.0.crate".into(), krate.clone()),
+            // A file of the release under the crate's name that is not the build unit's: no channel may take it.
+            ("thing-1.2.0.crate".into(), b"a replaced crate".to_vec()),
             (DEB_FILE.into(), DEB_BYTES.to_vec()),
             ("release-record.json".into(), record_bytes),
         ];
@@ -198,7 +201,33 @@ impl Rig {
             std::fs::write(dir.path().join("creds").join(name), format!("{value}\n")).unwrap();
         }
         std::fs::write(dir.path().join("permit.toml"), permit).unwrap();
-        Rig { fake, dir, krate }
+        // The build unit's spool: its manifest and the crate, in a directory only the build account (here the test's own) writes.
+        let spool = dir.path().join("build").join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        for tight in [
+            dir.path().to_path_buf(),
+            dir.path().join("build"),
+            spool.clone(),
+        ] {
+            std::fs::set_permissions(&tight, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(spool.join("thing-1.2.0.crate"), &krate).unwrap();
+        let manifest = format!(
+            r#"{{"schema":1,"repository":"o/r","program":"prog","version":"1.2.0","tag":"{TAG}","commit":"{SHA}","packages":[{{"registry":"crates","name":"thing","file":"thing-1.2.0.crate","sha256":"{}"}}]}}"#,
+            sha256(&krate)
+        );
+        std::fs::write(spool.join("packages.json"), manifest).unwrap();
+        for file in ["thing-1.2.0.crate", "packages.json"] {
+            std::fs::set_permissions(spool.join(file), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        Rig {
+            fake,
+            dir,
+            krate,
+            from: std::cell::Cell::new(true),
+            build_owner: std::cell::Cell::new(me()),
+        }
     }
 
     fn creds(&self) -> PathBuf {
@@ -244,6 +273,13 @@ impl Rig {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("CREDENTIALS_DIRECTORY", self.creds());
+        if self.from.get() {
+            command
+                .arg("--from")
+                .arg(self.spool().canonicalize().unwrap())
+                .args(["--build-owner", &self.build_owner.get().to_string()])
+                .args(trusted_above(&self.spool()));
+        }
         command
     }
 
@@ -276,6 +312,25 @@ impl Rig {
     fn state(&self) -> PathBuf {
         self.dir.path().join("state")
     }
+}
+
+fn me() -> u32 {
+    std::fs::metadata("/proc/self").unwrap().uid()
+}
+
+/// `--from-trust-above UID` for every directory above the spool that is not the test's own: on a host where root is not uid 0
+/// (a user namespace) /tmp is root's under another number.
+fn trusted_above(spool: &std::path::Path) -> Vec<String> {
+    let real = spool.canonicalize().unwrap();
+    let mut args = Vec::new();
+    for above in real.ancestors().skip(1) {
+        if above.as_os_str().is_empty() {
+            continue;
+        }
+        args.push("--from-trust-above".to_owned());
+        args.push(std::fs::metadata(above).unwrap().uid().to_string());
+    }
+    args
 }
 
 fn line_of<'a>(stdout: &'a str, id: &str) -> &'a str {
@@ -472,6 +527,46 @@ fn the_gates_refuse_before_any_publication_credential_is_read() {
             "a statuses list the forge counts as longer than what was read",
             Box::new(|r| r.fake.with(|s| s.status_total = Some(500))),
             "may be cut short",
+        ),
+        (
+            "a package spool whose crate changed after its manifest was written",
+            Box::new(|r| {
+                std::fs::write(r.spool().join("thing-1.2.0.crate"), b"swapped").unwrap();
+                std::fs::set_permissions(
+                    r.spool().join("thing-1.2.0.crate"),
+                    std::fs::Permissions::from_mode(0o644),
+                )
+                .unwrap();
+            }),
+            "changed after the manifest",
+        ),
+        (
+            "a package spool built for another commit",
+            Box::new(|r| {
+                let text = std::fs::read_to_string(r.spool().join("packages.json")).unwrap();
+                std::fs::write(
+                    r.spool().join("packages.json"),
+                    text.replace(SHA, &"e".repeat(40)),
+                )
+                .unwrap();
+            }),
+            "built for the commit",
+        ),
+        (
+            "a package spool that others can write",
+            Box::new(|r| {
+                std::fs::set_permissions(r.spool(), std::fs::Permissions::from_mode(0o777)).unwrap()
+            }),
+            "writable by group or others",
+        ),
+        (
+            "a symlinked crate in the package spool",
+            Box::new(|r| {
+                let crate_file = r.spool().join("thing-1.2.0.crate");
+                std::fs::rename(&crate_file, r.spool().join("real")).unwrap();
+                std::os::unix::fs::symlink(r.spool().join("real"), &crate_file).unwrap();
+            }),
+            "is a symlink",
         ),
         (
             "a draft",
@@ -829,11 +924,11 @@ thing = "https://example.org/o/r.git"
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("hold no key"), "{stdout}");
-    // With a key the channel goes on to the record, which here names no aur package.
+    // With a key the channel goes on to the record, which here holds no aur package.
     std::fs::write(&empty, "aur.archlinux.org ssh-ed25519 AAAA\n").unwrap();
     let out = rig.run(&["--dry-run", "--aur-known-hosts", empty.to_str().unwrap()]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("names no aur package"), "{stdout}");
+    assert!(stdout.contains("holds no aur package"), "{stdout}");
 }
 
 #[test]
@@ -918,4 +1013,79 @@ fn the_credentials_are_files_a_channel_reads_only_its_own_and_none_comes_from_th
                 && !text.contains(support::CRATES)
         );
     }
+}
+
+#[test]
+fn a_package_channel_takes_its_bytes_only_from_the_build_units_spool() {
+    // No spool given: refused before any credential is read, nothing goes out.
+    let rig = Rig::new();
+    rig.from.set(false);
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("only from the build unit's spool"),
+        "{error}"
+    );
+    rig.fake.with(|s| {
+        assert_eq!(s.crate_uploads, 0);
+        assert!(s.tap_files.is_empty());
+    });
+
+    // With a spool, the release's own file of the same name (replaced by a job token) is never read: the bytes of the crates.io
+    // upload are the spool's.
+    let rig = Rig::new();
+    rig.ok(&[]);
+    rig.fake.with(|s| {
+        assert_eq!(
+            s.crates[&("thing".to_owned(), "1.2.0".to_owned())],
+            sha256(&rig.krate)
+        );
+        assert_ne!(sha256(b"a replaced crate"), sha256(&rig.krate));
+    });
+
+    // A spool owned by neither root nor the build account is refused (skipped for a test run as root).
+    if me() != 0 {
+        let rig = Rig::new();
+        rig.build_owner.set(me() + 1);
+        let out = rig.run(&[]);
+        assert_eq!(out.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("not by root or the build unit's account"),
+            "{error}"
+        );
+        assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+    }
+}
+
+#[test]
+fn only_a_binary_channel_needs_the_release_sums_status() {
+    // A table that asks for crates alone (bytes from the spool) goes through without any release-sums status ...
+    let table = TABLE.replace(
+        "channels = [\"crates\", \"homebrew\", \"deb\"]",
+        "channels = [\"crates\"]",
+    );
+    let rig = Rig::with(&table, PERMIT, true);
+    rig.fake.with(|s| {
+        s.statuses.remove(&format!("release-sums/{TAG}"));
+    });
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "crates:thing").contains("\tcomplete\t"),
+        "{out}"
+    );
+    // ... and one that asks for a binary channel does not.
+    let table = TABLE.replace(
+        "channels = [\"crates\", \"homebrew\", \"deb\"]",
+        "channels = [\"homebrew\"]",
+    );
+    let rig = Rig::with(&table, PERMIT, true);
+    rig.fake.with(|s| {
+        s.statuses.remove(&format!("release-sums/{TAG}"));
+    });
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has no release-sums/v1.2.0 status"));
+    rig.fake.with(|s| assert!(s.tap_files.is_empty()));
 }

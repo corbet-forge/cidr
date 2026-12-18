@@ -7,8 +7,9 @@
 //!    with no status is judged by its newest run of the CI workflow. A status list the forge says is longer than what was read,
 //!    or that stopped at the page limit, is refused: a red status could be missing from it.
 //! 4. The release is public, its `release-record.json` is the file `SHA256SUMS` covers, every asset's digest in the record is
-//!    the sums' digest and every size is the forge's, every address is on this forge. The files that will be uploaded are
-//!    downloaded and their bytes are checked against the record before they are handed to anything.
+//!    the sums' digest and every size is the forge's, every address is on this forge. The files of a binary channel
+//!    that will be uploaded are downloaded and their bytes are checked against the record before they are handed to anything
+//!    ([`fetch_verified`]); the bytes of a package channel are the spool's ([`super::spool`]), never the release's.
 use crate::release::channels::read_release;
 use crate::release::forge::Forge;
 use crate::release::record::Record;

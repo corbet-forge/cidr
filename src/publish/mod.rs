@@ -3,13 +3,16 @@
 //! The pipeline builds, tests, packages and makes the release with its assets and `release-record.json` using the job token
 //! only. Its last step starts a host unit, and the unit runs this. It holds the publication credentials as files of its
 //! credentials directory and runs no repository code: the release table is read as data from the forge at the tagged commit,
-//! and every file that goes to a registry is an asset of the release, byte for byte.
+//! and every file that goes to a registry goes byte for byte: the package channels (crates, npm, PyPI, the AUR) from the
+//! build unit's spool ([`spool`]), the binary channels (Homebrew, Scoop, Debian) from the release's assets bound by the
+//! commit status `release-sums/<tag>`.
 //!
 //! 1. [`gates`]: the tag's signature, the commit on `main`, its CI, the release record against `SHA256SUMS` and every asset's
 //!    digest: before any publication credential is read.
 //!    A list of commit statuses that may be cut short is never judged. When the plan holds a channel whose bytes are the
 //!    release's own assets ([`BINARY_CHANNELS`]), the commit status `release-sums/<tag>` must also agree with the
-//!    `SHA256SUMS` fetched ([`crate::release::binding::check`]).
+//!    `SHA256SUMS` fetched ([`crate::release::binding::check`]); when it holds a package channel ([`spool::SPOOL_REGISTRIES`]),
+//!    the spool is opened and every file in it read and checked once.
 //! 2. The plan: what the table asks for ([`crate::decl::BinaryDecl::channels`]) and what the [`permit`] allows; a disagreement
 //!    refuses the run by name.
 //! 3. Every destination ([`dest`]) concurrently, each under the rules of [`engine`]: identity instead of "exists", pacing per
@@ -22,6 +25,7 @@ pub mod journal;
 pub mod ledger;
 pub mod permit;
 pub mod secret;
+pub mod spool;
 
 use crate::decl::{self, BinaryDecl};
 use crate::release::binding;
@@ -68,6 +72,9 @@ pub struct Options {
     pub permit: PathBuf,
     /// The unit's state directory: the pacing ledger and the journal on the host.
     pub state: PathBuf,
+    /// The build unit's spool, where the package channels (crates, npm, PyPI, the AUR) take their bytes; none when the table
+    /// asks for no package channel.
+    pub from: Option<spool::SpoolConfig>,
     pub endpoints: Endpoints,
     /// The AUR's host keys as a `known_hosts` file the unit was given: a push over ssh is checked against it and nothing else.
     pub aur_known_hosts: Option<PathBuf>,
@@ -226,19 +233,38 @@ fn plan_channel<'a>(
     config: &BinaryDecl,
     entry: &permit::Entry,
     work: &std::path::Path,
+    spool: Option<&spool::PackageSpool>,
 ) -> Vec<Planned<'a>> {
     let fail = |text: String| vec![Planned::Done(channel.to_owned(), Outcome::Failed(text))];
     let endpoints = options.endpoints.clone();
     let fetch = |file: &str| gates::fetch_verified(forge, &record.tag, record, file);
     match channel {
         "crates" | "npm" | "pypi" | "deb" => {
-            let list = packages(record, if channel == "deb" { "deb" } else { channel });
+            // The package channels take their bytes from the build unit's spool and from nothing else; the Debian registry
+            // takes the release's own file (a binary channel: the binding above vouches for the sums it was checked against).
+            let package_channel = channel != "deb";
+            let list: Vec<&crate::release::record::Package> = if package_channel {
+                let Some(spool) = spool else {
+                    return fail(format!("the {channel} channel has no package spool"));
+                };
+                spool.packages(channel)
+            } else {
+                packages(record, "deb")
+            };
             if list.is_empty() {
-                return fail(format!("the table asks for {channel} and the release record names no {channel} package"));
+                return fail(if package_channel {
+                    format!("the table asks for {channel} and the package spool holds no {channel} package")
+                } else {
+                    "the table asks for deb and the release record names no deb package".to_owned()
+                });
             }
             let mut out = Vec::new();
             for package in list {
-                let bytes = match fetch(&package.file) {
+                let bytes = match (package_channel, spool) {
+                    (true, Some(spool)) => spool.bytes(package),
+                    _ => fetch(&package.file),
+                };
+                let bytes = match bytes {
                     Ok(bytes) => bytes,
                     Err(error) => return fail(format!("{}: {error}", package.file)),
                 };
@@ -303,26 +329,35 @@ fn plan_channel<'a>(
                 }
                 None => {}
             }
-            let list = packages(record, "aur");
+            let Some(spool) = spool else {
+                return fail("the aur channel has no package spool".into());
+            };
+            let list = spool.packages("aur");
             let names: Vec<&str> = {
                 let mut names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+                names.sort_unstable();
                 names.dedup();
                 names
             };
             if names.is_empty() {
-                return fail("the table asks for aur and the release record names no aur package".into());
+                return fail("the table asks for aur and the package spool holds no aur package".into());
             }
             let Some(spec) = &entry.aur else {
                 return fail("the permit names no [aur] author and sources".into());
             };
             let mut out = Vec::new();
             for name in names {
+                // The recipe is `PKGBUILD` and `.SRCINFO` of the package: the last component of the manifest's path.
                 let get = |file: &str| -> Result<Vec<u8>> {
                     let package = list
                         .iter()
-                        .find(|p| p.name == name && p.file == file)
-                        .ok_or_else(|| refused(format!("the record holds no {file} for the AUR package {name}")))?;
-                    fetch(&package.file)
+                        .find(|p| p.name == name && p.file.rsplit('/').next() == Some(file))
+                        .ok_or_else(|| {
+                            refused(format!(
+                                "the package spool holds no {file} for the AUR package {name}"
+                            ))
+                        })?;
+                    spool.bytes(package)
                 };
                 let (pkgbuild, srcinfo) = match (get("PKGBUILD"), get(".SRCINFO")) {
                     (Ok(a), Ok(b)) => (a, b),
@@ -484,6 +519,28 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
         })?
         .clone();
     let channels = permit::effective(&entry, &config.channels)?;
+    // The package channels take their bytes from the build unit's spool and nothing else: a release asset is no source for
+    // what goes to a registry under a key. The spool is checked now, before any credential of theirs is read.
+    let spool = if channels
+        .iter()
+        .any(|channel| spool::SPOOL_REGISTRIES.contains(&channel.as_str()))
+    {
+        let config = options.from.as_ref().ok_or_else(|| {
+            refused(
+                "the table asks for a package channel (crates, npm, pypi, aur): its bytes come only from the build unit's spool; give --from DIR and --build-owner ACCOUNT",
+            )
+        })?;
+        let opened = spool::PackageSpool::open(config)?;
+        opened.for_release(&record, &verified.commit)?;
+        eprintln!(
+            "cidr release publish: gate spool: {} is the build unit's, for {}",
+            config.dir.display(),
+            record.tag
+        );
+        Some(opened)
+    } else {
+        None
+    };
     // The channels whose bytes are assets of the release, which any job of the repository can write, take them only when the
     // status of the release's own tag binds exactly the SHA256SUMS fetched: before any credential of theirs is read.
     if channels
@@ -518,6 +575,7 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             &config,
             &entry,
             work.path(),
+            spool.as_ref(),
         ));
     }
 
