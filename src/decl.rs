@@ -413,6 +413,20 @@ fn validate(worker: &WorkerDecl) -> Result<()> {
     check_argv(&worker.wrangler, "wrangler", &worker.name)?;
     if worker.source == WorkerSource::BuildOutput {
         check_relative(&worker.output, "output", false)?;
+        // The output is not wrangler's: its keys do not apply and would be silently ignored.
+        if worker.config != default_config() || worker.wrangler != default_wrangler() {
+            return Err(Error::Refused(format!(
+                "program {}: source = \"build-output\" reads no wrangler configuration; remove config and wrangler",
+                worker.name
+            )));
+        }
+        // A prebuilt output cannot be vouched for: the environment is baked in at build time, by the build cidr runs.
+        if worker.env.is_some() && worker.build.is_none() {
+            return Err(Error::Refused(format!(
+                "program {}: env needs a build: the environment is baked into the output when it is built",
+                worker.name
+            )));
+        }
         let plain = |value: &str| {
             !value.is_empty()
                 && !value.starts_with('.')
@@ -771,11 +785,23 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
                 "output_worker",
             ),
             (
-                "source = \"build-output\"\nenv = \"prod uction\"\n",
+                "source = \"build-output\"\nenv = \"prod uction\"\nbuild = [\"true\"]\n",
                 "environment name",
             ),
             (
-                "source = \"build-output\"\nenv = \"prod;id\"\n",
+                "source = \"build-output\"\nenv = \"production\"\n",
+                "env needs a build",
+            ),
+            (
+                "source = \"build-output\"\nconfig = \"wrangler.jsonc\"\n",
+                "reads no wrangler configuration",
+            ),
+            (
+                "source = \"build-output\"\nwrangler = [\"npx\", \"wrangler\"]\n",
+                "reads no wrangler configuration",
+            ),
+            (
+                "source = \"build-output\"\nenv = \"prod;id\"\nbuild = [\"true\"]\n",
                 "environment name",
             ),
         ] {

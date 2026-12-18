@@ -131,7 +131,7 @@ pub fn resolve(repo_root: &Path, program: &WorkerDecl) -> Result<Resolved> {
         return Ok(Resolved {
             name: found.name,
             flat: found.flat,
-            routes_declared: Vec::new(),
+            routes_declared: found.routes,
             has_main: true,
         });
     }
@@ -188,6 +188,16 @@ pub fn build(options: &BuildOptions) -> Result<Release> {
 
     // Step 3: optional build command.
     if let Some(argv) = &decl.build {
+        // A build starts from nothing: an output left in the checkout is not the build's and would be shipped as if it were.
+        if decl.source == WorkerSource::BuildOutput {
+            let left = dir.join(&decl.output);
+            if std::fs::symlink_metadata(&left).is_ok() {
+                return Err(Error::Refused(format!(
+                    "{} exists before the build runs: a build starts from nothing (remove it)",
+                    left.display()
+                )));
+            }
+        }
         let mut env = Vec::new();
         if decl.source == WorkerSource::BuildOutput {
             // The adapter bakes the environment's vars into the bundle at build time.
@@ -384,7 +394,7 @@ fn build_from_output(options: &BuildOptions, decl: &WorkerDecl, dir: &Path) -> R
             worker_name: found.name.clone(),
             has_main: true,
             wrangler_version: format!("build-output-v1 {}", found.producer),
-            routes: Vec::new(),
+            routes: found.routes.clone(),
             environment: decl.env.clone(),
             source: Some(source),
         },

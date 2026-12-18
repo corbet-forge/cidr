@@ -13,12 +13,15 @@
 //! module keeping its path), and `assets/`. What it decides:
 //!
 //! * **Dropped, never carried:** `observability` and `triggers` (they are declared resources owned elsewhere, the release
-//!   names them in `source.dropped` when they had a value), the `.vite` directory and every other dotfile of `bundle/`,
+//!   names them in `source.dropped` when they had a value: `observability`, `triggers:<type>`; the `fetch` triggers also
+//!   become `routes_declared`), a `secret` binding (the delivery carries existing secrets over), the `.vite` directory and every other dotfile of `bundle/`,
 //!   D1 migrations (the format carries none).
 //! * **Kept:** source maps, `_headers` and `_redirects` and `.well-known` of the assets.
 //! * **Forced off:** `workers_dev` and `preview_urls`; a configuration that turns either on is refused.
 //! * **Refused, not guessed:** a binding of a type this reader does not know, a key of the configuration it does not know
 //!   (with a value), a module whose declared type does not match its file, a binding that needs assets when there are none.
+//! * **Never followed:** a symbolic link anywhere in the output (the directories and files this reader opens, and every file
+//!   it copies): the release holds only files inside the repository.
 //! * The environment (`CLOUDFLARE_ENV`) is baked into the bundle at build time; the program declares it and the release
 //!   records it. It cannot be read back from the output.
 
@@ -45,7 +48,9 @@ struct Producer {
 /// `config.json` of the output.
 #[derive(Debug, Deserialize)]
 struct OutputConfig {
-    producer: Producer,
+    /// Optional in Cloudflare's schema (`buildContext` is the required key).
+    #[serde(default)]
+    producer: Option<Producer>,
 }
 
 /// One entry of the `env` map.
@@ -62,11 +67,13 @@ enum Binding {
         #[serde(default)]
         jurisdiction: Option<String>,
     },
+    /// A service binding to another Worker. The schema also has `exportName` and `props` (an entrypoint and its
+    /// properties): neither is carried by the release, so a binding that has either is refused as an unknown field.
     Worker {
         worker: String,
-        #[serde(default)]
-        entrypoint: Option<String>,
     },
+    /// A secret the Worker declares: its value lives in Cloudflare and the delivery carries existing secrets over.
+    Secret {},
     Text {
         value: String,
     },
@@ -129,6 +136,8 @@ pub struct Output {
     pub producer: String,
     /// The keys of the configuration that carried a value and were dropped.
     pub dropped: Vec<String>,
+    /// The `fetch` triggers, as routes (held by OpenTofu, recorded in the release as the wrangler front end does).
+    pub routes: Vec<Value>,
 }
 
 fn is_default(value: &Value) -> bool {
@@ -169,8 +178,11 @@ pub fn read(repo_root: &Path, dir: &Path, decl: &WorkerDecl) -> Result<Output> {
             output.display()
         )));
     }
+    not_a_link(&output.join("config.json"))?;
     let config: OutputConfig = read_json(&output.join("config.json"))?;
+    not_a_link(&output.join("workers"))?;
     let worker_dir = output.join("workers").join(&decl.output_worker);
+    not_a_link(&worker_dir)?;
     if !worker_dir.is_dir() {
         return Err(Error::Failed(format!(
             "the output holds no Worker {} ({} does not exist)",
@@ -178,6 +190,7 @@ pub fn read(repo_root: &Path, dir: &Path, decl: &WorkerDecl) -> Result<Output> {
             worker_dir.display()
         )));
     }
+    not_a_link(&worker_dir.join("worker.config.json"))?;
     let worker: WorkerConfig = read_json(&worker_dir.join("worker.config.json"))?;
     let unknown: Vec<&str> = worker
         .rest
@@ -221,6 +234,7 @@ pub fn read(repo_root: &Path, dir: &Path, decl: &WorkerDecl) -> Result<Output> {
     }
 
     let bundle = worker_dir.join("bundle");
+    not_a_link(&bundle)?;
     let main = &worker.manifest.main_module;
     check_module_path(main)?;
     if !bundle.join(main).is_file() {
@@ -297,13 +311,10 @@ pub fn read(repo_root: &Path, dir: &Path, decl: &WorkerDecl) -> Result<Output> {
                 }
                 r2.push(item);
             }
-            Binding::Worker { worker, entrypoint } => {
-                let mut item = json!({"binding": binding, "service": worker});
-                if let Some(entrypoint) = entrypoint.as_deref().filter(|e| !e.is_empty()) {
-                    item["entrypoint"] = json!(entrypoint);
-                }
-                services.push(item);
+            Binding::Worker { worker } => {
+                services.push(json!({"binding": binding, "service": worker}));
             }
+            Binding::Secret {} => {}
             Binding::Assets {} => assets_binding = Some(binding.clone()),
         }
     }
@@ -321,6 +332,7 @@ pub fn read(repo_root: &Path, dir: &Path, decl: &WorkerDecl) -> Result<Output> {
     }
 
     let assets_dir = worker_dir.join("assets");
+    not_a_link(&assets_dir)?;
     let assets = if assets_dir.is_dir() {
         let mut object = assets_config(&worker.assets)?;
         object.insert("directory".into(), json!("assets"));
@@ -341,17 +353,68 @@ pub fn read(repo_root: &Path, dir: &Path, decl: &WorkerDecl) -> Result<Output> {
     if !is_default(&worker.observability) {
         dropped.push("observability".to_owned());
     }
-    if !is_default(&worker.triggers) {
-        dropped.push("triggers".to_owned());
-    }
+    let (kinds, routes) = triggers(&worker.triggers)?;
+    dropped.extend(kinds.into_iter().map(|kind| format!("triggers:{kind}")));
     Ok(Output {
         name: worker.name,
         flat: Value::Object(flat),
         bundle,
         assets,
-        producer: format!("{} {}", config.producer.name, config.producer.version),
+        producer: config.producer.map_or_else(
+            || "unknown".to_owned(),
+            |p| format!("{} {}", p.name, p.version),
+        ),
         dropped,
+        routes,
     })
+}
+
+/// The trigger types the Worker declares (sorted, each once) and its `fetch` triggers as routes. The shapes are those of
+/// Cloudflare's schema: `email`, `fetch`, `queue`, `scheduled`, `connect`; anything else is refused.
+fn triggers(value: &Value) -> Result<(Vec<String>, Vec<Value>)> {
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut routes = Vec::new();
+    let items = match value {
+        Value::Array(items) => items.as_slice(),
+        Value::Null => &[],
+        other => return Err(refused(format!("triggers must be a list, not {other}"))),
+    };
+    for item in items {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refused("a trigger has no type"))?;
+        if !["email", "fetch", "queue", "scheduled", "connect"].contains(&kind) {
+            return Err(refused(format!(
+                "trigger type {kind:?} is not one this reader knows"
+            )));
+        }
+        kinds.insert(kind.to_owned());
+        if kind == "fetch" {
+            let pattern = item
+                .get("pattern")
+                .and_then(Value::as_str)
+                .ok_or_else(|| refused("a fetch trigger has no pattern"))?;
+            let mut route = json!({"pattern": pattern});
+            if let Some(zone) = item.get("zone").and_then(Value::as_str) {
+                route["zone_name"] = json!(zone);
+            }
+            routes.push(route);
+        }
+    }
+    Ok((kinds.into_iter().collect(), routes))
+}
+
+/// Refuse a path that is a symbolic link: the output is read as the build left it inside the repository, and a link would
+/// carry files of the machine that builds into the release.
+fn not_a_link(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(refused(format!(
+            "{} is a symbolic link: the output is read as files inside the repository",
+            path.display()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// A module path of the manifest: relative, clean, no dot component (those are dropped from the release).

@@ -82,11 +82,16 @@ and `workers/<name>/assets/`. The release is the same one the wrangler front end
 | `workersDev`, `previewUrls` | both forced `false`; a configuration that turns either on is refused |
 
 * **Dropped, never carried:** `observability` and `triggers` (declared resources owned elsewhere; `release.json` names them in
-  `source.dropped` when they had a value), D1 migrations (the format has none), the `.vite` directory and every other dotfile of
+  `source.dropped` when they had a value: `observability`, `triggers:<type>`; the `fetch` triggers also fill `routes_declared`),
+  a `secret` binding (the delivery carries existing secrets over), D1 migrations (the format has none), the `.vite` directory and every other dotfile of
   `bundle/`. Source maps are kept. In `assets/` only `.well-known` may be a dot path; any other dotfile is refused.
 * **Refused, not guessed:** a binding of a type the reader does not know, a key of the configuration it does not know (with a value),
   a manifest module whose declared type does not fit its file name (the upload types a module by its extension), an assets binding with
-  no assets directory, a symbolic link, an output directory that leaves the repository.
+  no assets directory, a service binding with `exportName` or `props`, a symbolic link anywhere (the output root, `workers`, the
+  Worker's directory, `worker.config.json`, `bundle`, `assets`, every copied file), an output directory that leaves the
+  repository, an output that exists before the declared build runs (a build starts from nothing), `env` without a `build`
+  (a prebuilt output cannot be vouched for), and `config` or `wrangler` keys (they are wrangler's). `producer` is optional in the
+  output and recorded as `unknown` when absent.
 * **The environment** is baked into the bundle by the adapter at build time and cannot be read back from the output: the program
   declares it (`env`), the build gets it as `CLOUDFLARE_ENV`, and `release.json` records it as the string key `environment`.
   `release.json` also carries `source` (`front_end`, `producer`, `dropped`); `wrangler_version` reads `build-output-v1 <producer>`.

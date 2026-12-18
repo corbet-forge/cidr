@@ -32,16 +32,16 @@ impl Fixture {
         Fixture::with("")
     }
 
-    /// A repository with the fixture output in `ui/.cloudflare/output/v1` and a program declaration plus `extra` keys.
+    /// A repository whose build leaves the fixture output in `ui/.cloudflare/output/v1` and a program declaration plus `extra` keys.
     fn with(extra: &str) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ui-output-v1");
-        copy_tree(&source, &root.path().join("ui/.cloudflare/output/v1"));
+        copy_tree(&source, &root.path().join("ui/staged"));
         fs::create_dir_all(root.path().join(".ci")).unwrap();
         fs::write(
             root.path().join(".ci/release.toml"),
             format!(
-                "schema = 1\n\n[[program]]\nname = \"ui\"\nkind = \"worker\"\ndir = \"ui\"\nsource = \"build-output\"\nenv = \"production\"\nbuild = [\"sh\", \"-c\", \"printf '%s' \\\"$CLOUDFLARE_ENV\\\" > env-seen.txt\"]\n{extra}"
+                "schema = 1\n\n[[program]]\nname = \"ui\"\nkind = \"worker\"\ndir = \"ui\"\nsource = \"build-output\"\nenv = \"production\"\nbuild = [\"sh\", \"-c\", \"mkdir -p .cloudflare/output && cp -a staged .cloudflare/output/v1 && printf '%s' \\\"$CLOUDFLARE_ENV\\\" > env-seen.txt\"]\n{extra}"
             ),
         )
         .unwrap();
@@ -52,8 +52,17 @@ impl Fixture {
         self.root.path()
     }
 
+    /// Where the fixture output waits: the declared build moves it to `.cloudflare/output/v1` (a build starts from nothing).
     fn output(&self) -> PathBuf {
-        self.path().join("ui/.cloudflare/output/v1")
+        self.path().join("ui/staged")
+    }
+
+    /// The output as a build leaves it, for the tests that read it without building.
+    fn leave_output(&self) {
+        copy_tree(
+            &self.output(),
+            &self.path().join("ui/.cloudflare/output/v1"),
+        );
     }
 
     fn worker_config(&self) -> PathBuf {
@@ -222,6 +231,7 @@ fn cidd_accepts(flat: &Value) {
 #[test]
 fn the_flat_configuration_has_the_shapes_cidd_reads() {
     let fixture = Fixture::new();
+    fixture.leave_output();
     let flat = resolve(
         fixture.path(),
         &decl::load_worker(fixture.path(), "ui").unwrap().worker,
@@ -258,6 +268,7 @@ fn the_flat_configuration_has_the_shapes_cidd_reads() {
 fn the_same_output_gives_the_same_bytes() {
     let fixture = Fixture::new();
     fixture.build("one").unwrap();
+    fs::remove_dir_all(fixture.path().join("ui/.cloudflare")).unwrap();
     fixture.build("two").unwrap();
     for file in ["bundle.tar.gz", "release.json", "SHA256SUMS"] {
         assert_eq!(
@@ -269,18 +280,43 @@ fn the_same_output_gives_the_same_bytes() {
 }
 
 #[test]
-fn triggers_with_a_value_are_dropped_and_named_and_the_wrangler_front_end_is_unchanged() {
+fn triggers_are_dropped_named_by_type_and_the_fetch_ones_become_declared_routes() {
     let fixture = Fixture::new();
-    fixture.edit(|v| v["triggers"] = json!([{"cron": "0 * * * *"}]));
+    fixture.edit(|v| {
+        v["triggers"] = json!([
+            {"type": "scheduled", "schedule": "0 * * * *"},
+            {"type": "fetch", "pattern": "app.example.test/*", "zone": "example.test"},
+            {"type": "fetch", "pattern": "example.test/app/*"},
+            {"type": "queue", "name": "jobs"}
+        ])
+    });
     let release = fixture.build("out").unwrap();
     assert_eq!(
         release.source.unwrap().dropped,
-        vec!["observability", "triggers"]
+        vec![
+            "observability",
+            "triggers:fetch",
+            "triggers:queue",
+            "triggers:scheduled"
+        ]
+    );
+    assert_eq!(
+        release.routes_declared,
+        vec![
+            json!({"pattern": "app.example.test/*", "zone_name": "example.test"}),
+            json!({"pattern": "example.test/app/*"})
+        ]
     );
     let unpacked = unpack(&fixture.path().join("out"));
-    assert!(!fs::read_to_string(unpacked.path().join("wrangler.json"))
-        .unwrap()
-        .contains("cron"));
+    let flat = fs::read_to_string(unpacked.path().join("wrangler.json")).unwrap();
+    assert!(!flat.contains("0 * * * *") && !flat.contains("routes") && !flat.contains("triggers"));
+    // A trigger of a type the schema does not have is refused, not dropped.
+    let fixture = Fixture::new();
+    fixture.edit(|v| v["triggers"] = json!([{"type": "pigeon"}]));
+    assert!(fixture.refusal().contains("pigeon"));
+    let fixture = Fixture::new();
+    fixture.edit(|v| v["triggers"] = json!([{"cron": "0 * * * *"}]));
+    assert!(fixture.refusal().contains("no type"));
 }
 
 #[test]
@@ -374,8 +410,16 @@ fn the_pieces_a_worker_cannot_run_without_are_required() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.output().join("config.json")).unwrap();
     assert!(fixture.build("out").is_err());
+    // A build that leaves no output.
     let fixture = Fixture::new();
-    fs::remove_dir_all(fixture.output()).unwrap();
+    let text = fs::read_to_string(fixture.path().join(".ci/release.toml")).unwrap();
+    let start = text.find("build = ").unwrap();
+    let end = text[start..].find('\n').unwrap() + start;
+    fs::write(
+        fixture.path().join(".ci/release.toml"),
+        format!("{}build = [\"true\"]{}", &text[..start], &text[end..]),
+    )
+    .unwrap();
     assert!(fixture.refusal().contains("must leave the Build Output v1"));
 }
 
@@ -434,6 +478,7 @@ fn a_json_variable_keeps_its_json_value() {
     fixture.edit(|v| {
         v["env"]["FLAGS"] = json!({"type": "json", "value": {"beta": true, "limits": [1, 2]}})
     });
+    fixture.leave_output();
     let flat = resolve(
         fixture.path(),
         &decl::load_worker(fixture.path(), "ui").unwrap().worker,
@@ -468,6 +513,7 @@ fn a_symlink_in_the_output_and_an_output_outside_the_repository_are_refused() {
 #[test]
 fn resolving_reads_the_output_without_running_anything() {
     let fixture = Fixture::new();
+    fixture.leave_output();
     let worker = decl::load_worker(fixture.path(), "ui").unwrap().worker;
     // No build ran: no env-seen.txt.
     let resolved = resolve(fixture.path(), &worker).unwrap();
@@ -477,4 +523,80 @@ fn resolving_reads_the_output_without_running_anything() {
     );
     assert!(resolved.routes_declared.is_empty());
     assert!(!fixture.path().join("ui/env-seen.txt").exists());
+}
+
+#[test]
+fn an_output_left_in_the_checkout_is_not_a_build_and_is_refused() {
+    let fixture = Fixture::new();
+    fixture.leave_output();
+    let error = fixture.refusal();
+    assert!(error.contains("exists before the build runs"), "{error}");
+    assert!(
+        !fixture.path().join("ui/env-seen.txt").exists(),
+        "the build did not run"
+    );
+}
+
+#[test]
+fn a_link_where_the_output_has_a_directory_or_a_file_is_refused() {
+    for target in [
+        "workers/default/bundle",
+        "workers/default/assets",
+        "workers/default/worker.config.json",
+        "workers/default",
+        "config.json",
+    ] {
+        let fixture = Fixture::new();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = fixture.output().join(target);
+        let moved = elsewhere.path().join("held");
+        if path.is_dir() {
+            copy_tree(&path, &moved);
+            fs::remove_dir_all(&path).unwrap();
+        } else {
+            fs::copy(&path, &moved).unwrap();
+            fs::remove_file(&path).unwrap();
+        }
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        let error = fixture.refusal();
+        assert!(error.contains("symbolic link"), "{target}: {error}");
+        assert!(
+            !fixture.path().join("out-refused/bundle.tar.gz").exists(),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn a_declared_secret_is_left_to_the_delivery_and_a_missing_producer_is_recorded_as_unknown() {
+    let fixture = Fixture::new();
+    fixture.edit(|v| v["env"]["API_KEY"] = json!({"type": "secret"}));
+    let config = fixture.output().join("config.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("producer");
+    fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+    let release = fixture.build("out").unwrap();
+    assert_eq!(release.source.unwrap().producer, "unknown");
+    let unpacked = unpack(&fixture.path().join("out"));
+    let flat = fs::read_to_string(unpacked.path().join("wrangler.json")).unwrap();
+    assert!(!flat.contains("API_KEY"));
+}
+
+#[test]
+fn a_service_binding_with_an_entrypoint_or_properties_is_refused_in_the_schemas_words() {
+    for key in ["exportName", "props", "entrypoint"] {
+        let fixture = Fixture::new();
+        fixture.edit(|v| {
+            v["env"]["RELAY"][key] = if key == "props" {
+                json!({"a": 1})
+            } else {
+                json!("Other")
+            }
+        });
+        let error = fixture.refusal();
+        assert!(
+            error.contains(&format!("unknown field `{key}`")),
+            "{key}: {error}"
+        );
+    }
 }
