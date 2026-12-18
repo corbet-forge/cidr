@@ -279,6 +279,9 @@ fn the_release_destination_needs_its_repository_and_excludes_the_package_owner()
 
 // ---- the release-sums binding: the status the delivery tool requires for a release it reads from the forge ----
 
+/// The context of the status of the release `TAG` (`release-sums/<tag>`).
+const CTX: &str = "release-sums/delivery-ui-0123456789abcdef0123456789abcdef01234567";
+
 fn sums_of(rig: &Rig) -> String {
     format!(
         "sha256:{}",
@@ -288,7 +291,7 @@ fn sums_of(rig: &Rig) -> String {
 
 fn recorded(rig: &Rig) -> Vec<(String, String)> {
     rig.fake
-        .with(|s| s.statuses.get("release-sums").cloned().unwrap_or_default())
+        .with(|s| s.statuses.get(CTX).cloned().unwrap_or_default())
 }
 
 #[test]
@@ -302,7 +305,7 @@ fn the_release_sums_status_is_written_once_on_the_commit_and_a_second_start_chan
     );
     assert_eq!(
         rig.fake.with(|s| s.status_writes.clone()),
-        vec![(SHA.to_owned(), "release-sums".to_owned())]
+        vec![(SHA.to_owned(), CTX.to_owned())]
     );
     let again = rig.run();
     assert!(again.status.success());
@@ -316,7 +319,7 @@ fn a_start_that_stopped_between_the_release_and_the_status_writes_the_status_and
     let rig = Rig::new();
     assert!(rig.run().status.success());
     rig.fake.with(|s| {
-        s.statuses.remove("release-sums");
+        s.statuses.remove(CTX);
         s.status_writes.clear();
     });
     let uploads = rig.fake.count("POST /api/v1/repos/o/r/releases/");
@@ -331,7 +334,7 @@ fn a_conflicting_release_sums_status_stops_the_command_and_nothing_is_written_ne
     let other = format!("sha256:{}", "0".repeat(64));
     rig.fake.with(|s| {
         s.statuses
-            .entry("release-sums".into())
+            .entry(CTX.into())
             .or_default()
             .insert(0, ("success".into(), other.clone()))
     });
@@ -347,4 +350,30 @@ fn a_conflicting_release_sums_status_stops_the_command_and_nothing_is_written_ne
     // The release itself was published before the status was judged; a repeat stays stopped.
     assert!(!rig.run().status.success());
     assert!(rig.fake.with(|s| s.status_writes.is_empty()));
+}
+
+#[test]
+fn a_program_whose_tag_cannot_name_a_status_context_is_refused_before_the_forge_is_asked() {
+    // delivery-<program>-<40 hex> must fit `release-sums/<tag>` in 255 characters; it is refused, never cut short.
+    let rig = Rig::new();
+    let program = "a".repeat(220);
+    built(&rig.out(), b"x", &program, SHA);
+    let out = Command::new(env!("CARGO_BIN_EXE_cidr"))
+        .args(["worker", "publish", "--to-release", "--out"])
+        .arg(rig.out())
+        .args(["--forge", &rig.fake.base(), "--repo", "o/r", "--program"])
+        .arg(&program)
+        .args(["--commit", SHA, "--token-file"])
+        .arg(rig.dir.path().join("token"))
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("too long") && error.contains("255"),
+        "{error}"
+    );
+    assert_eq!(rig.fake.count("POST"), 0);
+    assert_eq!(rig.fake.with(|s| s.releases.len()), 0);
 }

@@ -348,6 +348,9 @@ fn require_current(forge: &Forge, job: &Job) -> Result<()> {
 
 /// Refuse a release that must not start: another source than main, a version already released, a red verdict.
 pub fn preflight(job: &Job, forge: &Forge) -> Result<()> {
+    // The public tag names the `release-sums/<tag>` status written at the end: a tag that cannot is refused now, not after
+    // the release is public.
+    binding::context(&job.public_tag())?;
     require_current(forge, job)?;
     version_is_free(forge, &job.public_tag())?;
     match forge.context_status(&job.sha, VERDICT)? {
@@ -891,18 +894,15 @@ fn bind(forge: &Forge, job: &Job, public: &str, sums: &[u8]) -> Result<()> {
         forge.repo.owner,
         forge.repo.name
     );
-    let outcome = binding::record(&*forge.api, &forge.repo, &job.sha, sums, Some(url))?;
-    match outcome {
+    let context = binding::context(public)?;
+    match binding::record(&*forge.api, &forge.repo, &job.sha, public, sums, Some(url))? {
         binding::Recorded::Written => eprintln!(
-            "cidr release: recorded {} on {} for {public}",
-            binding::CONTEXT,
+            "cidr release: recorded {context} on {} for {public}",
             job.sha
         ),
-        binding::Recorded::Unchanged => eprintln!(
-            "cidr release: {} on {} says so already",
-            binding::CONTEXT,
-            job.sha
-        ),
+        binding::Recorded::Unchanged => {
+            eprintln!("cidr release: {context} on {} says so already", job.sha)
+        }
     }
     Ok(())
 }
@@ -1014,6 +1014,7 @@ pub fn promote(
 ) -> Result<ExitCode> {
     let job = Job::load(repo, program, None)?;
     let public = job.public_tag();
+    binding::context(&public)?;
     eprintln!("cidr release: promoting {}", describe(&job));
     require_current(forge, &job)?;
     if let Some(release) = forge.release(&public)? {
@@ -1137,8 +1138,8 @@ pub fn promote(
     let served = public_sums(forge, &public)?;
     if served != sums.as_bytes() {
         return Err(refused(format!(
-            "the {SUMS} that {public} serves is not the one this run wrote; no {} is recorded",
-            binding::CONTEXT
+            "the {SUMS} that {public} serves is not the one this run wrote; no {} status is recorded",
+            binding::CONTEXT_PREFIX
         )));
     }
     bind(forge, &job, &public, &served)?;

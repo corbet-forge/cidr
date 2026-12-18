@@ -119,14 +119,16 @@ fn bind(forge: &Forge, tag: &str, commit: &str, sums: &[u8]) -> Result<()> {
         forge.repo.owner,
         forge.repo.name
     );
-    let outcome = binding::record(&*forge.api, &forge.repo, commit, sums, Some(url))?;
-    println!("deliver {}: {outcome:?}", binding::CONTEXT);
+    let outcome = binding::record(&*forge.api, &forge.repo, commit, tag, sums, Some(url))?;
+    println!("deliver {}: {outcome:?}", binding::context(tag)?);
     Ok(())
 }
 
 /// Publish the bundle built into `out` as the delivery release of `program` at `commit` in `forge`'s repository.
 pub fn publish(forge: &Forge, out: &Path, program: &str, commit: &str) -> Result<Delivered> {
     let tag = delivery_tag(program, commit)?;
+    // The status that binds this release is named by its tag: refuse a tag that cannot name one before anything is made.
+    binding::context(&tag)?;
     let (files, sums) = read_release(out)?;
     let listed: Vec<&str> = files.keys().map(String::as_str).collect();
     if listed != ["bundle.tar.gz", "release.json"] {

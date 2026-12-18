@@ -1055,13 +1055,24 @@ build = ["sh", "-c", "printf tui > \"$CIDR_RELEASE_DIR/tui-linux\""]
     assert!(command.output().unwrap().status.success());
     let mut command = repo.command(&["release", "promote", "--work", &work]);
     command.env("CIDR_RELEASE_PROGRAM", "tui");
-    // The second product's release is public, and its status would conflict with the first one's: one fixed context
-    // holds ONE digest per commit (the settled contract), so the command stops after publishing.
-    let out = command.output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("release-sums"));
+    assert!(command.output().unwrap().status.success());
     assert!(repo.fake.release("tui-v0.1.1").is_some());
-    assert_eq!(repo.fake.with(|s| s.status_writes.len()), 1);
+    // Two releases of one commit: each is bound under the context of its own tag, and neither stopped the other.
+    let digest = |tag: &str| {
+        let (_, files) = repo.fake.release(tag).unwrap();
+        let sums = files.iter().find(|(name, _)| name == "SHA256SUMS").unwrap();
+        format!("sha256:{}", sha256(&sums.1))
+    };
+    for tag in ["cli-v0.1.1", "tui-v0.1.1"] {
+        assert_eq!(
+            repo.fake
+                .with(|s| s.statuses.get(&format!("release-sums/{tag}")).cloned()),
+            Some(vec![("success".to_owned(), digest(tag))]),
+            "{tag}"
+        );
+    }
+    assert_ne!(digest("cli-v0.1.1"), digest("tui-v0.1.1"));
+    assert_eq!(repo.fake.with(|s| s.status_writes.len()), 2);
 }
 
 #[test]
@@ -1855,6 +1866,9 @@ fn a_build_that_forgets_the_asset_of_a_platform_no_leg_produces_is_refused_befor
 
 // ---- the release-sums binding: the commit status that promotion writes once ------------------------------------
 
+/// The context of the status of the release `v0.1.1` (`release-sums/<tag>`).
+const CTX: &str = "release-sums/v0.1.1";
+
 fn sums_description(repo: &Repo) -> String {
     let (_, files) = repo.fake.release("v0.1.1").unwrap();
     let sums = files.iter().find(|(name, _)| name == "SHA256SUMS").unwrap();
@@ -1863,7 +1877,7 @@ fn sums_description(repo: &Repo) -> String {
 
 fn release_sums(repo: &Repo) -> Vec<(String, String)> {
     repo.fake
-        .with(|s| s.statuses.get("release-sums").cloned().unwrap_or_default())
+        .with(|s| s.statuses.get(CTX).cloned().unwrap_or_default())
 }
 
 #[test]
@@ -1881,7 +1895,7 @@ fn promotion_writes_the_release_sums_status_once_with_the_digest_of_the_public_s
     // Written on the released commit, under the one fixed context, by exactly one request.
     assert_eq!(
         repo.fake.with(|s| s.status_writes.clone()),
-        vec![(SHA.to_owned(), "release-sums".to_owned())]
+        vec![(SHA.to_owned(), CTX.to_owned())]
     );
 
     // The same digest again, whether the command is repeated or the whole promotion is: no further write.
@@ -1898,7 +1912,7 @@ fn a_promotion_that_stopped_before_the_status_is_finished_by_the_next_start() {
     repo.promote();
     // The release is public and the status never arrived (the earlier run died between the two).
     repo.fake.with(|s| {
-        s.statuses.remove("release-sums");
+        s.statuses.remove(CTX);
         s.status_writes.clear();
     });
     repo.ok(&["release", "promote"]);
@@ -1916,7 +1930,7 @@ fn a_conflicting_release_sums_status_stops_promotion_and_nothing_is_written_next
     let other = format!("sha256:{}", "0".repeat(64));
     repo.fake.with(|s| {
         s.statuses
-            .entry("release-sums".into())
+            .entry(CTX.into())
             .or_default()
             .insert(0, ("success".into(), other.clone()))
     });
@@ -1945,7 +1959,7 @@ fn a_conflicting_status_that_appears_after_the_first_one_stops_a_repeat() {
     let other = format!("sha256:{}", "f".repeat(64));
     repo.fake.with(|s| {
         s.statuses
-            .entry("release-sums".into())
+            .entry(CTX.into())
             .or_default()
             .insert(0, ("success".into(), other))
     });
@@ -1961,10 +1975,8 @@ fn a_status_with_the_right_digest_that_is_not_success_is_made_success_once() {
     repo.promote();
     let wanted = sums_description(&repo);
     repo.fake.with(|s| {
-        s.statuses.insert(
-            "release-sums".into(),
-            vec![("pending".into(), wanted.clone())],
-        );
+        s.statuses
+            .insert(CTX.into(), vec![("pending".into(), wanted.clone())]);
         s.status_writes.clear();
     });
     repo.ok(&["release", "promote"]);
