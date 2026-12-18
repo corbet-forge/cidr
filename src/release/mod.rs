@@ -53,6 +53,11 @@ fn refused(message: impl Into<String>) -> Error {
     Error::Refused(message.into())
 }
 
+/// The channels a release can go to besides the forge.
+pub const CHANNELS: [&str; 9] = [
+    "crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst", "deb",
+];
+
 /// The name of the machine-readable record of a release, written by `promote` into the release.
 pub const RECORD: &str = "release-record.json";
 
@@ -222,6 +227,38 @@ pub fn validate(config: &Config) -> Result<()> {
         version::check_relative(notes)?;
     }
     validate_artifacts(config, &all)?;
+    validate_channels(config)?;
+    Ok(())
+}
+
+/// The channels a program asks for: known names, each with what it needs declared.
+fn validate_channels(config: &Config) -> Result<()> {
+    let name = &config.name;
+    let mut seen: Vec<&str> = Vec::new();
+    for channel in &config.channels {
+        if channel != "forge" && !CHANNELS.contains(&channel.as_str()) {
+            return Err(refused(format!(
+                "program {name}: channels names {channel:?}, which is not a channel (forge, {})",
+                CHANNELS.join(", ")
+            )));
+        }
+        if seen.contains(&channel.as_str()) {
+            return Err(refused(format!(
+                "program {name}: channels names {channel} twice"
+            )));
+        }
+        seen.push(channel);
+    }
+    if config.channels.iter().any(|c| c == "homebrew") && config.homebrew.is_none() {
+        return Err(refused(format!(
+            "program {name}: channels names homebrew and the program declares no [homebrew]"
+        )));
+    }
+    if config.channels.iter().any(|c| c == "scoop") && config.scoop.is_none() {
+        return Err(refused(format!(
+            "program {name}: channels names scoop and the program declares no [scoop]"
+        )));
+    }
     Ok(())
 }
 
@@ -621,6 +658,22 @@ mod tests {
         assert!(validate(&config("")).is_err());
         let odd = config("platforms = [\"linux-x86_64\"]\nlegs = { bsd = [\"x\"] }\n");
         assert!(validate(&odd).is_err());
+    }
+
+    #[test]
+    fn channels_are_known_names_each_with_what_it_needs() {
+        let ok = config(&format!(
+            "{FULL}channels = [\"forge\", \"crates\", \"npm\"]\n"
+        ));
+        validate(&ok).unwrap();
+        for bad in [
+            "channels = [\"cargo\"]\n",
+            "channels = [\"crates\", \"crates\"]\n",
+            "channels = [\"homebrew\"]\n",
+            "channels = [\"scoop\"]\n",
+        ] {
+            assert!(validate(&config(&format!("{FULL}{bad}"))).is_err(), "{bad}");
+        }
     }
 
     #[test]

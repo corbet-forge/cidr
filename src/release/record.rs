@@ -265,6 +265,24 @@ impl Record {
                 }
             }
         }
+        // The packages built for registries are files of the release too.
+        for package in &self.packages {
+            match listed.get(package.file.as_str()) {
+                Some(sha) if *sha == package.sha256 => {}
+                Some(_) => {
+                    return Err(refused(format!(
+                        "{RECORD} gives the package {} another digest than {SUMS} does",
+                        package.file
+                    )))
+                }
+                None => {
+                    return Err(refused(format!(
+                        "{RECORD} names the package {}, which {SUMS} does not list",
+                        package.file
+                    )))
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -484,6 +502,35 @@ mod tests {
             assert!(Record::parse(bad.as_bytes()).is_err(), "{to}");
         }
         assert!(Record::parse(good.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn the_packages_of_the_record_are_checked_against_the_sums_too() {
+        let mut record = full();
+        record.packages.push(Package {
+            registry: "crates".into(),
+            name: "thing".into(),
+            file: "thing-1.2.0.crate".into(),
+            sha256: "a".repeat(64),
+        });
+        let mut sums: String = record
+            .assets
+            .iter()
+            .map(|a| format!("{}  {}\n", a.sha256, a.name))
+            .collect();
+        assert!(record
+            .check_against_sums(&sums)
+            .unwrap_err()
+            .to_string()
+            .contains("does not list"));
+        sums.push_str(&format!("{}  thing-1.2.0.crate\n", "b".repeat(64)));
+        assert!(record
+            .check_against_sums(&sums)
+            .unwrap_err()
+            .to_string()
+            .contains("another digest"));
+        let fixed = sums.replace(&"b".repeat(64), &"a".repeat(64));
+        record.check_against_sums(&fixed).unwrap();
     }
 
     #[test]

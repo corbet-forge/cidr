@@ -118,6 +118,10 @@ pub struct BinaryDecl {
     /// (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`). Every declared platform needs one; promotion
     /// refuses a release whose plan holds a platform without its asset, and the release record names each platform's asset.
     pub artifacts: std::collections::BTreeMap<String, String>,
+    /// Where the release goes besides the forge: `crates`, `npm`, `pypi`, `jsr`, `aur`, `homebrew`, `scoop`, `typst`, `deb`.
+    /// `cidr release publish` publishes these (the permit decides which are allowed).
+    #[serde(default)]
+    pub channels: Vec<String>,
     /// The Homebrew formula generated from the release record (`cidr release tap homebrew`).
     #[serde(default)]
     pub homebrew: Option<HomebrewDecl>,
@@ -235,7 +239,11 @@ fn read_raw(repo_root: &Path) -> Result<RawFile> {
     let path = repo_root.join(".ci").join("release.toml");
     let text = std::fs::read_to_string(&path)
         .map_err(|err| Error::Failed(format!("cannot read {}: {err}", path.display())))?;
-    let raw: RawFile = toml::from_str(&text)?;
+    parse_raw(&text)
+}
+
+fn parse_raw(text: &str) -> Result<RawFile> {
+    let raw: RawFile = toml::from_str(text)?;
     if raw.schema != 1 {
         return Err(Error::Refused(format!(
             "unsupported release.toml schema {} (expected 1)",
@@ -250,7 +258,15 @@ fn read_raw(repo_root: &Path) -> Result<RawFile> {
 /// Worker programs are validated like [`load_worker`]; programs of other kinds
 /// keep only their name and kind.
 pub fn load(repo_root: &Path) -> Result<ReleaseDecl> {
-    let raw = read_raw(repo_root)?;
+    build(read_raw(repo_root)?)
+}
+
+/// The same from the text of a `.ci/release.toml` read as data (the publisher reads it from the forge at the released commit).
+pub fn parse(text: &str) -> Result<ReleaseDecl> {
+    build(parse_raw(text)?)
+}
+
+fn build(raw: RawFile) -> Result<ReleaseDecl> {
     let mut seen = HashSet::new();
     let mut programs = Vec::with_capacity(raw.program.len());
     for (index, value) in raw.program.iter().enumerate() {
