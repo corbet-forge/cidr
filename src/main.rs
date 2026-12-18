@@ -213,6 +213,9 @@ struct PublishArgs {
     identity_name: Option<String>,
     #[arg(long)]
     identity_email: Option<String>,
+    /// A `known_hosts` file with the AUR's host keys: the push over ssh is checked against it and nothing else (never learned).
+    #[arg(long)]
+    aur_known_hosts: Option<PathBuf>,
     /// A registry's address, `NAME=URL` (crates-index, crates-api, npm, pypi, pypi-upload, aur-rpc, aur-read, aur-push).
     #[arg(long = "endpoint")]
     endpoints: Vec<String>,
@@ -283,6 +286,7 @@ fn publish_release(args: PublishArgs) -> cidr::Result<std::process::ExitCode> {
         permit: args.permit.clone(),
         state: args.state.clone(),
         endpoints,
+        aur_known_hosts: args.aur_known_hosts.clone(),
         dry_run: args.dry_run,
         ci_wait: Duration::from_secs(args.ci_wait),
         ci_poll: Duration::from_secs(args.ci_poll),
@@ -305,6 +309,8 @@ fn publish_release(args: PublishArgs) -> cidr::Result<std::process::ExitCode> {
         }),
         Duration::from_secs(20),
     ));
+    // Before the credentials directory is even looked at.
+    options.check_addresses()?;
     let report = cidr::publish::run(&options, &Credentials::from_env()?, http)?;
     for line in report.lines() {
         println!("{line}");

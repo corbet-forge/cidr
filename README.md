@@ -523,8 +523,13 @@ each other. The journal is one immutable file per attempt in the forge's generic
 local `<state>/journal.jsonl`, and optionally one line per upload in the owner's journal repository (`--journal-repo`). The commit
 gets the status `release-publish`. Exit codes: `0` everything is complete, skipped, planned or unsupported; `1` a refusal, a stop or
 a failure (a person looks); `75` a destination asked to be tried later (start the unit again after its `not_before`; nothing is
-uploaded a second time). `--dry-run` reads and plans only. The registry addresses default to the public ones and can be set with
-`--endpoint NAME=URL`.
+uploaded a second time). `--dry-run` reads and plans only: no publication credential is read and nothing is written anywhere (no
+upload, no status, no journal file of any channel, also not for a channel that is planned away). The registry addresses default to
+the public ones and can be set with `--endpoint NAME=URL`; `--forge` and every `--endpoint` must be https (plain http only to this
+machine, which is what the tests use; the AUR's push address may be `ssh://`), and a different address is refused before any
+credential is read. The AUR push over ssh needs `--aur-known-hosts FILE`, the AUR's host keys as data of the unit: the host is
+checked strictly against that file (no `accept-new`, no other known_hosts file, no ssh configuration), and a push without the file
+is refused before the key leaves its file.
 
 ## Tests and checks
 

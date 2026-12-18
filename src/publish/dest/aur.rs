@@ -26,6 +26,50 @@ pub struct Aur {
     pub author: (String, String),
     /// The release the recipe packages, for the commit message.
     pub release: String,
+    /// The `known_hosts` file the unit was given: the AUR's host keys, pinned as data of the unit. A push over ssh needs it
+    /// and checks the host against it strictly (never `accept-new`: a key learned on first sight is no check at all).
+    pub known_hosts: Option<PathBuf>,
+}
+
+/// Whether the push address is reached over ssh (everything but a local path, which only the tests use).
+pub fn pushes_over_ssh(push_url: &str) -> bool {
+    !push_url.starts_with("file://")
+}
+
+/// The pinned host keys of the AUR, read before anything is pushed: a file that exists, is a regular file and names a key.
+pub fn check_known_hosts(path: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        Error::Refused(format!(
+            "the AUR host keys {} cannot be read: {error}",
+            path.display()
+        ))
+    })?;
+    let has_key = text
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && !line.starts_with('#'));
+    if !has_key {
+        return Err(Error::Refused(format!(
+            "the AUR host keys {} hold no key",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// A path as one word of the shell git runs `GIT_SSH_COMMAND` through.
+fn shell_word(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// The ssh command of the push: the host is checked strictly against the unit's own `known_hosts` file and no other (the
+/// system's and the user's files are not consulted, nor any ssh configuration: `-F /dev/null`), and nothing is learned on the way.
+pub fn ssh_command(key: &Path, known_hosts: &Path) -> String {
+    format!(
+        "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes",
+        shell_word(key),
+        shell_word(known_hosts)
+    )
 }
 
 /// The checks that need no network, before the destination exists: the recipe is the version released and its source is the
@@ -208,6 +252,17 @@ impl Destination for Aur {
 
     fn upload(&self, secret: Option<&Secret>) -> std::result::Result<(), UploadError> {
         let secret = secret.ok_or_else(|| UploadError::Refused("no credential".into()))?;
+        // The host key is pinned before the key leaves its file: a push over ssh without the unit's known_hosts goes nowhere.
+        let known_hosts = match (&self.known_hosts, pushes_over_ssh(&self.endpoints.aur_push)) {
+            (Some(path), _) => Some(path.clone()),
+            (None, true) => {
+                return Err(UploadError::Refused(
+                    "no known_hosts file for the AUR: the push over ssh would trust any host"
+                        .into(),
+                ))
+            }
+            (None, false) => None,
+        };
         let dir = self
             .clone_into(&self.read_url(), "push")
             .map_err(UploadError::Refused)?;
@@ -241,10 +296,9 @@ impl Destination for Aur {
         let key = self.work.join("aur-key");
         write_private(&key, &format!("{}\n", secret.expose()))
             .map_err(|e| UploadError::Refused(e.to_string()))?;
-        let ssh = format!(
-            "ssh -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={} -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes",
-            key.display(),
-            self.work.join("known_hosts").display()
+        let ssh = ssh_command(
+            &key,
+            &known_hosts.unwrap_or_else(|| self.work.join("known_hosts")),
         );
         let push_url = format!(
             "{}/{}.git",
@@ -351,6 +405,7 @@ pub mod tests {
             work: work.to_owned(),
             author: ("Release Bot".into(), "bot@example.org".into()),
             release: "v1.2.0 of team/thing".into(),
+            known_hosts: None,
         }
     }
 
@@ -515,6 +570,168 @@ pub mod tests {
         .unwrap();
         assert!(log.starts_with("Release Bot <bot@example.org> thing 1.2.0-1: packaging release v1.2.0 of team/thing"), "{log}");
         // The key file does not stay.
+        assert!(!work.path().join("aur-key").exists());
+    }
+    #[test]
+    fn the_push_pins_the_host_key_from_the_units_file_and_learns_nothing() {
+        let command = ssh_command(Path::new("/w/aur-key"), Path::new("/etc/unit/known hosts"));
+        assert!(
+            command.contains("-o StrictHostKeyChecking=yes"),
+            "{command}"
+        );
+        assert!(!command.contains("accept-new") && !command.contains("StrictHostKeyChecking=no"));
+        assert!(
+            command.contains("-o UserKnownHostsFile='/etc/unit/known hosts'")
+                && command.contains("-o GlobalKnownHostsFile=/dev/null"),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn a_push_over_ssh_without_the_units_known_hosts_is_refused_before_anything_is_cloned() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let info = srcinfo("thing", "1.2.0", "1", "https://example.org/team/thing.git");
+        let routes = Routes::new();
+        let mut d = destination(&routes, root.path(), work.path(), b"x", info);
+        d.endpoints.aur_push = "ssh://aur@aur.archlinux.org".into();
+        let error = d.upload(Some(&Secret::new("-----KEY-----"))).unwrap_err();
+        assert!(
+            matches!(&error, UploadError::Refused(m) if m.contains("known_hosts")),
+            "{error:?}"
+        );
+        assert!(!work.path().join("push").exists() && !work.path().join("aur-key").exists());
+    }
+
+    #[test]
+    fn the_known_hosts_file_must_hold_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known_hosts");
+        assert!(check_known_hosts(&file).is_err());
+        std::fs::write(&file, "# nothing\n\n").unwrap();
+        assert!(check_known_hosts(&file).is_err());
+        std::fs::write(&file, "aur.archlinux.org ssh-ed25519 AAAA\n").unwrap();
+        check_known_hosts(&file).unwrap();
+    }
+
+    /// A throwaway sshd on the loopback with its own host key, for the test of the host-key check (the check happens before
+    /// any login, so the daemon needs no user and no shell). `None` where there is no sshd or ssh-keygen.
+    struct Sshd {
+        child: std::process::Child,
+        port: u16,
+        host_key_line: String,
+        dir: tempfile::TempDir,
+    }
+
+    impl Drop for Sshd {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn keygen(path: &Path) -> String {
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let public = std::fs::read_to_string(path.with_extension("pub")).unwrap();
+        public
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn sshd() -> Option<Sshd> {
+        let binary = [
+            "/usr/bin/sshd",
+            "/usr/sbin/sshd",
+            "/run/current-system/sw/bin/sshd",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).exists())?;
+        Command::new("ssh-keygen").arg("-?").output().ok()?;
+        let dir = tempfile::tempdir().unwrap();
+        let host_key_line = keygen(&dir.path().join("host"));
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let child = Command::new(binary)
+            .args(["-D", "-e", "-p", &port.to_string(), "-h"])
+            .arg(dir.path().join("host"))
+            .args([
+                "-o",
+                "ListenAddress=127.0.0.1",
+                "-o",
+                "PidFile=none",
+                "-o",
+                "UsePAM=no",
+                "-o",
+                "AuthorizedKeysFile=none",
+                "-f",
+                "/dev/null",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        // Wait until it listens.
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Some(Sshd {
+                    child,
+                    port,
+                    host_key_line,
+                    dir,
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
+    }
+
+    #[test]
+    fn a_wrong_host_key_refuses_the_push_and_the_pinned_one_reaches_the_login() {
+        let Some(server) = sshd() else {
+            eprintln!("no sshd here: the host-key test is not run");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let old = srcinfo("thing", "1.1.0", "1", "https://example.org/team/thing.git");
+        remote(
+            root.path(),
+            "thing",
+            &[("PKGBUILD", b"old\n"), (".SRCINFO", &old)],
+        );
+        let info = srcinfo("thing", "1.2.0", "1", "https://example.org/team/thing.git");
+        let routes = Routes::new();
+        let mut d = destination(&routes, root.path(), work.path(), b"new\n", info);
+        d.endpoints.aur_push = format!("ssh://aur@127.0.0.1:{}", server.port);
+        let pinned = |line: &str| {
+            let file = server.dir.path().join("known_hosts");
+            std::fs::write(&file, format!("[127.0.0.1]:{} {line}\n", server.port)).unwrap();
+            file
+        };
+        // Another key pinned for this host: the push never goes on.
+        let other = keygen(&server.dir.path().join("other"));
+        d.known_hosts = Some(pinned(&other));
+        let error = d.upload(Some(&Secret::new("-----KEY-----"))).unwrap_err();
+        assert!(
+            matches!(&error, UploadError::Unknown(m) if m.contains("Host key verification failed")),
+            "{error:?}"
+        );
+        // The host's own key pinned: ssh gets past the host check and fails at the login (the daemon has no user).
+        d.known_hosts = Some(pinned(&server.host_key_line));
+        let error = d.upload(Some(&Secret::new("-----KEY-----"))).unwrap_err();
+        assert!(
+            matches!(&error, UploadError::Unknown(m) if !m.contains("Host key verification failed")),
+            "{error:?}"
+        );
         assert!(!work.path().join("aur-key").exists());
     }
 }

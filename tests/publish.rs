@@ -204,11 +204,16 @@ impl Rig {
     }
 
     fn command_for(&self, commit: &str, extra: &[&str]) -> Command {
+        self.command_at(&self.fake.base(), commit, extra)
+    }
+
+    /// The same, for the forge at `base` (the fake's address unless a test says another).
+    fn command_at(&self, forge: &str, commit: &str, extra: &[&str]) -> Command {
         let base = self.fake.base();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cidr"));
         command
             .args([
-                "release", "publish", "--forge", &base, "--repo", "o/r", "--tag", TAG, "--commit",
+                "release", "publish", "--forge", forge, "--repo", "o/r", "--tag", TAG, "--commit",
                 commit,
             ])
             .args(["--signer", "signer", "--permit"])
@@ -582,6 +587,136 @@ fn a_dry_run_reads_and_plans_and_uploads_nothing_and_needs_no_publication_creden
         assert!(!s.statuses.contains_key("release-publish"));
     });
     assert!(rig.journal_files().is_empty());
+}
+
+/// The table and the permit with one more channel, which this cidr has no publisher for (it is planned away, not published).
+fn with_unsupported_channel() -> Rig {
+    Rig::with(
+        &TABLE.replace(
+            "channels = [\"crates\", \"homebrew\", \"deb\"]",
+            "channels = [\"crates\", \"homebrew\", \"deb\", \"jsr\"]",
+        ),
+        &PERMIT.replace(
+            "channels = [\"crates\", \"homebrew\", \"deb\"]",
+            "channels = [\"crates\", \"homebrew\", \"deb\", \"jsr\"]",
+        ),
+        true,
+    )
+}
+
+#[test]
+fn a_dry_run_writes_no_journal_for_any_channel_not_even_one_that_is_planned_away() {
+    let rig = with_unsupported_channel();
+    let out = rig.ok(&["--dry-run"]);
+    assert!(
+        line_of(&out, "jsr:prog").contains("\tunsupported\t"),
+        "{out}"
+    );
+    rig.fake.with(|s| {
+        assert!(
+            !s.packages
+                .keys()
+                .any(|k| k.starts_with("cidr-publication/")),
+            "{:?}",
+            s.packages.keys().collect::<Vec<_>>()
+        );
+        assert!(!s.statuses.contains_key("release-publish"));
+    });
+    assert!(!rig.state().join("journal.jsonl").exists());
+    // A real run leaves the record of the channel it could not publish to.
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "jsr:prog").contains("\tunsupported\t"),
+        "{out}"
+    );
+    assert!(
+        rig.journal_files().iter().any(|f| f.contains("jsr_prog")),
+        "{:?}",
+        rig.journal_files()
+    );
+}
+
+#[test]
+fn an_address_that_is_not_https_is_refused_before_any_credential_is_read() {
+    let rig = Rig::new();
+    // No credentials at all: the refusal comes first, so the error names the address, not the missing directory.
+    for (forge, extra, named) in [
+        ("http://forge.example", vec![], "--forge"),
+        ("ftp://forge.example", vec![], "--forge"),
+        (
+            "https://forge.example",
+            vec!["--endpoint", "npm=http://registry.example"],
+            "--endpoint npm",
+        ),
+        (
+            "https://forge.example",
+            vec!["--endpoint", "pypi-upload=http://upload.example/legacy/"],
+            "--endpoint pypi-upload",
+        ),
+        (
+            "https://forge.example",
+            vec!["--endpoint", "aur-push=git://aur.example"],
+            "--endpoint aur-push",
+        ),
+        ("http://127.0.0.1@forge.example", vec![], "--forge"),
+    ] {
+        let mut command = rig.command_at(forge, SHA, &extra);
+        command.env_remove("CREDENTIALS_DIRECTORY");
+        let out = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{forge} {extra:?}: {stderr}");
+        assert!(
+            stderr.contains(named) && stderr.contains("not an https address"),
+            "{forge} {extra:?}: {stderr}"
+        );
+    }
+    // https is accepted (it fails later, at the missing credentials), and so is ssh for the AUR push and http on this machine.
+    let mut command = rig.command_at(
+        "https://forge.example",
+        SHA,
+        &["--endpoint", "aur-push=ssh://aur@aur.example"],
+    );
+    command.env_remove("CREDENTIALS_DIRECTORY");
+    let out = command.output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CREDENTIALS_DIRECTORY"));
+}
+
+#[test]
+fn an_aur_channel_over_ssh_needs_the_units_known_hosts() {
+    let table = TABLE.replace(
+        "channels = [\"crates\", \"homebrew\", \"deb\"]",
+        "channels = [\"aur\"]",
+    );
+    let permit = r#"
+schema = 1
+
+[[repository]]
+name = "o/r"
+channels = ["aur"]
+
+[repository.aur]
+author_name = "Release Bot"
+author_email = "bot@example.org"
+[repository.aur.sources]
+thing = "https://example.org/o/r.git"
+"#;
+    let rig = Rig::with(&table, permit, true);
+    let out = rig.run(&["--dry-run"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("--aur-known-hosts"), "{stdout}");
+    // A file without a key is no pin either.
+    let empty = rig.dir.path().join("known_hosts");
+    std::fs::write(&empty, "# no key\n").unwrap();
+    let out = rig.run(&["--dry-run", "--aur-known-hosts", empty.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("hold no key"), "{stdout}");
+    // With a key the channel goes on to the record, which here names no aur package.
+    std::fs::write(&empty, "aur.archlinux.org ssh-ed25519 AAAA\n").unwrap();
+    let out = rig.run(&["--dry-run", "--aur-known-hosts", empty.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("names no aur package"), "{stdout}");
 }
 
 #[test]

@@ -59,6 +59,8 @@ pub struct Options {
     /// The unit's state directory: the pacing ledger and the journal on the host.
     pub state: PathBuf,
     pub endpoints: Endpoints,
+    /// The AUR's host keys as a `known_hosts` file the unit was given: a push over ssh is checked against it and nothing else.
+    pub aur_known_hosts: Option<PathBuf>,
     pub dry_run: bool,
     pub ci_wait: Duration,
     pub ci_poll: Duration,
@@ -130,6 +132,64 @@ impl Report {
 
 fn refused(message: impl Into<String>) -> Error {
     Error::Refused(message.into())
+}
+
+/// An address the unit sends a credential or fetches a verdict from: https, or plain http to this machine alone (the tests'
+/// fakes), or one of the `also` schemes (the AUR's ssh). A mistyped `http://` must never carry a token in clear.
+pub fn require_https(what: &str, address: &str, also: &[&str]) -> Result<()> {
+    if also.iter().any(|scheme| address.starts_with(scheme)) {
+        return Ok(());
+    }
+    let refuse = || {
+        refused(format!(
+            "{what} {address:?} is not an https address (plain http is accepted for this machine only)"
+        ))
+    };
+    if let Some(rest) = address.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return if authority.is_empty() || authority.contains(['@', ' ']) {
+            Err(refuse())
+        } else {
+            Ok(())
+        };
+    }
+    let Some(rest) = address.strip_prefix("http://") else {
+        return Err(refuse());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback && !authority.contains('@') {
+        Ok(())
+    } else {
+        Err(refuse())
+    }
+}
+
+impl Options {
+    /// The addresses of the run, before any credential is read.
+    pub fn check_addresses(&self) -> Result<()> {
+        require_https("--forge", &self.forge, &[])?;
+        let e = &self.endpoints;
+        for (name, address) in [
+            ("--endpoint crates-index", &e.crates_index),
+            ("--endpoint crates-api", &e.crates_api),
+            ("--endpoint npm", &e.npm),
+            ("--endpoint pypi", &e.pypi),
+            ("--endpoint pypi-upload", &e.pypi_upload),
+            ("--endpoint aur-rpc", &e.aur_rpc),
+            ("--endpoint aur-read", &e.aur_read),
+        ] {
+            require_https(name, address, &[])?;
+        }
+        require_https("--endpoint aur-push", &e.aur_push, &["ssh://"])
+    }
 }
 
 /// A planned channel: a destination to publish, or the outcome it has already.
@@ -223,6 +283,17 @@ fn plan_channel<'a>(
             out
         }
         "aur" => {
+            match &options.aur_known_hosts {
+                Some(path) => {
+                    if let Err(error) = aur::check_known_hosts(path) {
+                        return fail(error.to_string());
+                    }
+                }
+                None if aur::pushes_over_ssh(&endpoints.aur_push) => {
+                    return fail("the unit names no known_hosts file for the AUR (--aur-known-hosts): the push over ssh would trust any host".into());
+                }
+                None => {}
+            }
             let list = packages(record, "aur");
             let names: Vec<&str> = {
                 let mut names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
@@ -283,6 +354,7 @@ fn plan_channel<'a>(
                     work: work.join(format!("aur-{name}")),
                     author: (spec.author_name.clone(), spec.author_email.clone()),
                     release: format!("{} of {}", record.tag, options.repo),
+                    known_hosts: options.aur_known_hosts.clone(),
                 })));
             }
             out
@@ -337,6 +409,8 @@ fn plan_channel<'a>(
 
 /// Run one publication.
 pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Result<Report> {
+    // Before any credential is read: no address that would carry a token in clear.
+    options.check_addresses()?;
     // The forge's own credential comes first: the gates, the journal and the status need it; it publishes nothing.
     let forge_token = creds.read(FORGE_WRITE)?;
     let forge = Forge::with_http(
@@ -466,25 +540,28 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
                     let id = id.clone();
                     let env = &env;
                     let sink: &dyn Sink = env.sink;
+                    let dry = env.dry_run;
                     scope.spawn(move || {
-                        // A channel that was not planned still leaves its record.
-                        let _ = sink.attempt(&journal::Entry {
-                            repository: env.context.repository.clone(),
-                            tag: env.context.tag.clone(),
-                            commit: env.context.commit.clone(),
-                            destination: id.clone(),
-                            registry: id.split(':').next().unwrap_or("").to_owned(),
-                            name: id.clone(),
-                            version: String::new(),
-                            expected: String::new(),
-                            observed: None,
-                            outcome: outcome.label().to_owned(),
-                            detail: format!("{outcome:?}"),
-                            not_before: None,
-                            uploaded: false,
-                            run: env.run.to_owned(),
-                            time: unix_now(),
-                        });
+                        // A channel that was not planned still leaves its record, but never in a dry run: that posts nothing.
+                        if !dry {
+                            let _ = sink.attempt(&journal::Entry {
+                                repository: env.context.repository.clone(),
+                                tag: env.context.tag.clone(),
+                                commit: env.context.commit.clone(),
+                                destination: id.clone(),
+                                registry: id.split(':').next().unwrap_or("").to_owned(),
+                                name: id.clone(),
+                                version: String::new(),
+                                expected: String::new(),
+                                observed: None,
+                                outcome: outcome.label().to_owned(),
+                                detail: format!("{outcome:?}"),
+                                not_before: None,
+                                uploaded: false,
+                                run: env.run.to_owned(),
+                                time: unix_now(),
+                            });
+                        }
                         (id, outcome)
                     })
                 }
@@ -537,4 +614,38 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
         );
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_https;
+
+    #[test]
+    fn only_https_ssh_for_the_aur_and_http_to_this_machine_pass() {
+        for ok in [
+            "https://forge.example",
+            "https://forge.example:8443/base",
+            "http://127.0.0.1:8080",
+            "http://localhost/x",
+            "http://[::1]:9",
+        ] {
+            require_https("--forge", ok, &[]).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        require_https("--endpoint aur-push", "ssh://aur@aur.example", &["ssh://"]).unwrap();
+        for bad in [
+            "http://forge.example",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://127.0.0.1@evil.example",
+            "https://user@forge.example",
+            "https:/forge.example",
+            "forge.example",
+            "ssh://aur@aur.example",
+            "file:///tmp/x",
+            "https://",
+            "",
+        ] {
+            assert!(require_https("--forge", bad, &[]).is_err(), "{bad:?}");
+        }
+    }
 }
