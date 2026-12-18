@@ -36,9 +36,12 @@ Keys of `kind = "worker"`:
 | `kind` | yes | | Must be `"worker"` for this version. |
 | `dir` | yes | | Directory holding the wrangler config, relative to the repository root. |
 | `config` | no | `wrangler.toml` | Wrangler configuration file in `dir` (`wrangler.toml`, `wrangler.json` or `wrangler.jsonc`). |
-| `env` | no | | Wrangler environment passed to the config reader and dry-run. |
+| `env` | no | | Wrangler environment passed to the config reader and dry-run; for `source = "build-output"` the environment the build is made for (`CLOUDFLARE_ENV`), recorded in `release.json`. |
 | `build` | no | | Command run in `dir` before bundling, as an argv list without a shell. |
 | `wrangler` | no | `["bunx", "wrangler"]` | How to invoke the repository's own wrangler. |
+| `source` | no | `"wrangler"` | The front end: `"wrangler"` (wrangler's config reader and bundler) or `"build-output"` (the Cloudflare Build Output v1 a framework adapter writes, read directly without wrangler; see "Build Output v1"). |
+| `output` | no | `.cloudflare/output/v1` | `build-output` only: the output directory, relative to `dir`. |
+| `output_worker` | no | `default` | `build-output` only: which Worker of the output (`workers/<name>`). |
 
 Unknown keys inside a `worker` program are refused. Programs of the `binary` kind are described
 below and are not built by `cidr worker`; programs of any other

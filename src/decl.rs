@@ -32,6 +32,36 @@ pub struct WorkerDecl {
     /// How to run the repository's own wrangler.
     #[serde(default = "default_wrangler")]
     pub wrangler: Vec<String>,
+    /// Where the Worker's configuration and modules come from: wrangler (the default), or the Cloudflare Build Output v1
+    /// that a framework adapter writes (`source = "build-output"`), read directly without wrangler.
+    #[serde(default)]
+    pub source: WorkerSource,
+    /// `build-output` only: the output directory, relative to `dir` (default `.cloudflare/output/v1`).
+    #[serde(default = "default_output")]
+    pub output: String,
+    /// `build-output` only: which Worker of the output (`workers/<output_worker>`, default `default`).
+    #[serde(default = "default_output_worker")]
+    pub output_worker: String,
+}
+
+/// The front end that turns a Worker program into the release's flat `wrangler.json` and modules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum WorkerSource {
+    /// wrangler's own config reader and `wrangler deploy --dry-run` bundler.
+    #[default]
+    #[serde(rename = "wrangler")]
+    Wrangler,
+    /// The Cloudflare Build Output v1 (`config.json`, `workers/<name>/worker.config.json`, `bundle/`, `assets/`).
+    #[serde(rename = "build-output")]
+    BuildOutput,
+}
+
+fn default_output() -> String {
+    ".cloudflare/output/v1".to_owned()
+}
+
+fn default_output_worker() -> String {
+    "default".to_owned()
 }
 
 fn default_config() -> String {
@@ -381,6 +411,34 @@ fn validate(worker: &WorkerDecl) -> Result<()> {
         check_argv(build, "build", &worker.name)?;
     }
     check_argv(&worker.wrangler, "wrangler", &worker.name)?;
+    if worker.source == WorkerSource::BuildOutput {
+        check_relative(&worker.output, "output", false)?;
+        let plain = |value: &str| {
+            !value.is_empty()
+                && !value.starts_with('.')
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if !plain(&worker.output_worker) {
+            return Err(Error::Refused(format!(
+                "program {}: output_worker {:?} is not a plain name",
+                worker.name, worker.output_worker
+            )));
+        }
+        // The environment is the adapter's `CLOUDFLARE_ENV`: it picks the vars baked in at build time.
+        if let Some(env) = &worker.env {
+            if !env
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            {
+                return Err(Error::Refused(format!(
+                    "program {}: env {env:?} is not a plain environment name",
+                    worker.name
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -503,6 +561,9 @@ dir = "apps/nightly"
                 env: None,
                 build: None,
                 wrangler: vec!["bunx".to_owned(), "wrangler".to_owned()],
+                source: WorkerSource::Wrangler,
+                output: ".cloudflare/output/v1".to_owned(),
+                output_worker: "default".to_owned(),
             })
         );
         assert_eq!(release.programs[1].name, "nightly");
@@ -667,5 +728,62 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
             &format!("schema = 1\n[security]\nknob = 1\n{BINARY}"),
         );
         assert!(load(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn the_declaration_names_its_front_end_and_keeps_wrangler_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".ci")).unwrap();
+        let write = |text: &str| {
+            std::fs::write(
+                tmp.path().join(".ci/release.toml"),
+                format!("schema = 1\n{text}"),
+            )
+            .unwrap()
+        };
+        write("[[program]]\nname = \"site\"\nkind = \"worker\"\ndir = \"apps/site\"\n");
+        let worker = load_worker(tmp.path(), "site").unwrap().worker;
+        assert_eq!(worker.source, WorkerSource::Wrangler);
+        assert_eq!(
+            (worker.output.as_str(), worker.output_worker.as_str()),
+            (".cloudflare/output/v1", "default")
+        );
+        write("[[program]]\nname = \"ui\"\nkind = \"worker\"\ndir = \"ui\"\nsource = \"build-output\"\noutput = \"dist/out\"\noutput_worker = \"edge\"\nenv = \"production\"\nbuild = [\"bun\", \"run\", \"build\"]\n");
+        let worker = load_worker(tmp.path(), "ui").unwrap().worker;
+        assert_eq!(worker.source, WorkerSource::BuildOutput);
+        assert_eq!(
+            (
+                worker.output.as_str(),
+                worker.output_worker.as_str(),
+                worker.env.as_deref()
+            ),
+            ("dist/out", "edge", Some("production"))
+        );
+        for (extra, message) in [
+            ("source = \"wrangler-two\"\n", "source"),
+            (
+                "source = \"build-output\"\noutput = \"../elsewhere\"\n",
+                "output",
+            ),
+            ("source = \"build-output\"\noutput = \"/abs\"\n", "output"),
+            (
+                "source = \"build-output\"\noutput_worker = \"../x\"\n",
+                "output_worker",
+            ),
+            (
+                "source = \"build-output\"\nenv = \"prod uction\"\n",
+                "environment name",
+            ),
+            (
+                "source = \"build-output\"\nenv = \"prod;id\"\n",
+                "environment name",
+            ),
+        ] {
+            write(&format!(
+                "[[program]]\nname = \"ui\"\nkind = \"worker\"\ndir = \"ui\"\n{extra}"
+            ));
+            let error = load_worker(tmp.path(), "ui").unwrap_err().to_string();
+            assert!(error.contains(message), "{extra}: {error}");
+        }
     }
 }
