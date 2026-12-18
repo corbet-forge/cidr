@@ -14,6 +14,9 @@ pub const WRITE: &str = "wtok-wtok";
 pub const READ: &str = "rtok-rtok";
 /// The credential that writes the package-manager repository `o/tap` (and only that).
 pub const TAP: &str = "tap-tok-1";
+/// The credentials of the registries the fake serves.
+pub const CRATES: &str = "crates-tok";
+pub const DEB: &str = "deb-tok-1";
 
 /// The files of a release: name and bytes.
 pub type Files = Vec<(String, Vec<u8>)>;
@@ -52,6 +55,21 @@ pub struct State {
     pub tap_files: BTreeMap<String, (String, Vec<u8>)>,
     /// One entry per commit to `o/tap`: (path, message, branch, author).
     pub tap_commits: Vec<(String, String, String, String)>,
+    /// Annotated tags: name -> (tag object id, verified, reason).
+    pub annotated: BTreeMap<String, (String, bool, String)>,
+    /// Commits that are ancestors of the tip of main.
+    pub ancestors: std::collections::BTreeSet<String>,
+    /// Files of the repository `o/r` read as data (`.ci/release.toml`).
+    pub repo_files: BTreeMap<String, Vec<u8>>,
+    /// Generic packages: `pkg/version/file` -> bytes.
+    pub packages: BTreeMap<String, Vec<u8>>,
+    /// crates.io: (name, version) -> sha256 of the .crate; and the uploads that were made.
+    pub crates: BTreeMap<(String, String), String>,
+    pub crate_uploads: usize,
+    /// The next crates.io uploads answer 429.
+    pub crates_rate_limit: bool,
+    /// The Debian registry: `name/version/arch` -> bytes.
+    pub debs: BTreeMap<String, Vec<u8>>,
 }
 
 pub struct Fake {
@@ -184,6 +202,111 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
     let mut s = state.lock().unwrap();
     s.log.push(format!("{method} {path}"));
     let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    // The registries the fake serves besides the forge: their own credentials, their own paths.
+    if let Some(rest) = path.strip_prefix("/crates-index/") {
+        let lines: Vec<String> = s
+            .crates
+            .iter()
+            .filter(|((name, _), _)| {
+                rest.ends_with(&format!("/{name}")) || rest == format!("1/{name}")
+            })
+            .map(|((name, vers), cksum)| {
+                format!("{{\"name\":\"{name}\",\"vers\":\"{vers}\",\"cksum\":\"{cksum}\"}}")
+            })
+            .collect();
+        return if lines.is_empty() {
+            respond(&mut stream, 404, b"")
+        } else {
+            respond(
+                &mut stream,
+                200,
+                format!("{}\n", lines.join("\n")).as_bytes(),
+            )
+        };
+    }
+    if path == "/crates-api/api/v1/crates/new" && method == "PUT" {
+        if auth != CRATES {
+            return respond(
+                &mut stream,
+                403,
+                b"{\"errors\":[{\"detail\":\"bad token\"}]}",
+            );
+        }
+        if s.crates_rate_limit {
+            let head = "HTTP/1.1 429 X\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            return;
+        }
+        let json_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+        let meta: Value = serde_json::from_slice(&body[4..4 + json_len]).unwrap();
+        let rest = &body[4 + json_len..];
+        let crate_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let bytes = &rest[4..4 + crate_len];
+        use sha2::{Digest, Sha256};
+        let sum = format!("{:x}", Sha256::digest(bytes));
+        s.crates.insert(
+            (
+                meta["name"].as_str().unwrap().to_owned(),
+                meta["vers"].as_str().unwrap().to_owned(),
+            ),
+            sum,
+        );
+        s.crate_uploads += 1;
+        return respond(&mut stream, 200, b"{\"warnings\":{}}");
+    }
+    if let Some(rest) = path.strip_prefix("/api/packages/o/debian/pool/stable/main/") {
+        if rest == "upload" && method == "PUT" {
+            if auth != format!("token {DEB}") {
+                return respond(&mut stream, 401, b"");
+            }
+            // The file name is not in the request: the test says which file the registry will hold.
+            s.next += 1;
+            let key = format!("pending/{}", s.next);
+            s.debs.insert(key, body.clone());
+            return respond(&mut stream, 201, b"");
+        }
+        return match s.debs.get(rest) {
+            Some(bytes) => respond(&mut stream, 200, bytes),
+            None => {
+                // An upload becomes visible under the name the test declared for it.
+                let pending: Vec<String> = s
+                    .debs
+                    .keys()
+                    .filter(|k| k.starts_with("pending/"))
+                    .cloned()
+                    .collect();
+                if let (Some(key), Some(want)) =
+                    (pending.first(), s.debs.get("expect-name").cloned())
+                {
+                    if String::from_utf8_lossy(&want) == rest {
+                        let bytes = s.debs.remove(key).unwrap();
+                        s.debs.insert(rest.to_owned(), bytes.clone());
+                        return respond(&mut stream, 200, &bytes);
+                    }
+                }
+                respond(&mut stream, 404, b"")
+            }
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/api/packages/o/generic/") {
+        if auth != format!("Bearer {WRITE}") && auth != format!("Bearer {READ}") {
+            return respond(&mut stream, 401, b"");
+        }
+        return match method.as_str() {
+            "PUT" => {
+                if let Some(held) = s.packages.get(rest) {
+                    let _ = held;
+                    return respond(&mut stream, 409, b"");
+                }
+                s.packages.insert(rest.to_owned(), body.clone());
+                respond(&mut stream, 201, b"")
+            }
+            _ => match s.packages.get(rest) {
+                Some(bytes) => respond(&mut stream, 200, bytes),
+                None => respond(&mut stream, 404, b""),
+            },
+        };
+    }
     let writer = auth == format!("Bearer {WRITE}");
     let reader_ok = auth == format!("Bearer {READ}");
     if !writer && !reader_ok && auth != format!("Bearer {TAP}") {
@@ -248,11 +371,42 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             Some(sha) => respond(
                 &mut stream,
                 200,
-                json!({"name": tag, "message": "", "commit": {"sha": sha}})
+                json!({"name": tag, "message": "", "id": s.annotated.get(*tag).map_or(sha.clone(), |a| a.0.clone()), "commit": {"sha": sha}})
                     .to_string()
                     .as_bytes(),
             ),
             None => respond(&mut stream, 404, b"{}"),
+        },
+        ("GET", ["git", "tags", id]) => match s.annotated.values().find(|a| a.0 == *id) {
+            Some((_, verified, reason)) => respond(
+                &mut stream,
+                200,
+                json!({"sha": id, "verification": {"verified": verified, "reason": reason}}).to_string().as_bytes(),
+            ),
+            None => respond(&mut stream, 404, b"{}"),
+        },
+        ("GET", ["git", "commits", _sha]) => respond(
+            &mut stream,
+            200,
+            json!({"commit": {"verification": {"verified": false, "reason": "gpg.error.not_signed_commit"}}}).to_string().as_bytes(),
+        ),
+        ("GET", ["compare", range]) => {
+            // `<descendant>...<ancestor>`: the ancestor has no commit the descendant lacks when it is on main.
+            let (_, ancestor) = range.split_once("...").unwrap_or(("", ""));
+            let total = if s.ancestors.contains(ancestor) { 0 } else { 3 };
+            respond(&mut stream, 200, json!({"total_commits": total}).to_string().as_bytes())
+        }
+        ("GET", ["actions", "runs"]) => respond(&mut stream, 200, b"{\"workflow_runs\":[]}"),
+        ("GET", ["contents", rest @ ..]) => {
+            let file = rest.join("/");
+            match s.repo_files.get(&file) {
+                Some(_) => respond(&mut stream, 200, json!({"type": "file", "name": file}).to_string().as_bytes()),
+                None => respond(&mut stream, 404, b"{}"),
+            }
+        }
+        ("GET", ["raw", rest @ ..]) => match s.repo_files.get(&rest.join("/")) {
+            Some(bytes) => respond(&mut stream, 200, bytes),
+            None => respond(&mut stream, 404, b""),
         },
         ("GET", ["commits", _sha, "statuses"]) => {
             let all: Vec<Value> = s

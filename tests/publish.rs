@@ -1,0 +1,669 @@
+//! `cidr release publish` end to end: the real binary, started as the host unit starts it (credentials as files of a
+//! directory, nothing secret in the environment or the arguments), against a forge and registries in memory.
+#![cfg(unix)]
+mod support;
+
+use cidr::release::record::{Asset, Package, Record};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use support::{Fake, SHA};
+
+const TAG: &str = "v1.2.0";
+const TAG_OBJECT: &str = "9999999999999999999999999999999999999999";
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// A `.crate` of the crate `thing` at 1.2.0.
+fn krate() -> Vec<u8> {
+    let manifest = "[package]\nname = \"thing\"\nversion = \"1.2.0\"\ndescription = \"A thing\"\nlicense = \"MIT\"\n";
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, bytes) in [
+        ("thing-1.2.0/Cargo.toml", manifest.as_bytes()),
+        ("thing-1.2.0/src/lib.rs", &b"pub fn f() {}\n"[..]),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, path, bytes).unwrap();
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar.into_inner().unwrap()).unwrap();
+    gz.finish().unwrap()
+}
+
+const DEB_BYTES: &[u8] = b"!<arch>\ndebian-binary placeholder";
+const DEB_FILE: &str = "prog_1.2.0_amd64.deb";
+
+const TABLE: &str = r#"
+schema = 1
+
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64", "macos-arm64"]
+artifacts = { linux-x86_64 = "prog-linux-x86_64", macos-arm64 = "prog-macos-arm64" }
+build = ["true"]
+legs = { macos = ["true"] }
+channels = ["crates", "homebrew", "deb"]
+
+[program.homebrew]
+description = "A tool for the tests"
+homepage = "https://prog.example"
+license = "MIT"
+"#;
+
+const PERMIT: &str = r#"
+schema = 1
+
+[[repository]]
+name = "o/r"
+channels = ["crates", "homebrew", "deb"]
+
+[repository.homebrew]
+tap = "o/tap"
+
+[repository.deb]
+distribution = "stable"
+component = "main"
+"#;
+
+struct Rig {
+    fake: Fake,
+    dir: tempfile::TempDir,
+    krate: Vec<u8>,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Rig::with(TABLE, PERMIT, true)
+    }
+
+    /// A released `v1.2.0` of `o/r` on the fake forge: signed tag, on main, CI green, its release public with the record.
+    fn with(table: &str, permit: &str, both_platforms: bool) -> Rig {
+        let fake = Fake::start();
+        let krate = krate();
+        let linux = b"linux-binary".to_vec();
+        let mac = b"mac-binary".to_vec();
+        let base = fake.base();
+        let asset = |name: &str, platform: Option<&str>, bytes: &[u8]| Asset {
+            name: name.into(),
+            platform: platform.map(str::to_owned),
+            size: bytes.len() as u64,
+            sha256: sha256(bytes),
+            url: format!("{base}/o/r/releases/download/{TAG}/{name}"),
+        };
+        let mut assets = vec![asset("prog-linux-x86_64", Some("linux-x86_64"), &linux)];
+        if both_platforms {
+            assets.push(asset("prog-macos-arm64", Some("macos-arm64"), &mac));
+        }
+        let record = Record {
+            schema: 1,
+            program: "prog".into(),
+            product: None,
+            repository: "o/r".into(),
+            version: "1.2.0".into(),
+            class: "minor".into(),
+            commit: SHA.into(),
+            tag: TAG.into(),
+            release_url: format!("{base}/o/r/releases/tag/{TAG}"),
+            assets,
+            packages: vec![
+                Package {
+                    registry: "crates".into(),
+                    name: "thing".into(),
+                    file: "thing-1.2.0.crate".into(),
+                    sha256: sha256(&krate),
+                },
+                Package {
+                    registry: "deb".into(),
+                    name: "prog".into(),
+                    file: DEB_FILE.into(),
+                    sha256: sha256(DEB_BYTES),
+                },
+            ],
+        };
+        let record_bytes = record.to_json().unwrap().into_bytes();
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            ("prog-linux-x86_64".into(), linux),
+            ("thing-1.2.0.crate".into(), krate.clone()),
+            (DEB_FILE.into(), DEB_BYTES.to_vec()),
+            ("release-record.json".into(), record_bytes),
+        ];
+        if both_platforms {
+            files.push(("prog-macos-arm64".into(), mac));
+        }
+        files.sort();
+        let sums: String = files
+            .iter()
+            .map(|(n, b)| format!("{}  {n}\n", sha256(b)))
+            .collect();
+        files.push(("SHA256SUMS".into(), sums.into_bytes()));
+        fake.with(|s| {
+            s.tags.insert(TAG.into(), SHA.into());
+            s.annotated.insert(
+                TAG.into(),
+                (TAG_OBJECT.into(), true, "signer / ABCDEF".into()),
+            );
+            s.ancestors.insert(SHA.into());
+            s.statuses
+                .insert("ci".into(), vec![("success".into(), String::new())]);
+            s.repo_files
+                .insert(".ci/release.toml".into(), table.as_bytes().to_vec());
+            s.next += 1;
+            let id = s.next;
+            s.releases.push(support::StoredRelease {
+                id,
+                tag: TAG.into(),
+                target: SHA.into(),
+                draft: false,
+                prerelease: false,
+                title: "1.2.0".into(),
+                notes: String::new(),
+                files: files
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, bytes))| support::StoredFile {
+                        id: 1000 + i as u64,
+                        name,
+                        bytes,
+                    })
+                    .collect(),
+            });
+            // crates.io knows the name (an earlier version), not this one; the Debian registry will serve the upload.
+            s.crates
+                .insert(("thing".into(), "1.1.0".into()), "0".repeat(64));
+            s.debs
+                .insert("expect-name".into(), b"prog/1.2.0/amd64".to_vec());
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("creds")).unwrap();
+        for (name, value) in [
+            ("forge-write", support::WRITE),
+            ("crates-io", support::CRATES),
+            ("tap-write", support::TAP),
+            ("deb-write", support::DEB),
+        ] {
+            std::fs::write(dir.path().join("creds").join(name), format!("{value}\n")).unwrap();
+        }
+        std::fs::write(dir.path().join("permit.toml"), permit).unwrap();
+        Rig { fake, dir, krate }
+    }
+
+    fn creds(&self) -> PathBuf {
+        self.dir.path().join("creds")
+    }
+
+    fn command(&self, extra: &[&str]) -> Command {
+        self.command_for(SHA, extra)
+    }
+
+    fn command_for(&self, commit: &str, extra: &[&str]) -> Command {
+        let base = self.fake.base();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cidr"));
+        command
+            .args([
+                "release", "publish", "--forge", &base, "--repo", "o/r", "--tag", TAG, "--commit",
+                commit,
+            ])
+            .args(["--signer", "signer", "--permit"])
+            .arg(self.dir.path().join("permit.toml"))
+            .arg("--state")
+            .arg(self.dir.path().join("state"))
+            .args([
+                "--pace",
+                "0",
+                "--visible-tries",
+                "3",
+                "--visible-delay",
+                "0",
+                "--ci-wait",
+                "0",
+            ])
+            .arg("--endpoint")
+            .arg(format!("crates-index={base}/crates-index"))
+            .arg("--endpoint")
+            .arg(format!("crates-api={base}/crates-api"))
+            .args(extra)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("CREDENTIALS_DIRECTORY", self.creds());
+        command
+    }
+
+    fn run(&self, extra: &[&str]) -> Output {
+        self.command(extra).output().unwrap()
+    }
+
+    fn ok(&self, extra: &[&str]) -> String {
+        let out = self.run(extra);
+        assert!(
+            out.status.success(),
+            "exit {:?}\n{}\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn journal_files(&self) -> Vec<String> {
+        self.fake.with(|s| {
+            s.packages
+                .keys()
+                .filter(|k| k.starts_with("cidr-publication/r-v1.2.0/"))
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+}
+
+fn line_of<'a>(stdout: &'a str, id: &str) -> &'a str {
+    stdout
+        .lines()
+        .find(|l| l.starts_with(&format!("{id}\t")))
+        .unwrap_or_else(|| panic!("no line for {id} in\n{stdout}"))
+}
+
+#[test]
+fn a_release_is_published_to_every_channel_it_declares_and_a_second_start_changes_nothing() {
+    let rig = Rig::new();
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "crates:thing").contains("\tcomplete\tpublished"),
+        "{out}"
+    );
+    assert!(
+        line_of(&out, "homebrew:prog").contains("\tcomplete\tpublished"),
+        "{out}"
+    );
+    assert!(
+        line_of(&out, "deb:prog:amd64").contains("\tcomplete\tpublished"),
+        "{out}"
+    );
+    rig.fake.with(|s| {
+        // crates.io holds exactly the release's .crate, uploaded once.
+        assert_eq!(
+            s.crates[&("thing".to_owned(), "1.2.0".to_owned())],
+            sha256(&rig.krate)
+        );
+        assert_eq!(s.crate_uploads, 1);
+        // The tap holds the generated formula, committed with the tap credential.
+        let formula = String::from_utf8(s.tap_files["Formula/prog.rb"].1.clone()).unwrap();
+        assert!(
+            formula.starts_with("# Generated by cidr from o/r;"),
+            "{formula}"
+        );
+        assert!(
+            formula.contains(&sha256(b"linux-binary")) && formula.contains(&sha256(b"mac-binary"))
+        );
+        assert_eq!(s.tap_commits.len(), 1);
+        // The Debian registry serves the release's file.
+        assert_eq!(s.debs["prog/1.2.0/amd64"], DEB_BYTES);
+        // The commit carries the status of this flow.
+        assert_eq!(s.statuses["release-publish"][0].0, "success");
+    });
+    // One journal record per attempt and one fixed record per complete destination, in the forge, apart from the release.
+    let files = rig.journal_files();
+    for destination in ["crates_thing", "homebrew_prog", "deb_prog_amd64"] {
+        assert!(
+            files
+                .iter()
+                .any(|f| f.contains(&format!("{destination}.complete.json"))),
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|f| f.contains(&format!("/{destination}.")) && !f.ends_with(".complete.json")),
+            "{files:?}"
+        );
+    }
+    assert!(rig.state().join("journal.jsonl").is_file());
+    let before = files.len();
+
+    // A second start completes what is missing, which is nothing, and changes nothing else.
+    let again = rig.ok(&[]);
+    for id in ["crates:thing", "homebrew:prog", "deb:prog:amd64"] {
+        assert!(
+            line_of(&again, id).contains("already there, same bytes"),
+            "{again}"
+        );
+    }
+    rig.fake.with(|s| {
+        assert_eq!(s.crate_uploads, 1);
+        assert_eq!(s.tap_commits.len(), 1);
+        assert_eq!(
+            s.debs.keys().filter(|k| k.starts_with("pending/")).count(),
+            0
+        );
+    });
+    assert_eq!(rig.journal_files().len(), before, "no new journal file");
+}
+
+#[test]
+fn the_gates_refuse_before_any_publication_credential_is_read() {
+    // Only the forge's own credential is present: a gate that passed and reached a channel would fail on the missing file, so
+    // the message names the gate.
+    type Case = (&'static str, Box<dyn Fn(&Rig)>, &'static str);
+    let cases: Vec<Case> = vec![
+        (
+            "an unsigned tag",
+            Box::new(|r| r.fake.with(|s| s.annotated.get_mut(TAG).unwrap().1 = false)),
+            "does not verify the signature",
+        ),
+        (
+            "a tag of another signer",
+            Box::new(|r| {
+                r.fake
+                    .with(|s| s.annotated.get_mut(TAG).unwrap().2 = "mallory / KEY".into())
+            }),
+            "is not a key of signer",
+        ),
+        (
+            "a lightweight tag",
+            Box::new(|r| {
+                r.fake.with(|s| {
+                    s.annotated.remove(TAG);
+                })
+            }),
+            "carries no signature",
+        ),
+        (
+            "a commit off main",
+            Box::new(|r| {
+                r.fake.with(|s| {
+                    // Main has moved on and the tagged commit is not behind it.
+                    s.branches.insert("main".into(), "f".repeat(40));
+                    s.ancestors.clear();
+                })
+            }),
+            "is not on main",
+        ),
+        (
+            "a red CI",
+            Box::new(|r| {
+                r.fake
+                    .with(|s| s.statuses.get_mut("ci").unwrap()[0].0 = "failure".into())
+            }),
+            "CI of",
+        ),
+        (
+            "a record the sums do not cover",
+            Box::new(|r| {
+                r.fake.with(|s| {
+                    let release = s.releases.iter_mut().find(|x| x.tag == TAG).unwrap();
+                    let sums = release
+                        .files
+                        .iter_mut()
+                        .find(|f| f.name == "SHA256SUMS")
+                        .unwrap();
+                    sums.bytes = sums
+                        .bytes
+                        .iter()
+                        .map(|b| if *b == b'a' { b'b' } else { *b })
+                        .collect();
+                })
+            }),
+            "SHA256SUMS",
+        ),
+        (
+            "a draft",
+            Box::new(|r| {
+                r.fake
+                    .with(|s| s.releases.iter_mut().find(|x| x.tag == TAG).unwrap().draft = true)
+            }),
+            "is a draft",
+        ),
+    ];
+    for (name, change, message) in cases {
+        let rig = Rig::new();
+        for credential in ["crates-io", "tap-write", "deb-write"] {
+            std::fs::remove_file(rig.creds().join(credential)).unwrap();
+        }
+        change(&rig);
+        let out = rig.run(&[]);
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(message), "{name}: {error}");
+        rig.fake.with(|s| {
+            assert_eq!(s.crate_uploads, 0, "{name}");
+            assert!(
+                s.tap_files.is_empty() && s.debs.keys().all(|k| k == "expect-name"),
+                "{name}"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_tag_that_names_another_commit_than_the_unit_was_started_for_is_refused() {
+    let rig = Rig::new();
+    let out = rig.command_for(&"e".repeat(40), &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the commit this run was started for"));
+    assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+}
+
+#[test]
+fn what_the_table_asks_and_the_permit_does_not_allow_refuses_the_run_by_name() {
+    let table = TABLE.replace(
+        "channels = [\"crates\", \"homebrew\", \"deb\"]",
+        "channels = [\"crates\", \"pypi\", \"aur\"]",
+    );
+    let rig = Rig::with(&table, PERMIT, true);
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("pypi, aur") && error.contains("disagree"),
+        "{error}"
+    );
+    assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+    // A repository the permit does not know is refused too.
+    let rig = Rig::with(TABLE, &PERMIT.replace("o/r", "o/elsewhere"), true);
+    let out = rig.run(&[]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not in the publication permit"));
+    // A channel the table asks for and the record has no package for fails by name, and the others go on.
+    let table = TABLE.replace(
+        "channels = [\"crates\", \"homebrew\", \"deb\"]",
+        "channels = [\"crates\", \"npm\"]",
+    );
+    let permit = PERMIT.replace(
+        "[\"crates\", \"homebrew\", \"deb\"]",
+        "[\"crates\", \"npm\"]",
+    );
+    let rig = Rig::with(&table, &permit, true);
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line_of(&stdout, "npm").contains("no npm package"),
+        "{stdout}"
+    );
+    assert!(
+        line_of(&stdout, "crates:thing").contains("\tcomplete\t"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn another_version_of_the_name_unknown_to_the_registry_and_other_bytes_stop_and_upload_nothing() {
+    // Other bytes under the release's version: the version is burnt there.
+    let rig = Rig::new();
+    rig.fake.with(|s| {
+        s.crates
+            .insert(("thing".into(), "1.2.0".into()), "f".repeat(64));
+    });
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line_of(&stdout, "crates:thing").contains("\tstopped\t")
+            && stdout.contains("already holds sha256:ffff"),
+        "{stdout}"
+    );
+    assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+    // The other channels were published all the same.
+    assert!(line_of(&stdout, "homebrew:prog").contains("\tcomplete\t"));
+    assert_eq!(
+        rig.fake
+            .with(|s| s.statuses["release-publish"][0].0.clone()),
+        "failure"
+    );
+    // A name the registry never saw: a first publish is the owner's.
+    let rig = Rig::new();
+    rig.fake.with(|s| s.crates.clear());
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("first publish is the owner's"));
+    assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+}
+
+#[test]
+fn a_rate_limit_defers_that_registry_alone_and_every_later_start_keeps_the_delay() {
+    let rig = Rig::new();
+    rig.fake.with(|s| s.crates_rate_limit = true);
+    let out = rig.run(&[]);
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line_of(&stdout, "crates:thing").contains("\tdeferred\t"),
+        "{stdout}"
+    );
+    // The independent registries went through.
+    assert!(line_of(&stdout, "homebrew:prog").contains("\tcomplete\t"));
+    assert!(line_of(&stdout, "deb:prog:amd64").contains("\tcomplete\t"));
+    assert_eq!(
+        rig.fake
+            .with(|s| s.statuses["release-publish"][0].0.clone()),
+        "pending"
+    );
+    let ledger = std::fs::read_to_string(rig.state().join("ledger/crates.crates-io.json")).unwrap();
+    assert!(ledger.contains("\"not_before\""), "{ledger}");
+    // The registry is fine again, but its delay holds for this start too: nothing is tried before it ends.
+    rig.fake.with(|s| s.crates_rate_limit = false);
+    let again = rig.run(&[]);
+    assert_eq!(again.status.code(), Some(75));
+    assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("asked to be left alone"));
+}
+
+#[test]
+fn a_dry_run_reads_and_plans_and_uploads_nothing_and_needs_no_publication_credential() {
+    let rig = Rig::new();
+    for credential in ["crates-io", "tap-write", "deb-write"] {
+        std::fs::remove_file(rig.creds().join(credential)).unwrap();
+    }
+    let out = rig.ok(&["--dry-run"]);
+    for id in ["crates:thing", "homebrew:prog", "deb:prog:amd64"] {
+        assert!(
+            line_of(&out, id).contains("\tplanned\twould upload"),
+            "{out}"
+        );
+    }
+    rig.fake.with(|s| {
+        assert_eq!(s.crate_uploads, 0);
+        assert!(s.tap_files.is_empty());
+        assert!(!s.statuses.contains_key("release-publish"));
+    });
+    assert!(rig.journal_files().is_empty());
+}
+
+#[test]
+fn a_patch_release_does_not_rewrite_the_formula_without_the_platforms_it_lacks() {
+    let rig = Rig::with(TABLE, PERMIT, false);
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "homebrew:prog").contains("\tskipped\t") && out.contains("macos-arm64"),
+        "{out}"
+    );
+    assert!(rig.fake.with(|s| s.tap_files.is_empty()));
+    // The other channels are published.
+    assert!(line_of(&out, "crates:thing").contains("\tcomplete\t"));
+}
+
+#[test]
+fn a_hand_written_formula_is_not_replaced_unless_the_permit_adopts_it() {
+    let rig = Rig::new();
+    rig.fake.with(|s| {
+        s.tap_files.insert(
+            "Formula/prog.rb".into(),
+            ("blob-0".into(), b"class Prog < Formula\nend\n".to_vec()),
+        );
+    });
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line_of(&stdout, "homebrew:prog").contains("\tstopped\t")
+            && stdout.contains("did not generate"),
+        "{stdout}"
+    );
+    assert_eq!(rig.fake.with(|s| s.tap_commits.len()), 0);
+    let adopt = PERMIT.replace("tap = \"o/tap\"", "tap = \"o/tap\"\nadopt = true");
+    let rig = Rig::with(TABLE, &adopt, true);
+    rig.fake.with(|s| {
+        s.tap_files.insert(
+            "Formula/prog.rb".into(),
+            ("blob-0".into(), b"class Prog < Formula\nend\n".to_vec()),
+        );
+    });
+    rig.ok(&[]);
+    assert_eq!(rig.fake.with(|s| s.tap_commits.len()), 1);
+}
+
+#[test]
+fn the_credentials_are_files_a_channel_reads_only_its_own_and_none_comes_from_the_environment() {
+    // Only the crates credential is missing: that channel fails by name; the others publish.
+    let rig = Rig::new();
+    std::fs::remove_file(rig.creds().join("crates-io")).unwrap();
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line_of(&stdout, "crates:thing").contains("\tfailed\t") && stdout.contains("crates-io"),
+        "{stdout}"
+    );
+    assert!(line_of(&stdout, "homebrew:prog").contains("\tcomplete\t"));
+    // A token in the environment is not a credential.
+    let rig = Rig::new();
+    std::fs::remove_file(rig.creds().join("crates-io")).unwrap();
+    let mut command = rig.command(&[]);
+    command
+        .env("CRATES_IO_TOKEN", support::CRATES)
+        .env("CARGO_REGISTRY_TOKEN", support::CRATES);
+    let out = command.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+    // No credentials directory at all.
+    let mut command = rig.command(&[]);
+    command.env_remove("CREDENTIALS_DIRECTORY");
+    let out = command.output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CREDENTIALS_DIRECTORY"));
+    // Nothing secret is printed.
+    for text in [
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ] {
+        assert!(
+            !text.contains(support::WRITE)
+                && !text.contains(support::TAP)
+                && !text.contains(support::CRATES)
+        );
+    }
+}

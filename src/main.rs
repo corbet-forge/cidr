@@ -126,6 +126,9 @@ enum ReleaseCommands {
         #[arg(long)]
         adopt: bool,
     },
+    /// The command of the host unit: after a release is public, publish it to every channel its table declares and the permit
+    /// allows. The credentials are the files of `$CREDENTIALS_DIRECTORY`; nothing secret is an argument or a variable.
+    Publish(Box<PublishArgs>),
     /// Put files into the draft of the commit: added, replaced when other bytes are held, or left alone when identical.
     Put {
         #[arg(required = true)]
@@ -152,6 +155,161 @@ enum ReleaseCommands {
         #[arg(long)]
         commit: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct PublishArgs {
+    /// The forge's address (https).
+    #[arg(long)]
+    forge: String,
+    /// The repository, `owner/name`.
+    #[arg(long)]
+    repo: String,
+    /// The release tag (an annotated, signed tag).
+    #[arg(long)]
+    tag: String,
+    /// The commit the unit was started for; the tag must name it.
+    #[arg(long)]
+    commit: Option<String>,
+    /// The user whose key must have signed the tag (or the commit).
+    #[arg(long)]
+    signer: String,
+    /// What the signature gate judges: the `tag` or the `commit`.
+    #[arg(long, default_value = "tag")]
+    signature: String,
+    #[arg(long, default_value = "main")]
+    branch: String,
+    /// The publication permit (TOML).
+    #[arg(long)]
+    permit: PathBuf,
+    /// The unit's state directory: the pacing ledger and the local journal.
+    #[arg(long)]
+    state: PathBuf,
+    /// Read and plan only: no credential is read, nothing is uploaded.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, default_value_t = 5400)]
+    ci_wait: u64,
+    #[arg(long, default_value_t = 60)]
+    ci_poll: u64,
+    #[arg(long, default_value = "ci.yml")]
+    ci_workflow: String,
+    /// The seconds between two uploads through one registry and credential.
+    #[arg(long, default_value_t = 20)]
+    pace: u64,
+    /// The seconds a destination that could not be read waits before it is tried again.
+    #[arg(long, default_value_t = 300)]
+    retry_after: u64,
+    #[arg(long, default_value_t = 30)]
+    visible_tries: u32,
+    #[arg(long, default_value_t = 10)]
+    visible_delay: u64,
+    /// The owner's journal repository (`owner/name`) and the file in it.
+    #[arg(long)]
+    journal_repo: Option<String>,
+    #[arg(long, default_value = "releases/journal.jsonl")]
+    journal_path: String,
+    #[arg(long)]
+    identity_name: Option<String>,
+    #[arg(long)]
+    identity_email: Option<String>,
+    /// A registry's address, `NAME=URL` (crates-index, crates-api, npm, pypi, pypi-upload, aur-rpc, aur-read, aur-push).
+    #[arg(long = "endpoint")]
+    endpoints: Vec<String>,
+}
+
+fn publish_release(args: PublishArgs) -> cidr::Result<std::process::ExitCode> {
+    use cidr::publish::{dest::Endpoints, gates::Signature, secret::Credentials, Options};
+    use std::time::Duration;
+    let refused = |m: String| cidr::Error::Refused(m);
+    let repo = cidf::RepoId::parse(&args.repo)
+        .map_err(|_| refused(format!("{:?} is not owner/name", args.repo)))?;
+    let signature = match args.signature.as_str() {
+        "tag" => Signature::Tag,
+        "commit" => Signature::Commit,
+        other => {
+            return Err(refused(format!(
+                "--signature is tag or commit, not {other:?}"
+            )))
+        }
+    };
+    let mut endpoints = Endpoints::default();
+    for item in &args.endpoints {
+        let (name, url) = item
+            .split_once('=')
+            .ok_or_else(|| refused(format!("--endpoint {item:?} is not NAME=URL")))?;
+        let slot = match name {
+            "crates-index" => &mut endpoints.crates_index,
+            "crates-api" => &mut endpoints.crates_api,
+            "npm" => &mut endpoints.npm,
+            "pypi" => &mut endpoints.pypi,
+            "pypi-upload" => &mut endpoints.pypi_upload,
+            "aur-rpc" => &mut endpoints.aur_rpc,
+            "aur-read" => &mut endpoints.aur_read,
+            "aur-push" => &mut endpoints.aur_push,
+            other => {
+                return Err(refused(format!(
+                    "--endpoint {other:?} is not a registry address"
+                )))
+            }
+        };
+        *slot = url.to_owned();
+    }
+    let brain = match &args.journal_repo {
+        Some(text) => Some((
+            cidf::RepoId::parse(text)
+                .map_err(|_| refused(format!("{text:?} is not owner/name")))?,
+            args.journal_path.clone(),
+        )),
+        None => None,
+    };
+    let identity = match (&args.identity_name, &args.identity_email) {
+        (Some(n), Some(e)) => Some((n.clone(), e.clone())),
+        (None, None) => None,
+        _ => {
+            return Err(refused(
+                "--identity-name and --identity-email go together".into(),
+            ))
+        }
+    };
+    let options = Options {
+        forge: args.forge.clone(),
+        repo,
+        tag: args.tag.clone(),
+        commit: args.commit.clone(),
+        signer: args.signer.clone(),
+        signature,
+        branch: args.branch.clone(),
+        permit: args.permit.clone(),
+        state: args.state.clone(),
+        endpoints,
+        dry_run: args.dry_run,
+        ci_wait: Duration::from_secs(args.ci_wait),
+        ci_poll: Duration::from_secs(args.ci_poll),
+        ci_workflow: args.ci_workflow.clone(),
+        own_context_prefix: "release".to_owned(),
+        pace: Duration::from_secs(args.pace),
+        visible_tries: args.visible_tries,
+        visible_delay: Duration::from_secs(args.visible_delay),
+        retry_after: args.retry_after,
+        brain,
+        identity,
+        run: format!("{}-{}", cidr::publish::unix_now(), std::process::id()),
+    };
+    let http = std::sync::Arc::new(cidf::http::Retry::new(
+        cidf::http::Client::with(cidf::http::Settings {
+            user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
+            timeout: Duration::from_secs(3_600),
+            limit: u64::MAX,
+            ..cidf::http::Settings::default()
+        }),
+        Duration::from_secs(20),
+    ));
+    let report = cidr::publish::run(&options, &Credentials::from_env()?, http)?;
+    for line in report.lines() {
+        println!("{line}");
+    }
+    Ok(std::process::ExitCode::from(report.exit_code()))
 }
 
 #[derive(Subcommand)]
@@ -238,6 +396,7 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
             work.as_deref(),
             &Forge::from_env()?,
         ),
+        C::Publish(args) => publish_release(*args),
         C::Tap {
             manager,
             which,

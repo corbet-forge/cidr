@@ -464,6 +464,68 @@ A command of the release sees `CIDR_RELEASE_DIR`, `CIDR_RELEASE_VERSION`, `CIDR_
 `CIDR_RELEASE_PLATFORMS`, `CIDR_RELEASE_LEGS`, `CIDR_RELEASE_MANIFESTS`, `CIDR_RELEASE_PROGRAM` and `CIDR_BIN` (this cidr);
 a leg's command also `CIDR_RELEASE_IN`.
 
+## Publishing: `cidr release publish`
+
+The pipeline builds, tests, packages and makes the release (its assets and `release-record.json`) with the job token only. No
+publication credential is an Actions secret. The last step of the pipeline starts a host unit, and the unit runs
+`cidr release publish`: it holds the credentials as files of its credentials directory and runs no repository code. The release
+table is read as data from the forge at the tagged commit; every file that goes to a registry is an asset of the release,
+checked against the record and uploaded byte for byte through the registry's own HTTP interface (never a tool that repackages).
+
+```sh
+cidr release publish --forge https://forge.example --repo owner/name --tag v1.2.0 --commit <40 hex> \
+  --signer <user> --permit /etc/release/permit.toml --state /var/lib/release-publish
+```
+
+1. **Gates, before any publication credential is read** (only `forge-write`, the forge's own, is): the tag is annotated and the
+   forge verifies its signature as a key of `--signer` (`--signature commit` judges the commit instead); the tagged commit is an
+   ancestor of `--branch` (the tip is not judged: it is usually an unsigned queue merge); the CI of the commit is green (every
+   status but this flow's own `release*` contexts; a commit with none is judged by its newest run of `--ci-workflow`; a pending one
+   is waited for, `--ci-wait` seconds); the release is public, its `release-record.json` is the file `SHA256SUMS` covers, every
+   asset's and package's digest in the record is the sums' digest, every size is the forge's, every address is on this forge, and
+   every file that will be uploaded is downloaded and its bytes checked.
+2. **The plan.** What the program asks for (`channels = ["crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst",
+   "deb"]` in `.ci/release.toml`) and what the permit allows are two things. A channel asked for and not allowed refuses the run
+   by name; one allowed and not asked for is left alone. The permit is a TOML file of the owner's:
+
+   ```toml
+   schema = 1
+   [[repository]]
+   name = "owner/name"
+   channels = ["crates", "npm", "homebrew"]
+   [repository.homebrew]            # also scoop; deb takes distribution and component; aur takes author and sources
+   tap = "owner/homebrew-tap"
+   ```
+
+3. **Every destination, concurrently**, each under the same rules: the destination is read, and its identity compared with the
+   digest of the record. The same bytes are complete; other bytes, a name the registry has never seen (a first publish is the
+   owner's) or an identity it cannot show are a **stop**; an upload whose outcome is unknown (a timeout, a reset after the request
+   left) is read again and **never repeated**; a rejection delay (429, `Retry-After`) is kept for every release and every later
+   start. Nothing is rebuilt or repackaged. After an upload the registry is read until it serves the bytes.
+4. **Idempotent.** A second start for the same release completes what is missing and changes nothing else.
+
+| Channel | How | Identity read |
+| --- | --- | --- |
+| `crates` | `PUT /api/v1/crates/new` with the description made from the `.crate`'s own `Cargo.toml` and the release's `.crate` | the index's `cksum` of the version |
+| `npm` | `PUT /<name>` with the package document and the tarball as an attachment | the version's `dist.integrity` (sha512) |
+| `pypi` | the legacy form post with the core metadata of each file; one destination per file | the file's `digests.sha256` |
+| `aur` | `git` over ssh (the key is a credential file, copied to the unit's scratch with the newline ssh wants and removed) | the recipe at the head of the AUR repository |
+| `homebrew`, `scoop` | the generators and `write_file`, with the rules of `cidr release tap` | the file in the tap |
+| `deb` | the forge's Debian registry (`PUT .../pool/<distribution>/<component>/upload`) | the served file |
+| `jsr`, `typst` | no publisher yet: the outcome is `unsupported` (a repair item), nothing is published to them | |
+
+Credentials are the files of `$CREDENTIALS_DIRECTORY` and nothing else: `forge-write` (always: the gates, the journal, the commit
+status), `crates-io`, `npm`, `pypi`, `jsr`, `aur-push`, `tap-write`, `deb-write`. A channel reads its own file only when it is admitted
+to upload; a missing file fails that channel by name and the others go on. Pacing is per registry and credential, on the host: one
+lock and one state file per key under `<state>/ledger/`, so two releases take turns on one registry and two registries never wait for
+each other. The journal is one immutable file per attempt in the forge's generic package `cidr-publication` (version
+`<repository name>-<tag>`, `<destination>.<run>.json`), one fixed file per complete destination (`<destination>.complete.json`), a
+local `<state>/journal.jsonl`, and optionally one line per upload in the owner's journal repository (`--journal-repo`). The commit
+gets the status `release-publish`. Exit codes: `0` everything is complete, skipped, planned or unsupported; `1` a refusal, a stop or
+a failure (a person looks); `75` a destination asked to be tried later (start the unit again after its `not_before`; nothing is
+uploaded a second time). `--dry-run` reads and plans only. The registry addresses default to the public ones and can be set with
+`--endpoint NAME=URL`.
+
 ## Tests and checks
 
 ```sh
