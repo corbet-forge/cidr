@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -26,7 +26,8 @@ tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 toml = "0.8"
-cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "e1dfedf016e5c7931a93b5183aeb902cb9afba0f" }
+# By path while the release interface is not released; it becomes the released cidf at landing.
+cidf = { path = "../cidf-relapi" }
 walkdir = "2"
 
 [dev-dependencies]

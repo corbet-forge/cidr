@@ -1,8 +1,7 @@
 //! Reader for the using repository's `.ci/release.toml`.
 //!
-//! Only the `worker` program kind is understood by this version. Programs of
-//! any other kind are skipped and reported; unknown keys inside a `worker`
-//! program are refused.
+//! The `worker` and `binary` program kinds are understood by this version. Programs of any other kind are skipped and
+//! reported; unknown keys inside a `worker` or `binary` program are refused.
 
 use std::collections::HashSet;
 use std::path::{Component, Path};
@@ -43,6 +42,78 @@ fn default_wrangler() -> Vec<String> {
     vec!["bunx".to_owned(), "wrangler".to_owned()]
 }
 
+/// The declaration of one `binary` program: executables for the declared platforms, released by the release flow
+/// (`cidr release`). The program declares its own `build` argv; what it leaves in `$CIDR_RELEASE_DIR` is the release.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BinaryDecl {
+    /// The program's name: the product name when the repository declares several binary programs.
+    pub name: String,
+    /// Program kind; always `"binary"` here.
+    pub kind: String,
+    /// The version file: `Cargo.toml`, `package.json` or `pyproject.toml` (a path inside the repository).
+    pub version: String,
+    /// Every platform a full release holds, `<os>-<arch>`; `linux-x86_64` is required. The alternative to `supported`.
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// Every platform the program supports, in the release-platforms catalog's ids (`linux-x64`, `macos-arm64`, ...);
+    /// which of them a release builds follows from the version's level and the catalog's tiers.
+    #[serde(default)]
+    pub supported: Vec<String>,
+    /// The command (argv, no shell) of the release job; it leaves the release's files in `$CIDR_RELEASE_DIR`.
+    pub build: Vec<String>,
+    /// The command each platform leg runs on its label, `windows` and `macos`.
+    #[serde(default)]
+    pub legs: std::collections::BTreeMap<String, Vec<String>>,
+    /// The command promotion runs on the complete draft to derive `manifests` (and to refuse incomplete evidence).
+    #[serde(default)]
+    pub seal: Option<Vec<String>>,
+    /// The files `seal` derives: the only assets (besides `SHA256SUMS`) promotion may replace.
+    #[serde(default)]
+    pub manifests: Vec<String>,
+    /// Draft-only assets: globs over plain asset names, deleted by promotion before the seal and `SHA256SUMS`.
+    #[serde(default)]
+    pub scratch: Vec<String>,
+    /// Globs over plain asset names of the receipts: evidence that carries the identity of the run that wrote it.
+    #[serde(default)]
+    pub receipts: Vec<String>,
+    /// The top-level keys of a receipt that name its content; every other key is the run's own and is ignored when a
+    /// draft is resumed.
+    #[serde(default)]
+    pub receipt_identity: Vec<String>,
+    /// A file of the repository whose text is the body of the release (default: one generated line).
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// The product name of a repository that declares several binary programs (set by the reader, never declared).
+    #[serde(skip)]
+    pub product: Option<String>,
+}
+
+/// The optional `[security]` table: what the release notes say about dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityDecl {
+    /// Which dependency sentence the notes carry.
+    #[serde(default)]
+    pub dependencies: crate::release::security::Dependencies,
+    /// Whether the release notes end with the "Security and dependencies" section (default: yes).
+    #[serde(default = "yes")]
+    pub notes: bool,
+}
+
+impl Default for SecurityDecl {
+    fn default() -> Self {
+        Self {
+            dependencies: Default::default(),
+            notes: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// Result of looking up a program in `.ci/release.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loaded {
@@ -59,6 +130,8 @@ pub struct ReleaseDecl {
     pub schema: u32,
     /// Every declared program in file order.
     pub programs: Vec<ProgramDecl>,
+    /// The `[security]` table (defaults when absent).
+    pub security: SecurityDecl,
 }
 
 /// One program declared in `.ci/release.toml`.
@@ -70,6 +143,8 @@ pub struct ProgramDecl {
     pub kind: String,
     /// Parsed worker declaration when `kind` is `"worker"`.
     pub worker: Option<WorkerDecl>,
+    /// Parsed binary declaration when `kind` is `"binary"`.
+    pub binary: Option<BinaryDecl>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +152,8 @@ struct RawFile {
     schema: u32,
     #[serde(default)]
     program: Vec<toml::Value>,
+    #[serde(default)]
+    security: SecurityDecl,
 }
 
 fn read_raw(repo_root: &Path) -> Result<RawFile> {
@@ -124,6 +201,18 @@ pub fn load(repo_root: &Path) -> Result<ReleaseDecl> {
                 "program {name} is declared more than once in release.toml"
             )));
         }
+        let binary = if kind == "binary" {
+            let mut binary: BinaryDecl = value.clone().try_into().map_err(|err| {
+                Error::Refused(format!(
+                    "invalid binary program {name} in release.toml: {err}"
+                ))
+            })?;
+            validate_binary(&binary)?;
+            binary.product = None;
+            Some(binary)
+        } else {
+            None
+        };
         let worker = if kind == "worker" {
             let worker: WorkerDecl = value.clone().try_into().map_err(|err| {
                 Error::Refused(format!(
@@ -139,11 +228,28 @@ pub fn load(repo_root: &Path) -> Result<ReleaseDecl> {
             name: name.to_owned(),
             kind: kind.to_owned(),
             worker,
+            binary,
         });
+    }
+    // Several binary programs are products: each releases under its own name.
+    let several = programs.iter().filter(|p| p.binary.is_some()).count() > 1;
+    if several {
+        for program in &mut programs {
+            if let Some(binary) = &mut program.binary {
+                if !crate::release::plain_product(&binary.name) {
+                    return Err(Error::Refused(format!(
+                        "binary program {}: with several binary programs each is a product, and a product name is lowercase letters and digits, starting with a letter (not promote, windows or macos)",
+                        binary.name
+                    )));
+                }
+                binary.product = Some(binary.name.clone());
+            }
+        }
     }
     Ok(ReleaseDecl {
         schema: raw.schema,
         programs,
+        security: raw.security,
     })
 }
 
@@ -233,7 +339,11 @@ fn validate(worker: &WorkerDecl) -> Result<()> {
     Ok(())
 }
 
-fn check_argv(argv: &[String], key: &str, name: &str) -> Result<()> {
+fn validate_binary(binary: &BinaryDecl) -> Result<()> {
+    crate::release::validate(binary)
+}
+
+pub(crate) fn check_argv(argv: &[String], key: &str, name: &str) -> Result<()> {
     if argv.is_empty() {
         return Err(Error::Refused(format!(
             "program {name} has an empty {key} command"
@@ -247,7 +357,7 @@ fn check_argv(argv: &[String], key: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_relative(path: &str, key: &str, allow_dot: bool) -> Result<()> {
+pub(crate) fn check_relative(path: &str, key: &str, allow_dot: bool) -> Result<()> {
     if path.is_empty() {
         return Err(Error::Refused(format!("{key} must not be empty")));
     }
@@ -417,5 +527,99 @@ schema = 1
         );
         let err = load_worker(tmp.path(), "site").unwrap_err();
         assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    const BINARY: &str = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["sh", "-c", "true"]
+"#;
+
+    #[test]
+    fn reads_a_binary_program_beside_a_worker_and_the_security_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_release(
+            tmp.path(),
+            &format!(
+                "schema = 1\n{BINARY}\n[[program]]\nname = \"site\"\nkind = \"worker\"\ndir = \"apps/site\"\n"
+            ),
+        );
+        let release = load(tmp.path()).unwrap();
+        let binary = release.programs[0].binary.as_ref().unwrap();
+        assert_eq!(binary.build, vec!["sh", "-c", "true"]);
+        assert_eq!(
+            binary.product, None,
+            "a single binary program is no product"
+        );
+        assert!(release.programs[1].binary.is_none() && release.programs[1].worker.is_some());
+        assert!(release.security.notes);
+        assert_eq!(
+            release.security.dependencies,
+            crate::release::security::Dependencies::Renovate
+        );
+    }
+
+    #[test]
+    fn several_binary_programs_become_products_with_plain_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let second = BINARY.replace("\"prog\"", "\"tui\"");
+        write_release(tmp.path(), &format!("schema = 1\n{BINARY}{second}"));
+        let release = load(tmp.path()).unwrap();
+        let products: Vec<_> = release
+            .programs
+            .iter()
+            .map(|p| p.binary.as_ref().unwrap().product.clone())
+            .collect();
+        assert_eq!(
+            products,
+            vec![Some("prog".to_owned()), Some("tui".to_owned())]
+        );
+        let hyphen = BINARY.replace("\"prog\"", "\"cdct-tray\"");
+        write_release(tmp.path(), &format!("schema = 1\n{BINARY}{hyphen}"));
+        let err = load(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("product name"), "{err}");
+    }
+
+    #[test]
+    fn refuses_an_unknown_binary_key_and_a_binary_without_a_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_release(
+            tmp.path(),
+            &format!("schema = 1\n{BINARY}surprise = true\n"),
+        );
+        assert!(load(tmp.path())
+            .unwrap_err()
+            .to_string()
+            .contains("surprise"));
+        write_release(
+            tmp.path(),
+            "schema = 1\n[[program]]\nname = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\n",
+        );
+        assert!(load(tmp.path()).unwrap_err().to_string().contains("build"));
+    }
+
+    #[test]
+    fn the_security_table_is_read_and_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_release(
+            tmp.path(),
+            &format!(
+                "schema = 1\n[security]\ndependencies = \"cargo-deny\"\nnotes = false\n{BINARY}"
+            ),
+        );
+        let release = load(tmp.path()).unwrap();
+        assert!(!release.security.notes);
+        assert_eq!(
+            release.security.dependencies,
+            crate::release::security::Dependencies::CargoDeny
+        );
+        write_release(
+            tmp.path(),
+            &format!("schema = 1\n[security]\nknob = 1\n{BINARY}"),
+        );
+        assert!(load(tmp.path()).is_err());
     }
 }

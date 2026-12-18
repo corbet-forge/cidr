@@ -2,10 +2,11 @@
 //! them to a forge's generic package registry.
 
 pub mod decl;
+pub mod release;
 pub mod store;
 pub mod worker;
 
-pub use decl::{load, ProgramDecl, ReleaseDecl, WorkerDecl};
+pub use decl::{load, BinaryDecl, ProgramDecl, ReleaseDecl, SecurityDecl, WorkerDecl};
 
 /// Errors produced by the library.
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +30,15 @@ pub enum Error {
     /// A command or other build step failed.
     #[error("{0}")]
     Failed(String),
+}
+
+impl From<cidf::Error> for Error {
+    fn from(error: cidf::Error) -> Self {
+        match error {
+            cidf::Error::Refused(message) => Error::Refused(message),
+            other => Error::Failed(other.to_string()),
+        }
+    }
 }
 
 /// Convenience result type for the library.

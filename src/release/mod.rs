@@ -1,0 +1,484 @@
+//! `cidr release`: the release flow every repository shares.
+//!
+//! One release is the work of three jobs on a forge's runners:
+//!
+//! ```text
+//! dispatch on main ─ build (linux) ──┬─ leg windows (windows)  if the version holds Windows
+//!                                    ├─ leg macos   (macos)    if the version holds macOS
+//!                                    └─ promote (linux)        after every leg that ran
+//! ```
+//!
+//! * `cidr release build`: preflight (a version is released once; the source is main; no red verdict), the program's
+//!   `build` command into one directory, ONE draft `build-<commit>` that holds every file, size-checked and resumable.
+//! * `cidr release leg <os>`: the declared leg command runs on that label against the draft and leaves its evidence there
+//!   (`cidr release fetch` and `cidr release put`).
+//! * `cidr release promote`: the derived manifests and `SHA256SUMS` are written again from the complete draft (these are
+//!   the only files promotion may replace, and only while the release is a draft), then the draft becomes the public
+//!   release `v<version>`.
+//!
+//! The version is read from the repository's version file, the platform set follows from it ([`version`]), and nothing
+//! else is a knob. The declaration is a `binary` program of `.ci/release.toml` ([`crate::decl::BinaryDecl`]).
+
+pub mod flow;
+pub mod forge;
+mod glob;
+pub mod security;
+pub mod settle;
+pub mod tiers;
+pub mod version;
+
+use crate::decl::BinaryDecl;
+use crate::{Error, Result};
+pub use cidf::draft::{plain_asset_name, SUMS};
+
+/// What a release program is made of.
+pub type Config = BinaryDecl;
+
+/// The only platform every release holds.
+pub const BASE_PLATFORM: &str = "linux-x86_64";
+/// The legs a release can have, in the order they run.
+pub const LEGS: [&str; 2] = ["windows", "macos"];
+/// The draft of a commit is `build-<commit>`; the public release is `v<version>`.
+pub const DRAFT_PREFIX: &str = "build-";
+
+fn refused(message: impl Into<String>) -> Error {
+    Error::Refused(message.into())
+}
+
+/// The product names that would make a leg's name ambiguous.
+const RESERVED_PRODUCTS: [&str; 3] = ["promote", "windows", "macos"];
+
+/// A product name: lowercase letters and digits, starting with a letter, and not a word of the release's steps.
+pub fn plain_product(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && name.len() <= 24
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && !RESERVED_PRODUCTS.contains(&name)
+}
+
+/// What one version of one program releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub version: version::Version,
+    pub class: version::Class,
+    /// The platforms this release holds.
+    pub platforms: Vec<String>,
+    /// The legs this release runs, in order.
+    pub legs: Vec<&'static str>,
+}
+
+fn os_of(platform: &str) -> &str {
+    platform.split('-').next().unwrap_or("")
+}
+
+fn plain_platform(platform: &str) -> bool {
+    let mut parts = platform.splitn(2, '-');
+    let (os, arch) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    ["linux", "windows", "macos"].contains(&os)
+        && !arch.is_empty()
+        && arch
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The declaration's own rules.
+pub fn validate(config: &Config) -> Result<()> {
+    if config.kind != "binary" {
+        return Err(refused(format!(
+            "program {} has kind {}, not binary",
+            config.name, config.kind
+        )));
+    }
+    let name = &config.name;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || name.starts_with('.')
+    {
+        return Err(refused(format!(
+            "{name:?} is not a program name (letters, digits, `.`, `_` and `-`)"
+        )));
+    }
+    version::check_file(&config.version)?;
+    crate::decl::check_argv(&config.build, "build", name)?;
+    if let Some(seal) = &config.seal {
+        crate::decl::check_argv(seal, "seal", name)?;
+    }
+    for (os, argv) in &config.legs {
+        crate::decl::check_argv(argv, &format!("legs.{os}"), name)?;
+    }
+    if config.seal.is_none() != config.manifests.is_empty() {
+        return Err(refused(format!(
+            "program {name}: seal and manifests go together: seal derives the manifests, and the manifests are what seal may replace"
+        )));
+    }
+    for manifest in &config.manifests {
+        if !plain_asset_name(manifest) || manifest == SUMS {
+            return Err(refused(format!(
+                "program {name}: manifests: {manifest:?} is not a plain asset name (and {SUMS} is written by cidr)"
+            )));
+        }
+    }
+    if config.receipts.is_empty() != config.receipt_identity.is_empty() {
+        return Err(refused(format!(
+            "program {name}: receipts and receipt_identity go together: the receipts to compare and the keys that name their content"
+        )));
+    }
+    for glob in &config.receipts {
+        if glob.is_empty() || glob.contains('/') {
+            return Err(refused(format!(
+                "program {name}: receipts: {glob:?} is not a glob over plain asset names"
+            )));
+        }
+    }
+    for glob in &config.scratch {
+        if glob.is_empty() || glob.contains('/') {
+            return Err(refused(format!(
+                "program {name}: scratch: {glob:?} is not a glob over plain asset names"
+            )));
+        }
+        for held in config.manifests.iter().map(String::as_str).chain([SUMS]) {
+            if config.is_scratch(held) {
+                return Err(refused(format!(
+                    "program {name}: scratch: {glob:?} matches {held:?}, which is a manifest or {SUMS} and ships"
+                )));
+            }
+        }
+    }
+    if !config.supported.is_empty() && !config.platforms.is_empty() {
+        return Err(refused(format!(
+            "program {name} declares platforms or supported, not both: supported is the tiered form"
+        )));
+    }
+    let all = config.declared_platforms();
+    if all.is_empty() {
+        return Err(refused(format!(
+            "program {name} declares no platform (platforms or supported)"
+        )));
+    }
+    if config.supported.is_empty() && !all.iter().any(|p| p == BASE_PLATFORM) {
+        return Err(refused(format!(
+            "program {name}: platforms must list {BASE_PLATFORM}: every release holds it"
+        )));
+    }
+    let mut seen = Vec::new();
+    for platform in &all {
+        if !plain_platform(platform) || seen.contains(&platform) {
+            return Err(refused(format!(
+                "program {name}: platforms: {platform:?} is not a platform (<linux|windows|macos>-<arch>) or is listed twice"
+            )));
+        }
+        seen.push(platform);
+    }
+    for leg in config.legs.keys() {
+        if !LEGS.contains(&leg.as_str()) {
+            return Err(refused(format!(
+                "program {name}: legs: {leg:?} is not a leg (windows or macos)"
+            )));
+        }
+    }
+    for os in LEGS {
+        let platforms = all.iter().any(|p| os_of(p) == os);
+        match (platforms, config.legs.get(os)) {
+            (true, None) => {
+                return Err(refused(format!(
+                    "program {name}: platforms holds a {os} platform: legs.{os} names the command that tests it on the {os} label"
+                )))
+            }
+            (false, Some(_)) => {
+                return Err(refused(format!(
+                    "program {name}: legs.{os} is declared but no platform of {os} is listed"
+                )))
+            }
+            _ => {}
+        }
+    }
+    if let Some(notes) = &config.notes {
+        version::check_relative(notes)?;
+    }
+    Ok(())
+}
+
+impl Config {
+    /// The prefix of the draft tag: `build-<commit>` or, for a product, `build-<product>-<commit>`.
+    pub fn draft_prefix(&self) -> String {
+        match &self.product {
+            None => DRAFT_PREFIX.to_owned(),
+            Some(product) => format!("{DRAFT_PREFIX}{product}-"),
+        }
+    }
+
+    /// The tag of the public release: `v<version>` or, for a product, `<product>-v<version>`.
+    pub fn public_tag(&self, version: &dyn std::fmt::Display) -> String {
+        match &self.product {
+            None => format!("v{version}"),
+            Some(product) => format!("{product}-v{version}"),
+        }
+    }
+
+    /// Every platform a full release can hold: `platforms`, or `supported` mapped to the platform vocabulary.
+    pub fn declared_platforms(&self) -> Vec<String> {
+        if self.supported.is_empty() {
+            self.platforms.clone()
+        } else {
+            self.supported
+                .iter()
+                .map(|id| tiers::to_platform(id))
+                .collect()
+        }
+    }
+
+    /// Whether `name` is a draft-only asset.
+    pub fn is_scratch(&self, name: &str) -> bool {
+        self.scratch
+            .iter()
+            .any(|pattern| glob::glob_match(pattern, name))
+    }
+
+    /// Whether `name` is a receipt.
+    pub fn is_receipt(&self, name: &str) -> bool {
+        self.receipts
+            .iter()
+            .any(|pattern| glob::glob_match(pattern, name))
+    }
+
+    /// What `version` releases. A program with `supported` follows the release-platforms catalog (`tiers`); one with
+    /// `platforms` keeps the older rule (a patch is `linux-x86_64` alone, every other version all platforms).
+    pub fn plan(&self, version: version::Version, tiers: Option<&tiers::Tiers>) -> Result<Plan> {
+        let platforms = if !self.supported.is_empty() {
+            let tiers = tiers.ok_or_else(|| {
+                refused("a program that declares `supported` needs the release-platforms catalog")
+            })?;
+            let chosen = tiers.select(version.class(), &self.declared_platforms());
+            if chosen.is_empty() {
+                return Err(refused(format!(
+                    "a {} release of {} builds no platform of the catalog's tiers",
+                    version.class(),
+                    self.name
+                )));
+            }
+            chosen
+        } else if version.full_set() {
+            self.platforms.clone()
+        } else {
+            vec![BASE_PLATFORM.to_owned()]
+        };
+        let legs = LEGS
+            .into_iter()
+            .filter(|os| platforms.iter().any(|p| os_of(p) == *os))
+            .collect();
+        Ok(Plan {
+            class: version.class(),
+            version,
+            platforms,
+            legs,
+        })
+    }
+
+    /// [`Config::plan`] with the catalog loaded when the program needs it.
+    pub fn plan_here(&self, version: version::Version) -> Result<Plan> {
+        let tiers = if self.supported.is_empty() {
+            None
+        } else {
+            Some(tiers::Tiers::from_env()?)
+        };
+        self.plan(version, tiers.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(extra: &str) -> Config {
+        let text = format!(
+            "name = \"prog\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\n{extra}"
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    const FULL: &str = "platforms = [\"linux-x86_64\", \"linux-aarch64\", \"macos-x86_64\", \"macos-arm64\", \"windows-x86_64\"]\n\
+        legs = { windows = [\"w\"], macos = [\"m\"] }\n";
+
+    fn binary() -> Config {
+        config(FULL)
+    }
+
+    #[test]
+    fn a_patch_holds_linux_alone_and_runs_no_leg() {
+        let config = binary();
+        let plan = config
+            .plan(version::Version::parse("0.1.1").unwrap(), None)
+            .unwrap();
+        assert_eq!(plan.platforms, vec![BASE_PLATFORM]);
+        assert!(plan.legs.is_empty());
+        assert_eq!(plan.class, version::Class::Patch);
+    }
+
+    #[test]
+    fn a_minor_and_a_major_hold_every_platform_and_both_legs() {
+        let config = binary();
+        for text in ["0.1.0", "1.0.0", "3.2.0"] {
+            let plan = config
+                .plan(version::Version::parse(text).unwrap(), None)
+                .unwrap();
+            assert_eq!(plan.platforms.len(), 5, "{text}");
+            assert_eq!(plan.legs, vec!["windows", "macos"], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_product_names_its_draft_and_its_public_tag() {
+        let mut cli = binary();
+        assert_eq!(cli.draft_prefix(), "build-");
+        assert_eq!(cli.public_tag(&"0.3.0"), "v0.3.0");
+        cli.product = Some("cli".into());
+        assert_eq!(cli.draft_prefix(), "build-cli-");
+        assert_eq!(cli.public_tag(&"0.3.0"), "cli-v0.3.0");
+        assert!(!plain_product("windows") && !plain_product("Cli") && plain_product("cli2"));
+        assert!(!plain_product("promote") && !plain_product("macos") && !plain_product("2cli"));
+        assert!(!plain_product("cdct-tray"));
+    }
+
+    #[test]
+    fn a_tiered_program_follows_the_catalog() {
+        let tiers = tiers::Tiers::parse(
+            "schema = 1\n[tier.vip]\nreleases = [\"patch\", \"minor\", \"major\"]\nplatforms = [\"linux-x64\", \"macos-arm64\"]\n[tier.major]\nreleases = [\"minor\", \"major\"]\nplatforms = [\"windows-x64\"]\n",
+        )
+        .unwrap();
+        let c = config("supported = [\"linux-x64\", \"macos-arm64\", \"windows-x64\"]\nlegs = { windows = [\"w\"], macos = [\"m\"] }\n");
+        let patch = c
+            .plan(version::Version::parse("0.2.1").unwrap(), Some(&tiers))
+            .unwrap();
+        assert_eq!(patch.platforms, vec!["linux-x86_64", "macos-arm64"]);
+        assert_eq!(patch.legs, vec!["macos"]);
+        let minor = c
+            .plan(version::Version::parse("0.3.0").unwrap(), Some(&tiers))
+            .unwrap();
+        assert_eq!(minor.legs, vec!["windows", "macos"]);
+        assert!(c
+            .plan(version::Version::parse("0.3.0").unwrap(), None)
+            .is_err());
+        validate(&c).unwrap();
+    }
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        assert!(toml::from_str::<Config>(
+            "name = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nknob = 1\n"
+        )
+        .is_err());
+        // The build command is the program's own: a declaration without one is refused too.
+        assert!(toml::from_str::<Config>(
+            "name = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn receipts_and_their_identity_keys_go_together() {
+        let ok = config(&format!(
+            "{FULL}receipts = [\"*.receipt.json\"]\nreceipt_identity = [\"source\"]\n"
+        ));
+        assert!(ok.is_receipt("cv-windows.receipt.json"));
+        assert!(!ok.is_receipt("manifest.json"));
+        validate(&ok).unwrap();
+        let alone = config(&format!("{FULL}receipts = [\"*.json\"]\n"));
+        assert!(validate(&alone)
+            .unwrap_err()
+            .to_string()
+            .contains("go together"));
+        let keys_alone = config(&format!("{FULL}receipt_identity = [\"source\"]\n"));
+        assert!(validate(&keys_alone).is_err());
+    }
+
+    #[test]
+    fn scratch_globs_parse_and_match_plain_names() {
+        let c = config(&format!("{FULL}scratch = [\"macos-tests-*\"]\n"));
+        assert!(c.is_scratch("macos-tests-x86_64.tar.gz"));
+        assert!(!c.is_scratch("prog-macos-x86_64"));
+        validate(&c).unwrap();
+    }
+
+    #[test]
+    fn a_scratch_glob_may_not_match_a_manifest_or_the_sums() {
+        let text = |scratch: &str| {
+            config(&format!(
+                "{FULL}seal = [\"s\"]\nmanifests = [\"m.json\"]\nscratch = [{scratch}]\n"
+            ))
+        };
+        for bad in ["\"m.*\"", "\"SHA256*\"", "\"*\"", "\"a/b\""] {
+            assert!(validate(&text(bad)).is_err(), "{bad}");
+        }
+        assert!(validate(&text("\"tests-*\"")).is_ok());
+    }
+
+    #[test]
+    fn seal_and_manifests_go_together() {
+        assert!(validate(&config(&format!("{FULL}seal = [\"s\"]\n"))).is_err());
+        assert!(validate(&config(&format!("{FULL}manifests = [\"m.json\"]\n"))).is_err());
+        assert!(validate(&config(&format!(
+            "{FULL}seal = [\"s\"]\nmanifests = [\"m.json\"]\n"
+        )))
+        .is_ok());
+        for bad in ["SHA256SUMS", ".hidden", "a/b"] {
+            let c = config(&format!("{FULL}seal = [\"s\"]\nmanifests = [\"{bad}\"]\n"));
+            assert!(validate(&c).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn platforms_and_legs_must_agree() {
+        assert!(validate(&binary()).is_ok());
+        // a platform without its leg, a leg without its platform
+        let no_leg = config("platforms = [\"linux-x86_64\", \"macos-arm64\"]\n");
+        assert!(validate(&no_leg)
+            .unwrap_err()
+            .to_string()
+            .contains("legs.macos"));
+        let stray = config("platforms = [\"linux-x86_64\"]\nlegs = { macos = [\"m\"] }\n");
+        assert!(validate(&stray)
+            .unwrap_err()
+            .to_string()
+            .contains("no platform of macos"));
+        // linux-x86_64 is required, both forms are not allowed, odd platforms and repeats are refused
+        assert!(validate(&config("platforms = [\"linux-aarch64\"]\n")).is_err());
+        assert!(validate(&config(
+            "platforms = [\"linux-x86_64\"]\nsupported = [\"linux-x64\"]\n"
+        ))
+        .is_err());
+        assert!(validate(&config(
+            "platforms = [\"linux-x86_64\", \"linux-x86_64\"]\n"
+        ))
+        .is_err());
+        assert!(validate(&config(
+            "platforms = [\"linux-x86_64\", \"freebsd-x86_64\"]\n"
+        ))
+        .is_err());
+        assert!(validate(&config("")).is_err());
+        let odd = config("platforms = [\"linux-x86_64\"]\nlegs = { bsd = [\"x\"] }\n");
+        assert!(validate(&odd).is_err());
+    }
+
+    #[test]
+    fn names_version_files_notes_and_commands_are_checked() {
+        assert!(validate(&config(&format!("{FULL}notes = \"CHANGELOG.md\"\n"))).is_ok());
+        assert!(validate(&config(&format!("{FULL}notes = \"../x\"\n"))).is_err());
+        let mut c = binary();
+        c.version = "VERSION".into();
+        assert!(validate(&c).is_err());
+        let mut c = binary();
+        c.name = "a b".into();
+        assert!(validate(&c).is_err());
+        let mut c = binary();
+        c.build = vec![];
+        assert!(validate(&c).is_err());
+        let mut c = binary();
+        c.build = vec!["".into()];
+        assert!(validate(&c).is_err());
+    }
+}

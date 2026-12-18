@@ -1,7 +1,9 @@
 # cidr
 
-`cidr` cuts immutable releases of a repository's programs and publishes them
-to a forge's generic package registry.
+`cidr` cuts immutable releases of a repository's programs. A `worker` program is bundled and published to a
+forge's generic package registry; a `binary` program goes through the release flow (`cidr release`, below): one draft
+per commit that collects every file, platform legs, a seal, and a public release `v<version>` with a `SHA256SUMS` over
+every file.
 
 A release is built from a commit without any cloud credential. A separate
 delivery tool can later upload the release (`wrangler versions upload`
@@ -38,7 +40,8 @@ Keys of `kind = "worker"`:
 | `build` | no | | Command run in `dir` before bundling, as an argv list without a shell. |
 | `wrangler` | no | `["bunx", "wrangler"]` | How to invoke the repository's own wrangler. |
 
-Unknown keys inside a `worker` program are refused. Programs of any other
+Unknown keys inside a `worker` program are refused. Programs of the `binary` kind are described
+below and are not built by `cidr worker`; programs of any other
 kind are ignored and reported as
 `skipped: kind <kind> is not built by this version`. Schema must be `1`.
 
@@ -178,6 +181,70 @@ argument value and never printed. The Forgejo backend is implemented directly
 over `ureq` in `src/store.rs`; the `Store` trait has an in-memory fake for
 tests.
 
+## Binary programs: `cidr release`
+
+A `binary` program declares its own build command; what the command leaves in `$CIDR_RELEASE_DIR` (one flat directory of
+plain file names, no `SHA256SUMS`) is the release.
+
+```toml
+schema = 1
+
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"             # Cargo.toml, package.json or pyproject.toml (a path inside the repository)
+platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]   # or supported = [...] (catalog ids, tiered)
+build = ["sh", ".ci/release-build.sh"]           # argv, no shell; leaves the files in $CIDR_RELEASE_DIR
+legs = { macos = ["sh", ".ci/leg-macos.sh"], windows = ["sh", ".ci/leg-windows.sh"] }
+seal = ["sh", ".ci/seal.sh"]       # optional: derives the manifests from the complete draft
+manifests = ["manifest.json"]      # the only files promotion may replace (seal and manifests go together)
+scratch = ["macos-tests-*"]        # draft-only: removed by promotion before the seal and SHA256SUMS
+receipts = ["*.receipt.json"]      # evidence of a leg; compared by receipt_identity when a draft is resumed
+receipt_identity = ["source", "sha256"]
+notes = "CHANGELOG.md"             # optional: the body of the release (default: one generated line)
+
+[security]                         # optional
+dependencies = "renovate"          # renovate | cargo-deny | none: the sentence of the notes section
+notes = true                       # the release notes end with "Security and dependencies"
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `name`, `kind` | yes | The program; `kind = "binary"`. With several binary programs each is a product (a lowercase name, letters and digits): its draft is `build-<name>-<commit>` and its tag `<name>-v<version>`; a single program releases as `build-<commit>` and `v<version>`. |
+| `version` | yes | The file the version is read from (a literal version; workspace inheritance is followed; dynamic versions are refused). |
+| `platforms` or `supported` | one of them | `platforms` lists every platform of a full release (`linux-x86_64` required): a patch builds `linux-x86_64` alone, a minor or major every platform. `supported` lists catalog ids (`linux-x64`, `macos-arm64`) and the release-platforms catalog decides which a release builds: a patch builds tier `vip`, a minor `vip` and `major`, a major everything. |
+| `build` | yes | The release job's command (argv). Runs in the repository root, with every forge credential removed from its environment and a two-hour deadline (`CIDR_RELEASE_DEADLINE` seconds). |
+| `legs` | per OS of `platforms` | The command each leg runs on its label (`windows`, `macos`), with the credentials. It fetches what it needs and leaves its evidence with `"$CIDR_BIN" release fetch` and `put`. |
+| `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion (no credentials) and may only replace the declared manifests. |
+| `scratch`, `receipts`, `receipt_identity` | no | See above. |
+
+A version is the file's `MAJOR.MINOR.PATCH` (no suffix, not `0.0.0`); its class (patch, minor, major) decides the
+platforms. The commands:
+
+| Command | What it does |
+| --- | --- |
+| `cidr release version`, `platforms` | print `0.1.1 patch`, and the platforms this version releases |
+| `cidr release preflight` | refuse a release that must not start: the commit is not the tip of `main`, the tag `v<version>` exists as a release or a tag, the commit's `ccid/verdict` status is red |
+| `cidr release build` | preflight, the `build` command, then the draft `build-<commit>` (target: the commit) with every file, each upload checked by size on the release (a part the forge kept of a broken upload is removed and the file uploaded again, four attempts); a rerun resumes the draft: held files must have exactly this run's bytes |
+| `cidr release leg <os>` | the declared leg command against the draft of this commit (nothing runs when this version holds no such platform) |
+| `cidr release put FILE...` | add, replace (other bytes) or leave (same bytes) files in the draft; only a draft changes |
+| `cidr release fetch [NAME...] --into DIR` | download files of the draft (the runner's read credential reads a draft; the job token cannot) |
+| `cidr release promote` | download the draft, delete scratch files, run the seal, replace changed manifests, write `SHA256SUMS` last, check the draft holds exactly the sealed files, rename it to `v<version>` (the forge makes the tag), check the public release; a repeat verifies `SHA256SUMS` and releases nothing |
+| `cidr release discard` | delete the draft of the commit (never a public release) |
+| `cidr release sums DIR` | print the `SHA256SUMS` text of a directory |
+
+`--repo DIR` (default `.`) names the repository, `--program` (or `CIDR_RELEASE_PROGRAM`) the program when several are
+declared, `--commit` (default `CI_COMMIT_SHA`, else the checkout's `HEAD`) the commit.
+
+The forge is the runner's: `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY`, the job token in `CIDR_FORGE_TOKEN` (else
+`CCID_FORGE_TOKEN`, `FORGEJO_TOKEN`, `GITHUB_TOKEN`) and the reading credential in the file named by
+`CIDR_FORGE_READ_TOKEN_FILE` (else `$CREDENTIALS_DIRECTORY/forgejo-ci-read`). `CIDR_RELEASE_RETRY_DELAY` (seconds) sets the
+pause between repeated attempts. The catalog of `supported` comes from `CIDR_RELEASE_PLATFORMS_FILE` (TOML), else the
+`release_platforms` member of the release channel file (`CIDR_CHANNEL_FILE`, `CCID_CHANNEL_FILE`, the shim's last copy).
+
+A command of the release sees `CIDR_RELEASE_DIR`, `CIDR_RELEASE_VERSION`, `CIDR_RELEASE_CLASS`, `CIDR_RELEASE_COMMIT`,
+`CIDR_RELEASE_PLATFORMS`, `CIDR_RELEASE_LEGS`, `CIDR_RELEASE_MANIFESTS`, `CIDR_RELEASE_PROGRAM` and `CIDR_BIN` (this cidr).
+
 ## Tests and checks
 
 ```sh
@@ -186,8 +253,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The test suite uses fakes for node and wrangler and does not touch the
-network. One test is ignored by default because it runs real `bunx wrangler`
+The test suite uses fakes for node and wrangler, and a forge in memory on a loopback socket for the release flow
+(`tests/release.rs`, `tests/support`); it does not touch the network. One test is ignored by default because it runs real `bunx wrangler`
 (and `bun add wrangler`, so it needs `bun`, `node`, and network or a warm bun
 cache):
 
