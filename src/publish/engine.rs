@@ -157,6 +157,10 @@ fn record(
     observed: Option<String>,
     uploaded: bool,
 ) -> Outcome {
+    // A dry run posts nothing: the outcome is reported, no journal file of the forge, the host or the owner is written.
+    if env.dry_run {
+        return outcome;
+    }
     let written = match &outcome {
         Outcome::Complete { observed: true, .. } => env
             .sink

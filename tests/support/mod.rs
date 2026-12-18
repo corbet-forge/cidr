@@ -381,7 +381,7 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             Some((_, verified, reason)) => respond(
                 &mut stream,
                 200,
-                json!({"sha": id, "verification": {"verified": verified, "reason": reason}}).to_string().as_bytes(),
+                json!({"sha": id, "object": {"type": "commit"}, "verification": {"verified": verified, "reason": reason}}).to_string().as_bytes(),
             ),
             None => respond(&mut stream, 404, b"{}"),
         },

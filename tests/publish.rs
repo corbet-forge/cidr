@@ -589,6 +589,39 @@ fn a_dry_run_reads_and_plans_and_uploads_nothing_and_needs_no_publication_creden
     assert!(rig.journal_files().is_empty());
 }
 
+#[test]
+fn a_dry_run_over_an_already_published_release_still_writes_no_journal() {
+    let rig = Rig::new();
+    rig.ok(&[]);
+    // Forget what the real run journalled: the dry run must leave the forge and the host as they are.
+    let forget = |rig: &Rig| {
+        rig.fake.with(|s| {
+            s.packages
+                .retain(|k, _| !k.starts_with("cidr-publication/"));
+        });
+        let _ = std::fs::remove_file(rig.state().join("journal.jsonl"));
+    };
+    forget(&rig);
+    // Everything is there with the same bytes: complete by observation, and nothing is written.
+    let out = rig.ok(&["--dry-run"]);
+    assert!(
+        line_of(&out, "crates:thing").contains("\tcomplete\t"),
+        "{out}"
+    );
+    assert!(rig.journal_files().is_empty(), "{:?}", rig.journal_files());
+    assert!(!rig.state().join("journal.jsonl").exists());
+    // Other bytes at the registry: a stop is reported, and still nothing is written.
+    rig.fake.with(|s| {
+        s.crates
+            .insert(("thing".into(), "1.2.0".into()), "0".repeat(64));
+    });
+    let out = rig.run(&["--dry-run"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\tstopped\t"));
+    assert!(rig.journal_files().is_empty(), "{:?}", rig.journal_files());
+    assert!(!rig.state().join("journal.jsonl").exists());
+}
+
 /// The table and the permit with one more channel, which this cidr has no publisher for (it is planned away, not published).
 fn with_unsupported_channel() -> Rig {
     Rig::with(
