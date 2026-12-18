@@ -88,9 +88,50 @@ pub struct BinaryDecl {
     /// (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`). Every declared platform needs one; promotion
     /// refuses a release whose plan holds a platform without its asset, and the release record names each platform's asset.
     pub artifacts: std::collections::BTreeMap<String, String>,
+    /// The Homebrew formula generated from the release record (`cidr release tap homebrew`).
+    #[serde(default)]
+    pub homebrew: Option<HomebrewDecl>,
+    /// The Scoop manifest generated from the release record (`cidr release tap scoop`).
+    #[serde(default)]
+    pub scoop: Option<ScoopDecl>,
     /// The product name of a repository that declares several binary programs (set by the reader, never declared).
     #[serde(skip)]
     pub product: Option<String>,
+}
+
+/// What a Homebrew formula needs besides the release record. The assets must be bare executables (one file per
+/// platform): Homebrew downloads the file and installs it under `binary`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomebrewDecl {
+    pub description: String,
+    pub homepage: String,
+    pub license: String,
+    /// The formula's name and its file `Formula/<formula>.rb` (default: the program's name).
+    #[serde(default)]
+    pub formula: Option<String>,
+    /// The name the executable is installed under (default: the program's name).
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// The arguments the formula's test runs the executable with; its output must contain the version.
+    #[serde(default = "version_flag")]
+    pub test_args: Vec<String>,
+}
+
+fn version_flag() -> Vec<String> {
+    vec!["--version".to_owned()]
+}
+
+/// What a Scoop manifest needs besides the release record.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoopDecl {
+    pub description: String,
+    pub homepage: String,
+    pub license: String,
+    /// The executable's name without `.exe` (default: the program's name).
+    #[serde(default)]
+    pub binary: Option<String>,
 }
 
 /// The optional `[security]` table: what the release notes say about dependencies.

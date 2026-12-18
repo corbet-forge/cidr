@@ -23,6 +23,7 @@
 //! * The version is read from the repository's version file, the platform set follows from it ([`version`]), and nothing
 //!   else is a knob. The declaration is a `binary` program of `.ci/release.toml` ([`crate::decl::BinaryDecl`]).
 
+pub mod channels;
 pub mod flow;
 pub mod forge;
 mod glob;
@@ -257,6 +258,67 @@ fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
             )));
         }
         seen.push(file);
+    }
+    let plain = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with(['.', '-'])
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-+@".contains(&b))
+    };
+    let holds = |os: &[&str]| {
+        platforms
+            .iter()
+            .any(|platform| os.contains(&os_of(platform)))
+    };
+    if let Some(brew) = &config.homebrew {
+        if !holds(&["linux", "macos"]) {
+            return Err(refused(format!(
+                "program {name}: [homebrew] needs a linux or macos platform"
+            )));
+        }
+        for (key, value) in [("formula", &brew.formula), ("binary", &brew.binary)] {
+            if value.as_deref().is_some_and(|value| !plain(value)) {
+                return Err(refused(format!(
+                    "program {name}: homebrew.{key} is not a plain name"
+                )));
+            }
+        }
+        if brew
+            .test_args
+            .iter()
+            .any(|arg| arg.is_empty() || arg.contains(['"', '\\', '#']))
+        {
+            return Err(refused(format!(
+                "program {name}: homebrew.test_args holds an empty argument or one with a quote, a backslash or a hash"
+            )));
+        }
+        for (key, value) in [
+            ("description", &brew.description),
+            ("homepage", &brew.homepage),
+            ("license", &brew.license),
+        ] {
+            channels::check_text(name, "homebrew", key, value)?;
+        }
+    }
+    if let Some(scoop) = &config.scoop {
+        if !holds(&["windows"]) {
+            return Err(refused(format!(
+                "program {name}: [scoop] needs a windows platform"
+            )));
+        }
+        if scoop.binary.as_deref().is_some_and(|value| !plain(value)) {
+            return Err(refused(format!(
+                "program {name}: scoop.binary is not a plain name"
+            )));
+        }
+        for (key, value) in [
+            ("description", &scoop.description),
+            ("homepage", &scoop.homepage),
+            ("license", &scoop.license),
+        ] {
+            channels::check_text(name, "scoop", key, value)?;
+        }
     }
     Ok(())
 }

@@ -106,6 +106,23 @@ enum ReleaseCommands {
         #[arg(long)]
         work: Option<PathBuf>,
     },
+    /// After promotion (token): generate the program's Homebrew formula or Scoop manifest from the record of its public
+    /// release and write it into the package-manager repository on the same forge.
+    Tap {
+        /// `homebrew` or `scoop`.
+        manager: String,
+        #[command(flatten)]
+        which: Which,
+        /// The package-manager repository, `owner/name`.
+        #[arg(long)]
+        tap: String,
+        /// The branch to commit to (default: the repository's default branch).
+        #[arg(long)]
+        branch: Option<String>,
+        /// The file's path in that repository (default: `Formula/<name>.rb`, `bucket/<name>.json`).
+        #[arg(long)]
+        path: Option<String>,
+    },
     /// Put files into the draft of the commit: added, replaced when other bytes are held, or left alone when identical.
     Put {
         #[arg(required = true)]
@@ -216,6 +233,21 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
             &which.repo,
             which.program.as_deref(),
             work.as_deref(),
+            &Forge::from_env()?,
+        ),
+        C::Tap {
+            manager,
+            which,
+            tap,
+            branch,
+            path,
+        } => cidr::release::channels::tap(
+            &which.repo,
+            which.program.as_deref(),
+            &manager,
+            &tap,
+            branch.as_deref(),
+            path.as_deref(),
             &Forge::from_env()?,
         ),
         C::Put {

@@ -69,6 +69,7 @@ const EXCHANGE_TIMEOUT: u64 = 3_600;
 /// The release API of one repository on one forge.
 pub struct Forge {
     address: cidf::Forge,
+    http: Arc<dyn Http>,
     pub api: Box<dyn Api>,
     pub reader: Option<Box<dyn Api>>,
     pub repo: RepoId,
@@ -165,6 +166,7 @@ impl Forge {
             .map(|token| cidf::connect(address.clone(), http.clone(), Some(Token::new(token))));
         Ok(Forge {
             address,
+            http,
             api,
             reader,
             repo,
@@ -175,6 +177,19 @@ impl Forge {
     /// The web address of the forge, without a trailing slash.
     pub fn base(&self) -> &str {
         &self.address.base
+    }
+
+    /// The same forge as another credential: the one that writes a package-manager repository
+    /// (`CIDR_TAP_TOKEN`, else the job token of this forge).
+    pub fn api_as(&self, token: &str) -> Result<Box<dyn Api>> {
+        if !plain_token(token) {
+            return Err(Error::Refused("the tap token is not a plain token".into()));
+        }
+        Ok(cidf::connect(
+            self.address.clone(),
+            self.http.clone(),
+            Some(Token::new(token)),
+        ))
     }
 
     /// Whether a credential that can read the files of a draft is configured.

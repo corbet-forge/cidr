@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 pub const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 pub const WRITE: &str = "wtok-wtok";
 pub const READ: &str = "rtok-rtok";
+/// The credential that writes the package-manager repository `o/tap` (and only that).
+pub const TAP: &str = "tap-tok-1";
 
 /// The files of a release: name and bytes.
 pub type Files = Vec<(String, Vec<u8>)>;
@@ -43,6 +45,10 @@ pub struct State {
     /// The next uploads store this many bytes and drop the connection without an answer.
     pub break_uploads: VecDeque<usize>,
     pub log: Vec<String>,
+    /// The files of the package-manager repository `o/tap`: path -> (blob id, bytes).
+    pub tap_files: BTreeMap<String, (String, Vec<u8>)>,
+    /// One entry per commit to `o/tap`: (path, message, branch, author).
+    pub tap_commits: Vec<(String, String, String, String)>,
 }
 
 pub struct Fake {
@@ -177,7 +183,7 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
     let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let writer = auth == format!("Bearer {WRITE}");
     let reader_ok = auth == format!("Bearer {READ}");
-    if !writer && !reader_ok {
+    if !writer && !reader_ok && auth != format!("Bearer {TAP}") {
         return respond(&mut stream, 401, b"{\"message\":\"no\"}");
     }
     if let Some(rest) = path.strip_prefix("/o/r/releases/download/") {
@@ -194,6 +200,9 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             Some((_, bytes)) => respond(&mut stream, 200, &bytes),
             None => respond(&mut stream, 404, b""),
         };
+    }
+    if let Some(file) = path.strip_prefix("/api/v1/repos/o/tap/contents/") {
+        return tap(&mut stream, &mut s, &method, file, query, &auth, &json_body);
     }
     let Some(api) = path.strip_prefix("/api/v1/repos/o/r/") else {
         return respond(&mut stream, 404, b"{}");
@@ -346,5 +355,68 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             respond(&mut stream, status, b"")
         }
         _ => respond(&mut stream, 404, b"{\"message\":\"no such route\"}"),
+    }
+}
+
+/// The contents interface of the package-manager repository: read a file, create it, replace it by its blob.
+fn tap(
+    stream: &mut TcpStream,
+    s: &mut State,
+    method: &str,
+    file: &str,
+    query: &str,
+    auth: &str,
+    body: &Value,
+) {
+    let writer = auth == format!("Bearer {TAP}");
+    let branch = query
+        .split('&')
+        .find_map(|p| p.strip_prefix("ref="))
+        .unwrap_or("main")
+        .to_owned();
+    match method {
+        "GET" => match s.tap_files.get(file) {
+            Some((sha, bytes)) => respond(
+                stream,
+                200,
+                json!({"type": "file", "name": file, "sha": sha, "encoding": "base64",
+                       "content": cidf::url::base64(bytes).as_bytes().chunks(60)
+                           .map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("\n")})
+                .to_string()
+                .as_bytes(),
+            ),
+            None => respond(stream, 404, b"{}"),
+        },
+        "POST" | "PUT" if !writer => respond(stream, 403, b"{\"message\":\"this credential does not write the tap\"}"),
+        "POST" | "PUT" => {
+            let held = s.tap_files.get(file).map(|(sha, _)| sha.clone());
+            let wanted = body.get("sha").and_then(Value::as_str).map(str::to_owned);
+            let ok = match (method, &held, &wanted) {
+                ("POST", None, None) => true,
+                ("PUT", Some(held), Some(wanted)) => held == wanted,
+                _ => false,
+            };
+            if !ok {
+                return respond(stream, 409, b"{\"message\":\"sha does not match\"}");
+            }
+            let bytes = cidf::url::base64_decode(body["content"].as_str().unwrap_or("")).unwrap();
+            s.next += 1;
+            let sha = format!("blob-{}", s.next);
+            s.tap_files.insert(file.to_owned(), (sha, bytes));
+            let author = body
+                .pointer("/author/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let branch = body["branch"].as_str().map(str::to_owned).unwrap_or(branch);
+            s.tap_commits.push((
+                file.to_owned(),
+                body["message"].as_str().unwrap_or("").to_owned(),
+                branch,
+                author,
+            ));
+            respond(stream, if method == "POST" { 201 } else { 200 }, b"{}")
+        }
+        _ => respond(stream, 405, b"{}"),
     }
 }

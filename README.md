@@ -204,6 +204,19 @@ receipts = ["*.receipt.json"]      # evidence of a leg; compared by receipt_iden
 receipt_identity = ["source", "sha256"]
 notes = "CHANGELOG.md"             # optional: the body of the release (default: one generated line)
 
+[program.homebrew]                 # optional: what the generated formula needs besides the release record
+description = "One line"
+homepage = "https://prog.example"
+license = "LGPL-3.0-only"
+binary = "prog"                    # optional: the installed name (default: the program's name)
+formula = "prog"                   # optional: the formula's name (default: the program's name)
+test_args = ["--version"]          # optional: its output must contain the version
+
+[program.scoop]                    # optional: the same for the Scoop manifest
+description = "One line"
+homepage = "https://prog.example"
+license = "LGPL-3.0-only"
+
 [security]                         # optional
 dependencies = "renovate"          # renovate | cargo-deny | none: the sentence of the notes section
 notes = true                       # the release notes end with "Security and dependencies"
@@ -270,6 +283,22 @@ address) and the packages built for registries (none yet). It holds no time and 
 same bytes. Every channel step reads it from the public release, checks it against the release's `SHA256SUMS`, and builds
 nothing. `release-record.json` is a name cidr keeps: a build may not leave it and a manifest may not be named so; `stage` does not
 download it for the seal, and `upload` keeps one a failed promotion left.
+
+### Package managers: Homebrew and Scoop
+
+The formula and the manifest are generated, never edited: pure functions of the release record and the few fields the program
+declares (`src/release/channels/`, golden files in `tests/golden/`). The assets must be bare executables, one file per platform.
+
+| | Homebrew | Scoop |
+| --- | --- | --- |
+| Declared in | `[program.homebrew]` | `[program.scoop]` |
+| Platforms | `macos-arm64`, `macos-x86_64`, `linux-aarch64`, `linux-x86_64`: `on_macos` / `on_linux` blocks with `on_arm` / `on_intel`, one `url` and `sha256` each, `bin.install` of the downloaded file under the program's name, a test that the output holds the version | `windows-x86_64` (`64bit`) and `windows-arm64`: one `url` (`...#/<name>.exe`) and `hash` each, `bin` |
+| File | `Formula/<formula>.rb` | `bucket/<name>.json` |
+
+`cidr release tap homebrew|scoop --tap OWNER/NAME [--branch B] [--path P]` is the step after promotion (token): it reads the record of
+the program's public release, checks it against the release's `SHA256SUMS` (the record's own line, every asset's digest and size), generates the
+file and writes it into the package-manager repository on the same forge with one commit named `Update <program> to <version>`, or
+none when the file is exactly this. The credential is `CIDR_TAP_TOKEN`, else the job token. It runs no repository code.
 
 ### The flow
 

@@ -1,0 +1,17 @@
+{
+    "version": "1.2.0",
+    "description": "Unlock and verify the fleet's disks",
+    "homepage": "https://cdct.example",
+    "license": "LGPL-3.0-only",
+    "architecture": {
+        "64bit": {
+            "url": "https://forge.example/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-windows-x86_64.exe#/cdct.exe",
+            "hash": "0303030303030303030303030303030303030303030303030303030303030303"
+        },
+        "arm64": {
+            "url": "https://forge.example/team/cdct/releases/download/v1.2.0/cdct-v1.2.0-windows-arm64.exe#/cdct.exe",
+            "hash": "0202020202020202020202020202020202020202020202020202020202020202"
+        }
+    },
+    "bin": "cdct.exe"
+}
