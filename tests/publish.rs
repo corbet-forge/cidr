@@ -1349,3 +1349,72 @@ fn the_build_unit_takes_the_gates_verdicts_from_an_https_forge_only() {
     );
     assert!(!rig.spool().exists());
 }
+
+#[test]
+fn a_repository_or_tag_the_forge_does_not_find_is_a_failure_never_a_quiet_skip() {
+    // The repository does not exist (or nobody may see it): exit 1 with the reason, nothing written anywhere.
+    let rig = Rig::new();
+    rig.fake.with(|s| s.repo_gone = true);
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is not found on the forge") && stderr.contains("cannot read it"),
+        "{stderr}"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    assert!(rig.journal_files().is_empty());
+    assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+    // The tag is not there: the same.
+    let rig = Rig::new();
+    rig.fake.with(|s| {
+        s.tags.remove(TAG);
+    });
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("has no tag {TAG}")) && stderr.contains("not found"),
+        "{stderr}"
+    );
+    assert_eq!(rig.fake.with(|s| s.crate_uploads), 0);
+}
+
+#[test]
+fn a_private_repository_is_read_with_the_units_credential_and_the_anonymous_build_unit_fails_by_name(
+) {
+    // The publication unit reads with forge-write: a private repository releases like any other.
+    let rig = Rig::new();
+    rig.fake.with(|s| s.private = true);
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "crates:thing").contains("\tcomplete\t"),
+        "{out}"
+    );
+    // The build unit holds no credential: the forge answers 404 to it, and that is a failure that names the cause.
+    let (source, sha) = source_repository(SOURCE_TABLE, BUILD_SH);
+    let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &sha);
+    rig.fake.with(|s| s.private = true);
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    let out = rig.spool_command(source.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is not found on the forge") && stderr.contains("private repository"),
+        "{stderr}"
+    );
+    assert!(!rig.spool().exists());
+    // A tag the forge does not know stops the build unit the same way.
+    let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &sha);
+    rig.fake.with(|s| {
+        s.tags.remove(TAG);
+    });
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    let out = rig.spool_command(source.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!("has no tag {TAG}")),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

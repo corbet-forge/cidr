@@ -176,9 +176,20 @@ pub fn verify(
     gates: &Gates,
     sleep: &dyn Fn(Duration),
 ) -> Result<Verified> {
-    let commit = forge
-        .tag_commit(tag)?
-        .ok_or_else(|| refused(format!("{} has no tag {tag}", forge.repo.name)))?;
+    // Not found is a failure with its reason, never a quiet skip: the forge answers 404 for a repository that does not exist
+    // and for a private one to anybody who cannot read it, so the unit's own credential must be able to read it.
+    if forge.api.repository(&forge.repo)?.is_none() {
+        return Err(refused(format!(
+            "the repository {} is not found on the forge: it does not exist, or the credential this unit reads with cannot read it (a private repository answers 404 to anybody who cannot): nothing is released from it",
+            forge.repo
+        )));
+    }
+    let commit = forge.tag_commit(tag)?.ok_or_else(|| {
+        refused(format!(
+            "{} has no tag {tag}: the tag is not found on the forge, so there is nothing to release",
+            forge.repo
+        ))
+    })?;
     if let Some(expected) = expected_commit {
         if expected != commit {
             return Err(refused(format!(

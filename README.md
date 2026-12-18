@@ -574,6 +574,15 @@ credential is read. The AUR push over ssh needs `--aur-known-hosts FILE`, the AU
 checked strictly against that file (no `accept-new`, no other known_hosts file, no ssh configuration), and a push without the file
 is refused before the key leaves its file.
 
+### A repository or tag the forge does not find
+
+The forge answers 404 for a repository that does not exist and, to anybody who cannot read it, for a private one. Both units treat
+"not found" for the named repository or tag as a failure with its reason (exit 1, the message names the repository or the tag and
+says it may be a private repository the credential cannot read), never a quiet skip. The publication unit reads every forge
+endpoint with its `forge-write` credential, so a private repository releases like any other. The build unit reads anonymously
+(it holds no credential by design), so it fails by name on a private repository; giving it a read credential is a decision of the
+unit's owner (it runs the repository's own code, which could read the same file).
+
 ### What is not proven yet
 
 Every destination was exercised against fakes only (and, for the AUR's host-key check, a real `sshd` on the loopback); the unit is

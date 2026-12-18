@@ -72,6 +72,10 @@ pub struct State {
     pub crates_rate_limit: bool,
     /// The Debian registry: `name/version/arch` -> bytes.
     pub debs: BTreeMap<String, Vec<u8>>,
+    /// The repository `o/r` is private: the forge answers 404 to a request with no credential, as Forgejo does.
+    pub private: bool,
+    /// The repository `o/r` does not exist (or is not visible to anybody): every request under it answers 404.
+    pub repo_gone: bool,
 }
 
 pub struct Fake {
@@ -319,6 +323,13 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
     }
     let writer = auth == format!("Bearer {WRITE}");
     let reader_ok = auth == format!("Bearer {READ}");
+    // A repository that is gone, or a private one asked with no credential, is 404 for everything under it.
+    let under_repo = path == "/api/v1/repos/o/r"
+        || path.starts_with("/api/v1/repos/o/r/")
+        || path.starts_with("/o/r/");
+    if under_repo && (s.repo_gone || (s.private && auth.is_empty())) {
+        return respond(&mut stream, 404, b"{\"message\":\"not found\"}");
+    }
     // The forge is public to read: a request with no credential reads (the build unit has none), and writes nothing.
     let anonymous_read = auth.is_empty() && method == "GET";
     if !writer && !reader_ok && !anonymous_read && auth != format!("Bearer {TAP}") {
@@ -359,6 +370,18 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
     }
     if let Some(file) = path.strip_prefix("/api/v1/repos/o/tap/contents/") {
         return tap(&mut stream, &mut s, &method, file, query, &auth, &json_body);
+    }
+    if path == "/api/v1/repos/o/r" && method == "GET" {
+        return respond(
+            &mut stream,
+            200,
+            json!({"full_name": "o/r", "private": s.private, "archived": false, "empty": false,
+                   "default_branch": "main", "description": "", "html_url": "http://127.0.0.1/o/r",
+                   "clone_url": "http://127.0.0.1/o/r.git",
+                   "permissions": {"admin": false, "push": true, "pull": true}})
+            .to_string()
+            .as_bytes(),
+        );
     }
     let Some(api) = path.strip_prefix("/api/v1/repos/o/r/") else {
         return respond(&mut stream, 404, b"{}");
