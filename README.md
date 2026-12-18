@@ -234,6 +234,27 @@ argument value and never printed. The Forgejo backend is implemented directly
 over `ureq` in `src/store.rs`; the `Store` trait has an in-memory fake for
 tests.
 
+### The bundle as a release of the repository: `--to-release`
+
+The forge's job token cannot write generic packages, but it can create a release and attach files in its own repository. So a
+job that holds nothing but the job token publishes the bundle there:
+
+```sh
+cidr worker publish --to-release \
+  --out dist/site --forge https://forge.example.com --repo owner/name \
+  --program site --commit 0123456789abcdef0123456789abcdef01234567 --token-file /path/to/job-token
+```
+
+* One release per program and commit, tagged `delivery-<program>-<commit>` (the program is lowercase letters, digits and
+  hyphens), published as a **prerelease** (never a draft, never the forge's "latest"), holding exactly `bundle.tar.gz`,
+  `release.json` and `SHA256SUMS` (which lists the first two): the same bytes as the generic-package destination, which stays.
+* `SHA256SUMS` is checked against the files and `release.json` must name this program and commit, all before the forge is asked.
+* A second start with the same bytes finds the release and changes nothing; other bytes under an existing tag are refused (a
+  published asset is never replaced); a draft an interrupted start left is finished. The files are read back from the published
+  release and compared before the command says it is done.
+* `--to-release` takes `--repo owner/name` and excludes `--owner`. Such releases are kept by the pruning rule of
+  `RELEASE-RECIPE.md`.
+
 ## Binary programs: `cidr release`
 
 A `binary` program declares its own build command; what the command leaves in `$CIDR_RELEASE_DIR` (one flat directory of

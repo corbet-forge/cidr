@@ -136,21 +136,12 @@ impl Store for ForgejoStore {
     }
 }
 
-/// Publish the release in `out` to `store`.
-///
-/// `SHA256SUMS` is verified against the files before anything is uploaded and
-/// is uploaded last, after every other listed file.
-pub fn publish(
-    store: &dyn Store,
-    out: &Path,
-    program: &str,
-    commit: &str,
-) -> Result<Vec<(String, Put)>> {
-    validate_commit(commit)?;
-    if program.is_empty() {
-        return Err(Error::Refused("program must not be empty".to_owned()));
-    }
+/// The files a `SHA256SUMS` lists, by name.
+pub type Files = BTreeMap<String, Vec<u8>>;
 
+/// Read the release in `out`: every file `SHA256SUMS` lists, checked against its digest, and `SHA256SUMS` itself. The
+/// bundle and `release.json` must be listed.
+pub fn read_release(out: &Path) -> Result<(Files, Vec<u8>)> {
     let sums_path = out.join("SHA256SUMS");
     let sums_bytes = std::fs::read(&sums_path)
         .map_err(|err| Error::Failed(format!("cannot read {}: {err}", sums_path.display())))?;
@@ -216,6 +207,26 @@ pub fn publish(
             )));
         }
     }
+
+    Ok((files, sums_bytes))
+}
+
+/// Publish the release in `out` to `store`.
+///
+/// `SHA256SUMS` is verified against the files before anything is uploaded and
+/// is uploaded last, after every other listed file.
+pub fn publish(
+    store: &dyn Store,
+    out: &Path,
+    program: &str,
+    commit: &str,
+) -> Result<Vec<(String, Put)>> {
+    validate_commit(commit)?;
+    if program.is_empty() {
+        return Err(Error::Refused("program must not be empty".to_owned()));
+    }
+
+    let (files, sums_bytes) = read_release(out)?;
 
     let mut published = Vec::new();
     for (name, bytes) in &files {

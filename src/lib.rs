@@ -2,6 +2,7 @@
 //! them to a forge's generic package registry.
 
 pub mod decl;
+pub mod deliver;
 pub mod release;
 pub mod store;
 pub mod worker;

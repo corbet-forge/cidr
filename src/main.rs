@@ -313,9 +313,20 @@ enum WorkerCommands {
         /// Forge base URL.
         #[arg(long)]
         forge: String,
-        /// Forge owner of the package.
+        /// Forge owner of the package (the generic-package destination).
+        #[arg(
+            long,
+            required_unless_present = "to_release",
+            conflicts_with = "to_release"
+        )]
+        owner: Option<String>,
+        /// Publish to a forge release of the repository instead of a generic package: the prerelease
+        /// `delivery-<program>-<commit>` holding bundle.tar.gz, release.json and SHA256SUMS. The job token suffices.
+        #[arg(long, requires = "repo")]
+        to_release: bool,
+        /// The repository, `owner/name` (with `--to-release`).
         #[arg(long)]
-        owner: String,
+        repo: Option<String>,
         /// Package name on the forge.
         #[arg(long)]
         program: String,
@@ -354,6 +365,8 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                 out,
                 forge,
                 owner,
+                to_release,
+                repo,
                 program,
                 commit,
                 token_file,
@@ -365,6 +378,28 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                 if token.is_empty() {
                     anyhow::bail!("token file {} is empty", token_file.display());
                 }
+                if to_release {
+                    let repo = repo.ok_or_else(|| anyhow::anyhow!("--to-release needs --repo"))?;
+                    let forge = cidr::release::forge::Forge::with_http(
+                        &forge,
+                        &repo,
+                        &token,
+                        None,
+                        std::sync::Arc::new(cidf::http::Retry::new(
+                            cidf::http::Client::with(cidf::http::Settings {
+                                user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
+                                timeout: std::time::Duration::from_secs(3_600),
+                                limit: u64::MAX,
+                                ..cidf::http::Settings::default()
+                            }),
+                            std::time::Duration::from_secs(20),
+                        )),
+                        std::time::Duration::from_secs(20),
+                    )?;
+                    cidr::deliver::publish(&forge, &out, &program, &commit)?;
+                    return Ok(std::process::ExitCode::SUCCESS);
+                }
+                let owner = owner.ok_or_else(|| anyhow::anyhow!("--owner is required"))?;
                 let store = ForgejoStore::new(&forge, &owner, token)?;
                 publish(&store, &out, &program, &commit)?;
                 Ok(std::process::ExitCode::SUCCESS)

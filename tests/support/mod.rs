@@ -29,6 +29,7 @@ pub struct StoredRelease {
     pub tag: String,
     pub target: String,
     pub draft: bool,
+    pub prerelease: bool,
     pub title: String,
     pub notes: String,
     pub files: Vec<StoredFile>,
@@ -113,7 +114,7 @@ impl Fake {
 
 fn view(r: &StoredRelease, port: u16) -> Value {
     json!({
-        "id": r.id, "tag_name": r.tag, "target_commitish": r.target, "draft": r.draft,
+        "id": r.id, "tag_name": r.tag, "target_commitish": r.target, "draft": r.draft, "prerelease": r.prerelease,
         "name": r.title, "body": r.notes,
         "assets": r.files.iter().map(|f| json!({
             "id": f.id, "name": f.name, "size": f.bytes.len(),
@@ -303,6 +304,7 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
                 tag: json_body["tag_name"].as_str().unwrap().into(),
                 target: json_body["target_commitish"].as_str().unwrap().into(),
                 draft: json_body["draft"].as_bool().unwrap(),
+                prerelease: false,
                 title: json_body["name"].as_str().unwrap_or("").into(),
                 notes: json_body["body"].as_str().unwrap_or("").into(),
                 files: vec![],
@@ -317,6 +319,7 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             let release = s.releases.iter_mut().find(|r| r.id == id).unwrap();
             release.tag = tag.clone();
             release.draft = draft;
+            release.prerelease = json_body["prerelease"].as_bool().unwrap_or(false);
             release.title = json_body["name"].as_str().unwrap_or("").into();
             release.notes = json_body["body"].as_str().unwrap_or("").into();
             let target = release.target.clone();
