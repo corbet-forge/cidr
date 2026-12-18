@@ -16,6 +16,7 @@ pub const RELEASE_MARKER: &str = "__release.txt";
 pub mod flatten;
 pub mod output;
 pub mod pack;
+pub mod spool;
 
 pub use flatten::{flatten, routes_declared, IGNORED_DEFAULT_KEYS};
 pub use pack::FileEntry;
@@ -422,8 +423,6 @@ fn write_release(options: &BuildOptions, stage: &Path, staged: Staged) -> Result
         source,
     } = staged;
     let (bundle_bytes, files) = pack::pack(stage)?;
-    std::fs::create_dir_all(&options.out)?;
-    std::fs::write(options.out.join("bundle.tar.gz"), &bundle_bytes)?;
     let bundle_sha = pack::sha256_hex(&bundle_bytes);
     println!(
         "step 7/9: packed bundle.tar.gz ({} file(s), {} bytes)",
@@ -450,14 +449,18 @@ fn write_release(options: &BuildOptions, stage: &Path, staged: Staged) -> Result
         source,
     };
     let release_json = format!("{}\n", serde_json::to_string_pretty(&release)?);
-    std::fs::write(options.out.join("release.json"), &release_json)?;
+    let release_sha = pack::sha256_hex(release_json.as_bytes());
+    let sums = format!("{bundle_sha}  bundle.tar.gz\n{release_sha}  release.json\n");
+    spool::write(
+        &options.out,
+        &bundle_bytes,
+        release_json.as_bytes(),
+        sums.as_bytes(),
+    )?;
     println!(
         "step 8/9: wrote release.json (worker {}, {})",
         release.worker_name, release.wrangler_version
     );
-    let release_sha = pack::sha256_hex(release_json.as_bytes());
-    let sums = format!("{bundle_sha}  bundle.tar.gz\n{release_sha}  release.json\n");
-    std::fs::write(options.out.join("SHA256SUMS"), sums)?;
     println!("step 9/9: wrote SHA256SUMS");
     Ok(release)
 }
