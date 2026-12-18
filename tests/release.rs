@@ -1055,8 +1055,13 @@ build = ["sh", "-c", "printf tui > \"$CIDR_RELEASE_DIR/tui-linux\""]
     assert!(command.output().unwrap().status.success());
     let mut command = repo.command(&["release", "promote", "--work", &work]);
     command.env("CIDR_RELEASE_PROGRAM", "tui");
-    assert!(command.output().unwrap().status.success());
+    // The second product's release is public, and its status would conflict with the first one's: one fixed context
+    // holds ONE digest per commit (the settled contract), so the command stops after publishing.
+    let out = command.output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("release-sums"));
     assert!(repo.fake.release("tui-v0.1.1").is_some());
+    assert_eq!(repo.fake.with(|s| s.status_writes.len()), 1);
 }
 
 #[test]
@@ -1846,4 +1851,128 @@ fn a_build_that_forgets_the_asset_of_a_platform_no_leg_produces_is_refused_befor
     repo.build();
     // The check is repeated by upload: a directory edited after the build is not what the build recorded anyway.
     repo.upload();
+}
+
+// ---- the release-sums binding: the commit status that promotion writes once ------------------------------------
+
+fn sums_description(repo: &Repo) -> String {
+    let (_, files) = repo.fake.release("v0.1.1").unwrap();
+    let sums = files.iter().find(|(name, _)| name == "SHA256SUMS").unwrap();
+    format!("sha256:{}", sha256(&sums.1))
+}
+
+fn release_sums(repo: &Repo) -> Vec<(String, String)> {
+    repo.fake
+        .with(|s| s.statuses.get("release-sums").cloned().unwrap_or_default())
+}
+
+#[test]
+fn promotion_writes_the_release_sums_status_once_with_the_digest_of_the_public_sums() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    // Before promotion nothing is recorded: a draft is not a release.
+    assert!(release_sums(&repo).is_empty());
+    repo.promote();
+    let wanted = sums_description(&repo);
+    assert_eq!(
+        release_sums(&repo),
+        vec![("success".to_owned(), wanted.clone())]
+    );
+    // Written on the released commit, under the one fixed context, by exactly one request.
+    assert_eq!(
+        repo.fake.with(|s| s.status_writes.clone()),
+        vec![(SHA.to_owned(), "release-sums".to_owned())]
+    );
+
+    // The same digest again, whether the command is repeated or the whole promotion is: no further write.
+    repo.ok(&["release", "promote"]);
+    repo.promote();
+    assert_eq!(repo.fake.with(|s| s.status_writes.len()), 1);
+    assert_eq!(release_sums(&repo).len(), 1);
+}
+
+#[test]
+fn a_promotion_that_stopped_before_the_status_is_finished_by_the_next_start() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    repo.promote();
+    // The release is public and the status never arrived (the earlier run died between the two).
+    repo.fake.with(|s| {
+        s.statuses.remove("release-sums");
+        s.status_writes.clear();
+    });
+    repo.ok(&["release", "promote"]);
+    assert_eq!(
+        release_sums(&repo),
+        vec![("success".to_owned(), sums_description(&repo))]
+    );
+    assert_eq!(repo.fake.with(|s| s.status_writes.len()), 1);
+}
+
+#[test]
+fn a_conflicting_release_sums_status_stops_promotion_and_nothing_is_written_next_to_it() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    let other = format!("sha256:{}", "0".repeat(64));
+    repo.fake.with(|s| {
+        s.statuses
+            .entry("release-sums".into())
+            .or_default()
+            .insert(0, ("success".into(), other.clone()))
+    });
+    let work = repo.work("promote");
+    repo.ok(&["release", "stage", "--work", &work]);
+    repo.ok_tokenless(&["release", "seal", "--work", &work]);
+    let error = repo.stderr_of_failure(&["release", "promote", "--work", &work]);
+    assert!(
+        error.contains("release-sums") && error.contains(&other),
+        "{error}"
+    );
+    assert!(repo.fake.with(|s| s.status_writes.is_empty()));
+    assert_eq!(release_sums(&repo), vec![("success".to_owned(), other)]);
+    // The command stays stopped on a repeat, and still writes nothing.
+    let error = repo.stderr_of_failure(&["release", "promote"]);
+    assert!(error.contains("release-sums"), "{error}");
+    assert!(repo.fake.with(|s| s.status_writes.is_empty()));
+}
+
+#[test]
+fn a_conflicting_status_that_appears_after_the_first_one_stops_a_repeat() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    repo.promote();
+    // A later replacement of the release can only add a conflicting status; the next run sees it.
+    let other = format!("sha256:{}", "f".repeat(64));
+    repo.fake.with(|s| {
+        s.statuses
+            .entry("release-sums".into())
+            .or_default()
+            .insert(0, ("success".into(), other))
+    });
+    let error = repo.stderr_of_failure(&["release", "promote"]);
+    assert!(error.contains("already carries"), "{error}");
+    assert_eq!(repo.fake.with(|s| s.status_writes.len()), 1);
+}
+
+#[test]
+fn a_status_with_the_right_digest_that_is_not_success_is_made_success_once() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    repo.promote();
+    let wanted = sums_description(&repo);
+    repo.fake.with(|s| {
+        s.statuses.insert(
+            "release-sums".into(),
+            vec![("pending".into(), wanted.clone())],
+        );
+        s.status_writes.clear();
+    });
+    repo.ok(&["release", "promote"]);
+    assert_eq!(repo.fake.with(|s| s.status_writes.len()), 1);
+    assert_eq!(
+        release_sums(&repo)[0],
+        ("success".to_owned(), wanted.clone())
+    );
+    repo.ok(&["release", "promote"]);
+    assert_eq!(repo.fake.with(|s| s.status_writes.len()), 1);
 }

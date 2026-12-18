@@ -4,6 +4,7 @@
 //! Each runs in the checkout of the exact commit the runner staged, with the forge's job token in the environment.
 //! Nothing here polls the forge: the workflow's `needs` order the jobs.
 
+use super::binding;
 use super::forge::{require_tokenless, Forge};
 use super::settle::settle_existing;
 use super::{artifact_name, record, security, version, Config, Plan, RECORD, SUMS};
@@ -858,7 +859,7 @@ fn verify_public(
     job: &Job,
     public: &str,
     release: &cidf::ReleaseInfo,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     if release.draft {
         return Err(refused(format!(
             "release {public} is a draft of another run; nothing is promoted"
@@ -872,13 +873,49 @@ fn verify_public(
     }
     let held = snapshot(work.path())?;
     let expected = sums_text(&held);
-    let sums = fs::read_to_string(work.path().join(SUMS)).unwrap_or_default();
-    if sums != expected {
+    let sums = fs::read(work.path().join(SUMS)).unwrap_or_default();
+    if sums != expected.as_bytes() {
         return Err(refused(format!(
             "the {SUMS} of {public} does not cover its files"
         )));
     }
+    Ok(sums)
+}
+
+/// Record the digest of the public release's `SHA256SUMS` as the commit status `release-sums` of the released commit
+/// (once; a conflicting status stops the command). The units that read the release later require it.
+fn bind(forge: &Forge, job: &Job, public: &str, sums: &[u8]) -> Result<()> {
+    let url = format!(
+        "{}/{}/{}/releases/tag/{public}",
+        forge.base(),
+        forge.repo.owner,
+        forge.repo.name
+    );
+    let outcome = binding::record(&*forge.api, &forge.repo, &job.sha, sums, Some(url))?;
+    match outcome {
+        binding::Recorded::Written => eprintln!(
+            "cidr release: recorded {} on {} for {public}",
+            binding::CONTEXT,
+            job.sha
+        ),
+        binding::Recorded::Unchanged => eprintln!(
+            "cidr release: {} on {} says so already",
+            binding::CONTEXT,
+            job.sha
+        ),
+    }
     Ok(())
+}
+
+/// The bytes of the public release's `SHA256SUMS`, read back from the forge.
+fn public_sums(forge: &Forge, public: &str) -> Result<Vec<u8>> {
+    let release = forge
+        .release(public)?
+        .ok_or_else(|| refused(format!("release {public} is not there")))?;
+    let file = release
+        .file(SUMS)
+        .ok_or_else(|| refused(format!("release {public} holds no {SUMS}")))?;
+    forge.download(file)
 }
 
 /// `cidr release stage --work DIR`: check that every declared leg delivered, and download the draft into `DIR/draft`
@@ -981,8 +1018,10 @@ pub fn promote(
     require_current(forge, &job)?;
     if let Some(release) = forge.release(&public)? {
         // A repeat: it must be this commit's, public and complete.
-        verify_public(forge, &job, &public, &release)?;
+        let sums = verify_public(forge, &job, &public, &release)?;
         eprintln!("cidr release: {public} is public already");
+        // A start that stopped between the publication and the status finishes here; one that finished changes nothing.
+        bind(forge, &job, &public, &sums)?;
         return Ok(ExitCode::SUCCESS);
     }
     let work = work.ok_or_else(|| {
@@ -1094,6 +1133,15 @@ pub fn promote(
     draft.publish(&public, &job.plan.version.to_string(), &job.notes()?)?;
     check_public(forge, &job, &public)?;
     eprintln!("cidr release: promoted {} as {public}", job.draft_tag());
+    // What the forge now serves as SHA256SUMS must be what this run wrote: that is the digest the status records.
+    let served = public_sums(forge, &public)?;
+    if served != sums.as_bytes() {
+        return Err(refused(format!(
+            "the {SUMS} that {public} serves is not the one this run wrote; no {} is recorded",
+            binding::CONTEXT
+        )));
+    }
+    bind(forge, &job, &public, &served)?;
     Ok(ExitCode::SUCCESS)
 }
 

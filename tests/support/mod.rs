@@ -40,8 +40,10 @@ pub struct State {
     pub releases: Vec<StoredRelease>,
     pub tags: BTreeMap<String, String>,
     pub branches: BTreeMap<String, String>,
-    /// context -> newest state first
+    /// context -> (state, description), newest first
     pub statuses: BTreeMap<String, Vec<(String, String)>>,
+    /// The commit of every status that was set, in order, with its context.
+    pub status_writes: Vec<(String, String)>,
     pub next: u64,
     /// The next uploads store this many bytes and drop the connection without an answer.
     pub break_uploads: VecDeque<usize>,
@@ -257,8 +259,8 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
                 .statuses
                 .iter()
                 .flat_map(|(context, list)| {
-                    list.iter().map(move |(state, _)| {
-                        json!({"status": state, "context": context, "description": "", "created_at": "1"})
+                    list.iter().map(move |(state, description)| {
+                        json!({"status": state, "context": context, "description": description, "created_at": "1"})
                     })
                 })
                 .collect();
@@ -269,17 +271,19 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             let body = if page == "1" { json!(all) } else { json!([]) };
             respond(&mut stream, 200, body.to_string().as_bytes())
         }
-        ("POST", ["statuses", _sha]) => {
+        ("POST", ["statuses", sha]) => {
             let context = json_body["context"].as_str().unwrap().to_owned();
             let state = json_body["state"].as_str().unwrap().to_owned();
+            let description = json_body["description"].as_str().unwrap_or("").to_owned();
+            s.status_writes.push((sha.to_string(), context.clone()));
             s.statuses
                 .entry(context.clone())
                 .or_default()
-                .insert(0, (state.clone(), String::new()));
+                .insert(0, (state.clone(), description.clone()));
             respond(
                 &mut stream,
                 201,
-                json!({"status": state, "context": context, "description": "", "created_at": "1"})
+                json!({"status": state, "context": context, "description": description, "created_at": "1"})
                     .to_string()
                     .as_bytes(),
             )

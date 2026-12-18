@@ -10,6 +10,8 @@
 //!   existing tag are refused (a published asset is never replaced).
 //! * An interrupted start leaves a draft; the next start finishes it.
 //! * The files are read back from the published release and compared before the run says it is done.
+//! * Then the commit gets the status `release-sums` (the digest of `SHA256SUMS`), once; a conflicting one stops the run. The
+//!   delivery tool refuses a release read from the forge without it ([`crate::release::binding`]).
 //! * Such releases are not versioned releases. They are kept by the pruning rule of `RELEASE-RECIPE.md`, section 9.
 
 use std::path::Path;
@@ -17,6 +19,7 @@ use std::path::Path;
 use cidf::draft::Draft;
 use cidf::{Api, RepoId};
 
+use crate::release::binding;
 use crate::release::forge::Forge;
 use crate::store::read_release;
 use crate::{validate_commit, Error, Result};
@@ -107,6 +110,20 @@ fn matches(
     Ok(())
 }
 
+/// The status `release-sums` of `commit`: the digest of the `SHA256SUMS` that was published, written once. The delivery tool
+/// requires it for a release it reads from the forge; a conflicting status already on the commit stops the command.
+fn bind(forge: &Forge, tag: &str, commit: &str, sums: &[u8]) -> Result<()> {
+    let url = format!(
+        "{}/{}/{}/releases/tag/{tag}",
+        forge.base(),
+        forge.repo.owner,
+        forge.repo.name
+    );
+    let outcome = binding::record(&*forge.api, &forge.repo, commit, sums, Some(url))?;
+    println!("deliver {}: {outcome:?}", binding::CONTEXT);
+    Ok(())
+}
+
 /// Publish the bundle built into `out` as the delivery release of `program` at `commit` in `forge`'s repository.
 pub fn publish(forge: &Forge, out: &Path, program: &str, commit: &str) -> Result<Delivered> {
     let tag = delivery_tag(program, commit)?;
@@ -143,6 +160,8 @@ pub fn publish(forge: &Forge, out: &Path, program: &str, commit: &str) -> Result
                 )));
             }
             matches(api, repo, &held, &bytes)?;
+            // An earlier start may have stopped between the publication and the status: finish it, never write it twice.
+            bind(forge, &tag, commit, &sums)?;
             println!("deliver {tag}: same");
             return Ok(Delivered::Same);
         }
@@ -174,6 +193,7 @@ pub fn publish(forge: &Forge, out: &Path, program: &str, commit: &str) -> Result
         ))
     })?;
     matches(api, repo, &after, &bytes)?;
+    bind(forge, &tag, commit, &sums)?;
     println!("deliver {tag}: created");
     Ok(Delivered::Created)
 }

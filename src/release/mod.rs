@@ -12,7 +12,8 @@
 //! leg put <os>               (token: DIR/out into the draft, then the leg's marker leg-<os>.done)
 //! stage --work DIR           (token: every declared leg delivered? the draft downloaded)
 //! seal --work DIR            (NO token: the seal command on the download)
-//! promote --work DIR         (token: manifests, SHA256SUMS last, the draft renamed to the public tag)
+//! promote --work DIR         (token: manifests, SHA256SUMS last, the draft renamed to the public tag, then the status
+//!                             `release-sums` on the commit: the digest of the SHA256SUMS, written once, see [`binding`])
 //! ```
 //!
 //! * The token exists only in the steps that run cidr's own code. A child of the same user can read its parent's initial
@@ -23,6 +24,7 @@
 //! * The version is read from the repository's version file, the platform set follows from it ([`version`]), and nothing
 //!   else is a knob. The declaration is a `binary` program of `.ci/release.toml` ([`crate::decl::BinaryDecl`]).
 
+pub mod binding;
 pub mod channels;
 pub mod flow;
 pub mod forge;

@@ -276,3 +276,75 @@ fn the_release_destination_needs_its_repository_and_excludes_the_package_owner()
     assert!(!both.status.success());
     assert_eq!(rig.fake.with(|s| s.releases.len()), 0);
 }
+
+// ---- the release-sums binding: the status the delivery tool requires for a release it reads from the forge ----
+
+fn sums_of(rig: &Rig) -> String {
+    format!(
+        "sha256:{}",
+        sha(&std::fs::read(rig.out().join("SHA256SUMS")).unwrap())
+    )
+}
+
+fn recorded(rig: &Rig) -> Vec<(String, String)> {
+    rig.fake
+        .with(|s| s.statuses.get("release-sums").cloned().unwrap_or_default())
+}
+
+#[test]
+fn the_release_sums_status_is_written_once_on_the_commit_and_a_second_start_changes_nothing() {
+    let rig = Rig::new();
+    assert!(rig.run().status.success());
+    assert_eq!(
+        recorded(&rig),
+        vec![("success".to_owned(), sums_of(&rig))],
+        "the digest of the SHA256SUMS that the release holds"
+    );
+    assert_eq!(
+        rig.fake.with(|s| s.status_writes.clone()),
+        vec![(SHA.to_owned(), "release-sums".to_owned())]
+    );
+    let again = rig.run();
+    assert!(again.status.success());
+    assert_eq!(rig.fake.with(|s| s.status_writes.len()), 1);
+    assert_eq!(recorded(&rig).len(), 1);
+}
+
+#[test]
+fn a_start_that_stopped_between_the_release_and_the_status_writes_the_status_and_no_second_release()
+{
+    let rig = Rig::new();
+    assert!(rig.run().status.success());
+    rig.fake.with(|s| {
+        s.statuses.remove("release-sums");
+        s.status_writes.clear();
+    });
+    let uploads = rig.fake.count("POST /api/v1/repos/o/r/releases/");
+    assert!(rig.run().status.success());
+    assert_eq!(recorded(&rig), vec![("success".to_owned(), sums_of(&rig))]);
+    assert_eq!(rig.fake.count("POST /api/v1/repos/o/r/releases/"), uploads);
+}
+
+#[test]
+fn a_conflicting_release_sums_status_stops_the_command_and_nothing_is_written_next_to_it() {
+    let rig = Rig::new();
+    let other = format!("sha256:{}", "0".repeat(64));
+    rig.fake.with(|s| {
+        s.statuses
+            .entry("release-sums".into())
+            .or_default()
+            .insert(0, ("success".into(), other.clone()))
+    });
+    let out = rig.run();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("release-sums") && error.contains(&other),
+        "{error}"
+    );
+    assert!(rig.fake.with(|s| s.status_writes.is_empty()));
+    assert_eq!(recorded(&rig), vec![("success".to_owned(), other)]);
+    // The release itself was published before the status was judged; a repeat stays stopped.
+    assert!(!rig.run().status.success());
+    assert!(rig.fake.with(|s| s.status_writes.is_empty()));
+}

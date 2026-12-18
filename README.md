@@ -252,8 +252,32 @@ cidr worker publish --to-release \
 * A second start with the same bytes finds the release and changes nothing; other bytes under an existing tag are refused (a
   published asset is never replaced); a draft an interrupted start left is finished. The files are read back from the published
   release and compared before the command says it is done.
+* After the release is public and read back, the commit gets the status `release-sums` with the digest of `SHA256SUMS`, once (the
+  delivery tool requires it for a release it reads from the forge; a conflicting status stops the command; see "The binding" below).
 * `--to-release` takes `--repo owner/name` and excludes `--owner`. Such releases are kept by the pruning rule of
   `RELEASE-RECIPE.md`.
+
+### The binding: the commit status `release-sums`
+
+A release whose files any job of the repository can write (the macOS and Windows binaries, a Worker bundle published as a forge
+release) is read later by a unit that holds keys: the publish unit and the delivery tool `cidd`. The binding is how they tell the
+release the run made from a replaced one. Once the release is public, `cidr release promote` and `cidr worker publish
+--to-release` write ONE commit status on the released commit with the job token (the job needs `statuses: write`):
+
+| Field | Value |
+|---|---|
+| context | `release-sums` (fixed) |
+| state | `success` |
+| description | `sha256:` and the lower-case hex SHA-256 of the release's `SHA256SUMS` bytes (the bytes the forge serves after publication) |
+
+* **Written once.** A commit without the status gets it; the same digest again changes nothing, so a repeat of the command is
+  safe, and a start that stopped between the publication and the status finishes by writing it.
+* **A conflict stops.** An existing `release-sums` status with another description stops the command with a non-zero exit and
+  nothing is written next to it. A forge cannot delete a status: a later replacement of the release can only add a conflicting
+  one, and the units refuse it. Tamper-evident, not tamper-proof (the job token writes both).
+* A list of statuses that may be cut short (`cidf` reports `truncated`, or the forge's count exceeds what was read) is never
+  judged.
+* The context holds one digest per commit: one release per commit is bound.
 
 ## Binary programs: `cidr release`
 
@@ -400,7 +424,7 @@ the same forge with one commit named `Update <program> to <version>`, or none wh
 | `leg put <os> --work DIR` | put `DIR/out` into the draft and then the marker `leg-<os>.done` that names the commit. A leg adds files and replaces its own receipts and the manifests; it never replaces a built file |
 | `stage --work DIR` | refuse unless every leg the version declares has left its marker (naming this commit); download the draft into `DIR/draft`, without the markers and the scratch files |
 | `seal --work DIR` | run the seal command on `DIR/draft`; it may change the declared manifests and nothing else |
-| `promote --work DIR` | write the changed manifests, then `SHA256SUMS` last; check the draft holds exactly the sealed files; remove the markers and the scratch files from the draft; rename it to `v<version>` (the forge makes the tag); check the public release. A repeat (the public release exists) verifies its `SHA256SUMS` and needs no `--work` |
+| `promote --work DIR` | write the changed manifests, then `SHA256SUMS` last; check the draft holds exactly the sealed files; remove the markers and the scratch files from the draft; rename it to `v<version>` (the forge makes the tag); check the public release; then write the commit status `release-sums` (see below). A repeat (the public release exists) verifies its `SHA256SUMS`, writes the status when it is missing and needs no `--work` |
 | `put FILE...`, `fetch [NAME...] --into DIR`, `discard` | token commands for the draft of the commit: add, replace or leave identical files (a same-size file whose bytes cannot be read back is an error, never a guess); download; delete the draft (never a public release) |
 | `sums DIR`, `version`, `platforms` | print the `SHA256SUMS` text of a directory; the version and class; the platforms |
 

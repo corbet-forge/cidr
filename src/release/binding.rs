@@ -1,0 +1,194 @@
+//! The binding of a published release to its `SHA256SUMS`: the commit status `release-sums`.
+//!
+//! A release whose files the forge lets any job of the repository write (the binaries of the macOS and Windows legs, a
+//! Worker bundle published as a forge release) is read later by a unit that holds keys: the publish unit and the delivery
+//! tool `cidd`. Those units cannot tell a replaced release from the one the run made, except through this record: once
+//! the release is public, the job writes ONE commit status on the released commit with the fixed context `release-sums`,
+//! state `success`, and the description `sha256:<lower-case hex SHA-256 of the SHA256SUMS bytes>`. The units require every
+//! status of that context on the commit to carry the digest of the sums they fetched. A forge cannot delete a status, so a
+//! later replacement of the release can only add a conflicting one and is refused: tamper-evident, not tamper-proof (the
+//! job token that writes the release writes the status as well).
+//!
+//! The rule of the writer, whichever command calls it:
+//!
+//! * **written once**: when the commit has no status of the context, one is written; a second call with the same digest
+//!   writes nothing (the call is safe to repeat);
+//! * **a conflict stops**: an existing status of the context with any other description stops the command, and nothing
+//!   is written next to it;
+//! * a list of statuses that may be cut short is never judged: a conflicting status could be missing from it;
+//! * the status is read back, and a conflicting one that appeared meanwhile is reported.
+//!
+//! The context and the description are the delivery tool's contract (`cidd`'s `guard::RELEASE_SUMS_CONTEXT` and
+//! `release_sums_description`); the job needs `statuses: write` to set it.
+use crate::worker::pack::sha256_hex;
+use crate::{Error, Result};
+use cidf::{Api, NewStatus, RepoId, StatusState};
+
+/// The fixed context of the status.
+pub const CONTEXT: &str = "release-sums";
+
+/// What the writer did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// The status was not there and is now.
+    Written,
+    /// The commit already carried exactly this binding; nothing changed.
+    Unchanged,
+}
+
+fn refused(message: impl Into<String>) -> Error {
+    Error::Refused(message.into())
+}
+
+/// The description of the status for a `SHA256SUMS` with this digest (`digest` is lower-case hex).
+pub fn description(digest: &str) -> String {
+    format!("sha256:{digest}")
+}
+
+/// The statuses of the context on `sha`, newest first; a list that may be incomplete is an error.
+fn read(api: &dyn Api, repo: &RepoId, sha: &str) -> Result<Vec<cidf::CommitStatus>> {
+    let listing = api.statuses_listing(repo, sha)?;
+    if !listing.is_complete() {
+        return Err(refused(format!(
+            "the statuses of commit {sha} may be cut short (truncated: {}, the forge counts {:?}, read {}): a conflicting {CONTEXT} could be missing, so nothing is judged or written",
+            listing.truncated,
+            listing.total,
+            listing.items.len()
+        )));
+    }
+    Ok(listing
+        .items
+        .into_iter()
+        .filter(|status| status.context == CONTEXT)
+        .collect())
+}
+
+/// Set the status of the context that binds `sums` (the bytes of the published `SHA256SUMS`) to the commit `sha`, once.
+///
+/// `url` is the address of the release, kept with the status for a reader. An existing status of the context with another
+/// description stops the call with [`Error::Refused`].
+pub fn record(
+    api: &dyn Api,
+    repo: &RepoId,
+    sha: &str,
+    sums: &[u8],
+    url: Option<String>,
+) -> Result<Recorded> {
+    let wanted = description(&sha256_hex(sums));
+    let judge = |held: &[cidf::CommitStatus]| -> Result<bool> {
+        if let Some(other) = held
+            .iter()
+            .find(|status| status.description.trim() != wanted)
+        {
+            return Err(refused(format!(
+                "the commit {sha} already carries a {CONTEXT} status that says {:?}, not {wanted}: the release's SHA256SUMS is not the one that was recorded, so nothing is written and the release is not to be trusted until the owner has looked",
+                other.description
+            )));
+        }
+        Ok(held
+            .iter()
+            .any(|status| status.state == StatusState::Success))
+    };
+    if judge(&read(api, repo, sha)?)? {
+        return Ok(Recorded::Unchanged);
+    }
+    api.set_status(
+        repo,
+        sha,
+        &NewStatus {
+            state: StatusState::Success,
+            context: CONTEXT.to_owned(),
+            description: wanted.clone(),
+            target_url: url,
+        },
+    )?;
+    if !judge(&read(api, repo, sha)?)? {
+        return Err(Error::Failed(format!(
+            "the {CONTEXT} status was set on {sha} and the forge does not list it"
+        )));
+    }
+    Ok(Recorded::Written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cidf::{CommitStatus, Forge, Kind, StatusList};
+    use std::sync::Mutex;
+
+    /// A forge that answers one fixed status list and counts the writes.
+    struct Listing {
+        forge: Forge,
+        list: StatusList,
+        writes: Mutex<usize>,
+    }
+
+    impl Listing {
+        fn new(truncated: bool, total: Option<u64>, items: Vec<CommitStatus>) -> Self {
+            Listing {
+                forge: Forge::new(Kind::Forgejo, "https://forge.example").unwrap(),
+                list: StatusList {
+                    items,
+                    truncated,
+                    total,
+                },
+                writes: Mutex::new(0),
+            }
+        }
+    }
+
+    impl Api for Listing {
+        fn forge(&self) -> &Forge {
+            &self.forge
+        }
+        fn statuses_listing(&self, _: &RepoId, _: &str) -> cidf::Result<StatusList> {
+            Ok(self.list.clone())
+        }
+        fn set_status(
+            &self,
+            _: &RepoId,
+            _: &str,
+            status: &NewStatus,
+        ) -> cidf::Result<CommitStatus> {
+            *self.writes.lock().unwrap() += 1;
+            Ok(CommitStatus {
+                state: status.state,
+                context: status.context.clone(),
+                description: status.description.clone(),
+                target_url: None,
+                created: "1".into(),
+            })
+        }
+    }
+
+    fn other_context() -> CommitStatus {
+        CommitStatus {
+            state: StatusState::Success,
+            context: "ci / test (push)".into(),
+            description: String::new(),
+            target_url: None,
+            created: "1".into(),
+        }
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn a_status_list_that_may_be_cut_short_is_never_judged_and_nothing_is_written() {
+        let repo = RepoId::parse("o/r").unwrap();
+        for (truncated, total) in [(true, None), (false, Some(7))] {
+            let api = Listing::new(truncated, total, vec![other_context()]);
+            let error = record(&api, &repo, SHA, b"sums", None).unwrap_err();
+            assert!(error.to_string().contains("cut short"), "{error}");
+            assert_eq!(*api.writes.lock().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn the_description_is_sha256_and_the_lower_case_hex_digest_of_the_sums() {
+        assert_eq!(
+            description(&sha256_hex(b"abc")),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
