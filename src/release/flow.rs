@@ -13,7 +13,6 @@ use cidf::StatusState;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -206,8 +205,8 @@ impl Job {
             .env_clear()
             .envs(allowed_environment())
             .envs(extra.iter().cloned())
-            .stdin(Stdio::null())
-            .process_group(0);
+            .stdin(Stdio::null());
+        own_group(&mut command);
         let mut child = command
             .spawn()
             .map_err(|error| failed(format!("cannot run {program}: {error}")))?;
@@ -218,7 +217,9 @@ impl Job {
                 .try_wait()
                 .map_err(|error| failed(format!("cannot wait for {program}: {error}")))?
             {
-                // Whatever the command left running in its group goes with it.
+                // Whatever the command left running in its group goes with it (on Windows the tree of a finished
+                // command is no longer reachable by its id).
+                #[cfg(unix)]
                 kill_group(group);
                 return Ok(status.success());
             }
@@ -235,11 +236,33 @@ impl Job {
     }
 }
 
+/// The command leads a process group of its own (Unix), so that what it starts can be stopped with it.
+#[cfg(unix)]
+fn own_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn own_group(_command: &mut Command) {}
+
 /// Stop every process of a process group.
+#[cfg(unix)]
 fn kill_group(group: u32) {
     let _ = Command::new("kill")
         .args(["-KILL", "--"])
         .arg(format!("-{group}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Stop a command and everything it started (Windows: the tree under its id, while the command still runs).
+#[cfg(not(unix))]
+fn kill_group(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID"])
+        .arg(pid.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -267,17 +290,7 @@ const ALLOWED_PREFIXES: [&str; 6] = ["LC_", "CARGO_", "RUSTUP_", "RUST_", "RUSTC
 
 /// Whether a variable of the process environment is passed on to a command of the release.
 pub fn allowed_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    let secret = [
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "CREDENTIAL",
-        "PRIVATE_KEY",
-        "API_KEY",
-    ]
-    .iter()
-    .any(|word| upper.contains(word));
+    let secret = super::forge::secret_name(name) || name == "NIX_CONFIG";
     !secret
         && (ALLOWED_NAMES.contains(&name)
             || name == "RUSTFLAGS"
@@ -755,6 +768,10 @@ struct Staged {
     /// The sha256 of every downloaded file, as the draft held it.
     before: BTreeMap<String, String>,
     commit: String,
+    /// The legs whose markers `stage` found, naming this commit: a `promote` that failed after it removed the markers
+    /// can be run again without running the legs again.
+    #[serde(default)]
+    legs_verified: Vec<String>,
 }
 
 fn staged(work: &Path, job: &Job) -> Result<Staged> {
@@ -770,22 +787,33 @@ fn staged(work: &Path, job: &Job) -> Result<Staged> {
     Ok(staged)
 }
 
-/// Every declared leg has left its marker in the draft, naming this commit.
-fn require_legs(draft: &cidf::draft::Draft<'_>, job: &Job) -> Result<()> {
+/// Every declared leg has left its marker in the draft, naming this commit. A marker that is gone is accepted only for a
+/// leg that `stage` verified (`verified`): promotion removes the markers just before it publishes. Returns the legs seen.
+fn require_legs(
+    draft: &cidf::draft::Draft<'_>,
+    job: &Job,
+    verified: &[String],
+) -> Result<Vec<String>> {
+    let mut seen = Vec::new();
     for os in &job.plan.legs {
         let name = marker_name(os);
-        let file = draft.release().file(&name).ok_or_else(|| {
-            refused(format!(
+        let Some(file) = draft.release().file(&name) else {
+            if verified.contains(&(*os).to_owned()) {
+                seen.push((*os).to_owned());
+                continue;
+            }
+            return Err(refused(format!(
                 "the {os} leg has not delivered its files: nothing is promoted until every declared leg has run (cidr release leg fetch, run and put)"
-            ))
-        })?;
+            )));
+        };
         if draft.download(file)? != marker_text(os, &job.sha).as_bytes() {
             return Err(refused(format!(
                 "the marker {name} does not name this commit: the {os} leg ran for another run"
             )));
         }
+        seen.push((*os).to_owned());
     }
-    Ok(())
+    Ok(seen)
 }
 
 fn verify_public(
@@ -800,6 +828,7 @@ fn verify_public(
         )));
     }
     check_public(forge, job, public)?;
+    cidf::draft::no_duplicates(release)?;
     let work = tempfile::tempdir()?;
     for file in &release.files {
         fs::write(work.path().join(&file.name), forge.download(file)?)?;
@@ -832,6 +861,7 @@ pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> 
                 public: true,
                 before: BTreeMap::new(),
                 commit: job.sha.clone(),
+                legs_verified: Vec::new(),
             },
         )?;
         return Ok(ExitCode::SUCCESS);
@@ -845,7 +875,7 @@ pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> 
             ))
         })?;
     draft.require_draft()?;
-    require_legs(&draft, &job)?;
+    let legs_verified = require_legs(&draft, &job, &[])?;
     let dir = work.join("draft");
     if dir.exists() && fs::read_dir(&dir)?.next().is_some() {
         return Err(refused(format!("{} is not empty", dir.display())));
@@ -863,6 +893,7 @@ pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> 
             public: false,
             before: snapshot(&dir)?,
             commit: job.sha.clone(),
+            legs_verified,
         },
     )?;
     Ok(ExitCode::SUCCESS)
@@ -936,7 +967,7 @@ pub fn promote(
             ))
         })?;
     draft.require_draft()?;
-    require_legs(&draft, &job)?;
+    require_legs(&draft, &job, &staged.legs_verified)?;
     let before = staged.before;
     let after = snapshot(&dir)?;
     verify_seal(&before, &after, &job.config.manifests)?;
@@ -1231,6 +1262,7 @@ mod tests {
             "SSH_AUTH_SOCK",
             "NPM_CONFIG_USERCONFIG",
             "KEY_PASSWORD",
+            "NIX_CONFIG",
         ] {
             assert!(!allowed_name(name), "{name}");
         }

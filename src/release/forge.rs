@@ -12,8 +12,24 @@ use cidf::{Api, Kind, RepoId, StatusState, Token};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The variables that carry a credential for the forge or the runner. A step that runs repository code (`build`, `seal`,
-/// `leg run`) refuses to start while any of them is set: the token exists only in the steps that are cidr's own code.
+/// The words that make a variable name a secret's: the same words the allowlist of a command's environment drops.
+pub const SECRET_WORDS: [&str; 6] = [
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "API_KEY",
+];
+
+/// Whether a variable's name says it holds (or names the file of) a secret.
+pub fn secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_WORDS.iter().any(|word| upper.contains(word))
+}
+
+/// The variables that carry a credential for the forge or the runner, by name: they are secret names too, and are listed
+/// so that the refusal names them in the documentation and the tests.
 pub const TOKEN_VARS: [&str; 8] = [
     "CIDR_FORGE_TOKEN",
     "CCID_FORGE_TOKEN",
@@ -25,17 +41,24 @@ pub const TOKEN_VARS: [&str; 8] = [
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 ];
 
-/// Refuse to go on while a forge token is in this process's environment. A child of the same user can read its parent's
-/// initial environment (`/proc/<pid>/environ`), so removing the names from the child's environment is not isolation:
-/// the process that runs repository code must never have held the token. The runner's step sets the variable empty or
-/// leaves it out.
+/// Refuse to go on while a secret is in this process's environment: any non-empty variable whose name contains `TOKEN`,
+/// `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY` (a forge or runner token, the file of the reading
+/// credential, a registry token, `CREDENTIALS_DIRECTORY`). A child of the same user can read its parent's initial
+/// environment (`/proc/<pid>/environ`), so removing names from the child's environment is not isolation: the process
+/// that runs repository code must never have held a secret. The runner's step sets the variable empty or leaves it out.
 pub fn require_tokenless() -> Result<()> {
-    for name in TOKEN_VARS {
-        if variable(name).is_some() {
-            return Err(Error::Refused(format!(
-                "{name} is set: this step runs the repository's own code and must run without any forge token (give the token to the upload, stage and promote steps only)"
-            )));
-        }
+    let mut found: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            (!value.is_empty() && secret_name(&name)).then_some(name)
+        })
+        .collect();
+    found.sort();
+    if let Some(name) = found.first() {
+        return Err(Error::Refused(format!(
+            "{name} is set: this step runs the repository's own code and must run without any forge token or other secret (every variable whose name contains {} is refused; give them to the upload, stage and promote steps only)",
+            SECRET_WORDS.join(", ")
+        )));
     }
     Ok(())
 }
@@ -212,5 +235,38 @@ impl Forge {
             "cannot read the release file {} (the job token cannot read the files of a draft; the runner's read credential can)",
             file.name
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_a_secret_word_in_any_case_is_a_secret_name() {
+        for name in [
+            "CIDR_FORGE_TOKEN",
+            "CIDR_FORGE_READ_TOKEN_FILE",
+            "CARGO_REGISTRY_TOKEN",
+            "CREDENTIALS_DIRECTORY",
+            "AWS_SECRET_ACCESS_KEY",
+            "db_password",
+            "SIGNING_PRIVATE_KEY",
+            "STRIPE_API_KEY",
+        ] {
+            assert!(secret_name(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "SOURCE_DATE_EPOCH",
+            "GITHUB_SERVER_URL",
+            "KEYBOARD",
+        ] {
+            assert!(!secret_name(name), "{name}");
+        }
+        // The eight names the runner uses are secret names too.
+        assert!(TOKEN_VARS.iter().all(|name| secret_name(name)));
     }
 }

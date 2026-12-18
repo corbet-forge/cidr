@@ -2,6 +2,8 @@
 //!
 //! The steps that run repository code (`build`, `leg run`, `seal`) run with no token; the steps that talk to the forge
 //! (`upload`, `leg fetch`, `leg put`, `stage`, `promote`) are cidr's own code.
+#![cfg(unix)]
+
 mod support;
 
 use sha2::{Digest, Sha256};
@@ -84,6 +86,12 @@ impl Repo {
             .env_remove("GITHUB_OUTPUT");
         for name in TOKEN_VARS {
             command.env_remove(name);
+        }
+        // Whatever secret the machine running the tests has in its own environment stays out of the steps.
+        for (name, _) in std::env::vars() {
+            if cidr::release::forge::secret_name(&name) {
+                command.env_remove(name);
+            }
         }
         command
     }
@@ -620,14 +628,14 @@ build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt
 "#;
     let repo = repo("0.1.1", program);
     let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
+    // Names that are not secret words but are not the build's either: they reach the parent and stop there.
     command
-        .env("FOO_TOKEN", "x")
-        .env("CREDENTIALS_DIRECTORY", "/run/credentials")
-        .env("AWS_SECRET_ACCESS_KEY", "x")
         .env("ACTIONS_CACHE_URL", "x")
         .env("MYVAR", "x")
+        .env("SSH_AUTH_SOCK", "/run/agent")
+        .env("NPM_CONFIG_USERCONFIG", "/home/x/.npmrc")
+        .env("NIX_CONFIG", "access-tokens = forge.example=abc")
         .env("CARGO_HOME", "/cargo")
-        .env("CARGO_REGISTRY_TOKEN", "x")
         .env("SOURCE_DATE_EPOCH", "1")
         .env("LC_ALL", "C");
     assert!(command.output().unwrap().status.success());
@@ -644,12 +652,11 @@ build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt
         assert!(seen.contains(&want), "{want} missing in {seen:?}");
     }
     for never in [
-        "FOO_TOKEN",
-        "CREDENTIALS_DIRECTORY",
-        "AWS_SECRET_ACCESS_KEY",
         "ACTIONS_CACHE_URL",
         "MYVAR",
-        "CARGO_REGISTRY_TOKEN",
+        "SSH_AUTH_SOCK",
+        "NPM_CONFIG_USERCONFIG",
+        "NIX_CONFIG",
         "GITHUB_SERVER_URL",
     ] {
         assert!(!seen.contains(&never), "{never} leaked in {seen:?}");
@@ -1035,4 +1042,123 @@ fn the_forge_must_be_named_and_reachable_over_https() {
     command.env_remove("CIDR_FORGE_TOKEN");
     let out = command.output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("job token"));
+}
+
+const SECRET_NAMES: [&str; 10] = [
+    "FOO_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "CIDR_FORGE_READ_TOKEN_FILE",
+    "CREDENTIALS_DIRECTORY",
+    "AWS_SECRET_ACCESS_KEY",
+    "DB_PASSWORD",
+    "SIGNING_PRIVATE_KEY",
+    "STRIPE_API_KEY",
+    "my_token",
+    "NPM_CONFIG__AUTH_TOKEN",
+];
+
+#[test]
+fn any_variable_named_like_a_secret_stops_the_steps_that_run_repository_code() {
+    let repo = repo("0.2.0", MINOR_PROGRAM);
+    for name in SECRET_NAMES {
+        let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
+        command.env(name, "s3cret-value");
+        let out = command.output().unwrap();
+        assert!(!out.status.success(), "{name}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains(name) && error.contains("without any forge token"),
+            "{name}: {error}"
+        );
+        // The build never started: nothing was made.
+        assert!(!PathBuf::from(repo.out()).exists(), "{name}");
+    }
+    // The same for a leg's command and the seal.
+    repo.built_and_uploaded();
+    let work = repo.work("leg-macos");
+    repo.ok(&["release", "leg", "fetch", "macos", "--work", &work]);
+    let promote = repo.work("promote");
+    repo.leg("macos");
+    repo.ok(&["release", "stage", "--work", &promote]);
+    for name in SECRET_NAMES {
+        for args in [
+            vec!["release", "leg", "run", "macos", "--work", work.as_str()],
+            vec!["release", "seal", "--work", promote.as_str()],
+        ] {
+            let mut command = repo.tokenless(&args);
+            command.env(name, "s3cret-value");
+            let out = command.output().unwrap();
+            assert!(!out.status.success(), "{name} {args:?}");
+        }
+    }
+    // An empty value is no secret.
+    let mut command = repo.tokenless(&["release", "seal", "--work", &promote]);
+    command.env("FOO_TOKEN", "");
+    assert!(command.output().unwrap().status.success());
+}
+
+#[test]
+fn a_build_that_starts_finds_no_secret_in_its_parents_environment() {
+    let program = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ | sed 's/=.*//' > \"$CIDR_RELEASE_DIR/parent-names.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog\""]
+"#;
+    let repo = repo("0.1.1", program);
+    repo.build();
+    let seen =
+        std::fs::read_to_string(PathBuf::from(repo.out()).join("files/parent-names.txt")).unwrap();
+    for name in seen.lines() {
+        assert!(
+            !cidr::release::forge::secret_name(name),
+            "the build's parent held {name}"
+        );
+    }
+    for name in SECRET_NAMES {
+        assert!(!seen.lines().any(|seen| seen == name), "{name}");
+    }
+}
+
+#[test]
+fn a_promotion_that_failed_after_it_removed_the_markers_can_run_again_without_the_legs() {
+    let repo = repo("0.2.0", MINOR_PROGRAM);
+    repo.built_and_uploaded();
+    repo.leg("macos");
+    let work = repo.work("promote");
+    repo.ok(&["release", "stage", "--work", &work]);
+    repo.ok_tokenless(&["release", "seal", "--work", &work]);
+    // What a promote that deleted the markers and the scratch files and then failed to publish leaves behind.
+    repo.fake.with(|s| {
+        let draft = s.releases.iter_mut().find(|r| r.draft).unwrap();
+        draft
+            .files
+            .retain(|f| f.name != "leg-macos.done" && !f.name.starts_with("macos-tests-"));
+    });
+    repo.ok(&["release", "promote", "--work", &work]);
+    let (draft, files) = repo.fake.release("v0.2.0").unwrap();
+    assert!(!draft);
+    assert!(!names(&files)
+        .iter()
+        .any(|n| n.starts_with("leg-") || n.starts_with("macos-tests")));
+    // A directory that was never staged with the legs verified does not get that leave.
+    let other = repo_with_removed_markers();
+    let error = other
+        .0
+        .stderr_of_failure(&["release", "stage", "--work", &other.1]);
+    assert!(error.contains("has not delivered"), "{error}");
+}
+
+fn repo_with_removed_markers() -> (Repo, String) {
+    let repo = repo("0.2.0", MINOR_PROGRAM);
+    repo.built_and_uploaded();
+    repo.leg("macos");
+    repo.fake.with(|s| {
+        let draft = s.releases.iter_mut().find(|r| r.draft).unwrap();
+        draft.files.retain(|f| f.name != "leg-macos.done");
+    });
+    let work = repo.work("promote");
+    (repo, work)
 }

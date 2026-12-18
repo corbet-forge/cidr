@@ -230,7 +230,7 @@ command, a leg's command, the seal command, and every build script and proc macr
 | --- | --- | --- |
 | `cidr release version`, `platforms`, `sums` | no | no |
 | `cidr release preflight` | yes | no |
-| `cidr release build --out DIR` | **none: it refuses to start while a forge or runner token is in its environment** | the build command |
+| `cidr release build --out DIR` | **none: it refuses to start while any secret is in its environment** | the build command |
 | `cidr release upload --from DIR` | yes | no: it checks the build's sums, then uploads those files |
 | `cidr release leg fetch <os> --work DIR` | yes | no |
 | `cidr release leg run <os> --work DIR` | **none** (refuses likewise) | the leg command |
@@ -245,10 +245,17 @@ environment (`/proc/<pid>/environ`). So the process that runs repository code ne
 runs gets an **allowlisted** environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`,
 `TMPDIR`, `TMP`, `TEMP`, `SOURCE_DATE_EPOCH`, `CI`, `CARGO_*`, `RUSTUP_*`, `RUST_*`, `RUSTC_*`, `RUSTFLAGS`, `NIX_*`, minus any
 name that contains `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY`, plus the `CIDR_RELEASE_*`
-variables and `CIDR_BIN`. The refused variables are `CIDR_FORGE_TOKEN`, `CCID_FORGE_TOKEN`, `FORGEJO_TOKEN`, `GITEA_TOKEN`,
-`GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_RUNTIME_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (an empty value is no token: a
-runner that sets `GITHUB_TOKEN` for every step blanks it for these). The command runs in its own process group: the
-two-hour deadline (`CIDR_RELEASE_DEADLINE` seconds), and the end of the command, stop everything it started.
+variables and `CIDR_BIN`. The steps that run repository code refuse to start while ANY non-empty variable has a name containing `TOKEN`, `SECRET`,
+`PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY` (any case): the forge and runner tokens (`CIDR_FORGE_TOKEN`,
+`FORGEJO_TOKEN`, `GITHUB_TOKEN`, `ACTIONS_RUNTIME_TOKEN`, ...), the file of the reading credential
+(`CIDR_FORGE_READ_TOKEN_FILE`), `CREDENTIALS_DIRECTORY`, registry tokens. An empty value is no secret: a runner that sets
+`GITHUB_TOKEN` for every step blanks it for these. `NIX_CONFIG` is not passed on (it can carry `access-tokens`). A command
+runs in its own process group on Unix (the two-hour deadline, `CIDR_RELEASE_DEADLINE` seconds, and the end of the
+command stop everything it started); on Windows the deadline stops the tree under the command. The files cidr leaves in the
+work directories (`build.json`, `staged.json`, `ran.ok`, `sealed.ok`, ...) are consistency checks between steps, not a
+security boundary against hostile repository code, which could equally build hostile files. `HOME` is passed on: what
+the runner's account keeps there (`~/.netrc`, `~/.git-credentials`) is readable by a token-less step, and the reading
+credential's file must reach only the token steps (the runner's duty).
 
 **The checkout of the job must not keep the job's credential**: the workflow's checkout step sets
 `persist-credentials: false`; otherwise the token sits in `.git/config` of the directory the build command runs in.
@@ -289,6 +296,7 @@ a leg's command also `CIDR_RELEASE_IN`.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo xwin check --target x86_64-pc-windows-msvc   # cidr builds on a Windows runner (cargo-xwin)
 ```
 
 The test suite uses fakes for node and wrangler, and a forge in memory on a loopback socket for the release flow
