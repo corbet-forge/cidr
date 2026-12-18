@@ -184,7 +184,7 @@ tests.
 ## Binary programs: `cidr release`
 
 A `binary` program declares its own build command; what the command leaves in `$CIDR_RELEASE_DIR` (one flat directory of
-plain file names, no `SHA256SUMS`) is the release.
+plain file names, no `SHA256SUMS`, no `leg-<os>.done`) is the release.
 
 ```toml
 schema = 1
@@ -198,7 +198,7 @@ build = ["sh", ".ci/release-build.sh"]           # argv, no shell; leaves the fi
 legs = { macos = ["sh", ".ci/leg-macos.sh"], windows = ["sh", ".ci/leg-windows.sh"] }
 seal = ["sh", ".ci/seal.sh"]       # optional: derives the manifests from the complete draft
 manifests = ["manifest.json"]      # the only files promotion may replace (seal and manifests go together)
-scratch = ["macos-tests-*"]        # draft-only: removed by promotion before the seal and SHA256SUMS
+scratch = ["macos-tests-*"]        # draft-only: removed by promotion before SHA256SUMS
 receipts = ["*.receipt.json"]      # evidence of a leg; compared by receipt_identity when a draft is resumed
 receipt_identity = ["source", "sha256"]
 notes = "CHANGELOG.md"             # optional: the body of the release (default: one generated line)
@@ -210,31 +210,68 @@ notes = true                       # the release notes end with "Security and de
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `name`, `kind` | yes | The program; `kind = "binary"`. With several binary programs each is a product (a lowercase name, letters and digits): its draft is `build-<name>-<commit>` and its tag `<name>-v<version>`; a single program releases as `build-<commit>` and `v<version>`. |
+| `name`, `kind` | yes | The program; `kind = "binary"`. With several binary programs each is a product (a name of lowercase letters and digits, starting with a letter): its draft is `build-<name>-<commit>` and its tag `<name>-v<version>`; a single program releases as `build-<commit>` and `v<version>`. |
 | `version` | yes | The file the version is read from (a literal version; workspace inheritance is followed; dynamic versions are refused). |
 | `platforms` or `supported` | one of them | `platforms` lists every platform of a full release (`linux-x86_64` required): a patch builds `linux-x86_64` alone, a minor or major every platform. `supported` lists catalog ids (`linux-x64`, `macos-arm64`) and the release-platforms catalog decides which a release builds: a patch builds tier `vip`, a minor `vip` and `major`, a major everything. |
-| `build` | yes | The release job's command (argv). Runs in the repository root, with every forge credential removed from its environment and a two-hour deadline (`CIDR_RELEASE_DEADLINE` seconds). |
-| `legs` | per OS of `platforms` | The command each leg runs on its label (`windows`, `macos`), with the credentials. It fetches what it needs and leaves its evidence with `"$CIDR_BIN" release fetch` and `put`. |
-| `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion (no credentials) and may only replace the declared manifests. |
+| `build` | yes | The build command (argv). |
+| `legs` | per OS of `platforms` | The command each platform leg runs on its label (`windows`, `macos`). |
+| `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion and may only replace the declared manifests. |
 | `scratch`, `receipts`, `receipt_identity` | no | See above. |
 
 A version is the file's `MAJOR.MINOR.PATCH` (no suffix, not `0.0.0`); its class (patch, minor, major) decides the
-platforms. The commands:
+platforms.
 
-| Command | What it does |
+### Where the token lives
+
+The forge token exists only in the steps that are cidr's own code. A step that runs the repository's code (the build
+command, a leg's command, the seal command, and every build script and proc macro below them) holds none:
+
+| Step | Token | Runs repository code |
+| --- | --- | --- |
+| `cidr release version`, `platforms`, `sums` | no | no |
+| `cidr release preflight` | yes | no |
+| `cidr release build --out DIR` | **none: it refuses to start while a forge or runner token is in its environment** | the build command |
+| `cidr release upload --from DIR` | yes | no: it checks the build's sums, then uploads those files |
+| `cidr release leg fetch <os> --work DIR` | yes | no |
+| `cidr release leg run <os> --work DIR` | **none** (refuses likewise) | the leg command |
+| `cidr release leg put <os> --work DIR` | yes | no |
+| `cidr release stage --work DIR` | yes | no |
+| `cidr release seal --work DIR` | **none** (refuses likewise) | the seal command |
+| `cidr release promote --work DIR` | yes | no |
+| `cidr release put`, `fetch`, `discard` | yes | no |
+
+Removing a variable from a child's environment is not isolation: a child of the same user reads its parent's initial
+environment (`/proc/<pid>/environ`). So the process that runs repository code never holds the token, and the command it
+runs gets an **allowlisted** environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`,
+`TMPDIR`, `TMP`, `TEMP`, `SOURCE_DATE_EPOCH`, `CI`, `CARGO_*`, `RUSTUP_*`, `RUST_*`, `RUSTC_*`, `RUSTFLAGS`, `NIX_*`, minus any
+name that contains `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY`, plus the `CIDR_RELEASE_*`
+variables and `CIDR_BIN`. The refused variables are `CIDR_FORGE_TOKEN`, `CCID_FORGE_TOKEN`, `FORGEJO_TOKEN`, `GITEA_TOKEN`,
+`GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_RUNTIME_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (an empty value is no token: a
+runner that sets `GITHUB_TOKEN` for every step blanks it for these). The command runs in its own process group: the
+two-hour deadline (`CIDR_RELEASE_DEADLINE` seconds), and the end of the command, stop everything it started.
+
+**The checkout of the job must not keep the job's credential**: the workflow's checkout step sets
+`persist-credentials: false`; otherwise the token sits in `.git/config` of the directory the build command runs in.
+
+### The flow
+
+| Step | What it does |
 | --- | --- |
-| `cidr release version`, `platforms` | print `0.1.1 patch`, and the platforms this version releases |
-| `cidr release preflight` | refuse a release that must not start: the commit is not the tip of `main`, the tag `v<version>` exists as a release or a tag, the commit's `ccid/verdict` status is red |
-| `cidr release build` | preflight, the `build` command, then the draft `build-<commit>` (target: the commit) with every file, each upload checked by size on the release (a part the forge kept of a broken upload is removed and the file uploaded again, four attempts); a rerun resumes the draft: held files must have exactly this run's bytes |
-| `cidr release leg <os>` | the declared leg command against the draft of this commit (nothing runs when this version holds no such platform) |
-| `cidr release put FILE...` | add, replace (other bytes) or leave (same bytes) files in the draft; only a draft changes |
-| `cidr release fetch [NAME...] --into DIR` | download files of the draft (the runner's read credential reads a draft; the job token cannot) |
-| `cidr release promote` | download the draft, delete scratch files, run the seal, replace changed manifests, write `SHA256SUMS` last, check the draft holds exactly the sealed files, rename it to `v<version>` (the forge makes the tag), check the public release; a repeat verifies `SHA256SUMS` and releases nothing |
-| `cidr release discard` | delete the draft of the commit (never a public release) |
-| `cidr release sums DIR` | print the `SHA256SUMS` text of a directory |
+| `preflight` | refuse a release that must not start: the commit is not the tip of `main`, the tag `v<version>` exists as a release or a tag, the commit's `ccid/verdict` status is red |
+| `build --out DIR` | run the build command; leave `DIR/files` (the release's files), `DIR/files.sums` and `DIR/build.json` (program, version, commit) |
+| `upload --from DIR` | check that `DIR` is what `build` left (the commit, the program, the version, exactly the recorded files and sums), preflight, then make the draft `build-<commit>` (target: the commit) and upload every file, each checked by size on the release (a part the forge kept of a broken upload is removed and the file uploaded again, four attempts); a rerun resumes: held files must have exactly this run's bytes, receipts, leg markers and the `SHA256SUMS` of a promotion that failed are kept; a draft that holds one name twice is refused |
+| `leg fetch <os> --work DIR` | the draft's files into `DIR/in`, an empty `DIR/out` (nothing to do when this version holds no platform of that OS) |
+| `leg run <os> --work DIR` | the leg command, with `$CIDR_RELEASE_IN` (the draft's files) and `$CIDR_RELEASE_DIR` (`DIR/out`, where it leaves what it makes) |
+| `leg put <os> --work DIR` | put `DIR/out` into the draft and then the marker `leg-<os>.done` that names the commit. A leg adds files and replaces its own receipts and the manifests; it never replaces a built file |
+| `stage --work DIR` | refuse unless every leg the version declares has left its marker (naming this commit); download the draft into `DIR/draft`, without the markers and the scratch files |
+| `seal --work DIR` | run the seal command on `DIR/draft`; it may change the declared manifests and nothing else |
+| `promote --work DIR` | write the changed manifests, then `SHA256SUMS` last; check the draft holds exactly the sealed files; remove the markers and the scratch files from the draft; rename it to `v<version>` (the forge makes the tag); check the public release. A repeat (the public release exists) verifies its `SHA256SUMS` and needs no `--work` |
+| `put FILE...`, `fetch [NAME...] --into DIR`, `discard` | token commands for the draft of the commit: add, replace or leave identical files (a same-size file whose bytes cannot be read back is an error, never a guess); download; delete the draft (never a public release) |
+| `sums DIR`, `version`, `platforms` | print the `SHA256SUMS` text of a directory; the version and class; the platforms |
 
 `--repo DIR` (default `.`) names the repository, `--program` (or `CIDR_RELEASE_PROGRAM`) the program when several are
-declared, `--commit` (default `CI_COMMIT_SHA`, else the checkout's `HEAD`) the commit.
+declared, `--commit` (default `CI_COMMIT_SHA`, else the checkout's `HEAD`) the commit of `preflight`, `put`, `fetch` and
+`discard`; the other steps read `CI_COMMIT_SHA` (else `HEAD`).
 
 The forge is the runner's: `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY`, the job token in `CIDR_FORGE_TOKEN` (else
 `CCID_FORGE_TOKEN`, `FORGEJO_TOKEN`, `GITHUB_TOKEN`) and the reading credential in the file named by
@@ -243,7 +280,8 @@ pause between repeated attempts. The catalog of `supported` comes from `CIDR_REL
 `release_platforms` member of the release channel file (`CIDR_CHANNEL_FILE`, `CCID_CHANNEL_FILE`, the shim's last copy).
 
 A command of the release sees `CIDR_RELEASE_DIR`, `CIDR_RELEASE_VERSION`, `CIDR_RELEASE_CLASS`, `CIDR_RELEASE_COMMIT`,
-`CIDR_RELEASE_PLATFORMS`, `CIDR_RELEASE_LEGS`, `CIDR_RELEASE_MANIFESTS`, `CIDR_RELEASE_PROGRAM` and `CIDR_BIN` (this cidr).
+`CIDR_RELEASE_PLATFORMS`, `CIDR_RELEASE_LEGS`, `CIDR_RELEASE_MANIFESTS`, `CIDR_RELEASE_PROGRAM` and `CIDR_BIN` (this cidr);
+a leg's command also `CIDR_RELEASE_IN`.
 
 ## Tests and checks
 

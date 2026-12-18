@@ -4,7 +4,7 @@
 //! Each runs in the checkout of the exact commit the runner staged, with the forge's job token in the environment.
 //! Nothing here polls the forge: the workflow's `needs` order the jobs.
 
-use super::forge::{Forge, CREDENTIALS};
+use super::forge::{require_tokenless, Forge};
 use super::settle::settle_existing;
 use super::{security, version, Config, Plan, SUMS};
 use crate::{Error, Result};
@@ -13,6 +13,7 @@ use cidf::StatusState;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -163,7 +164,7 @@ impl Job {
         }
     }
 
-    /// What a command of this release sees besides the process environment.
+    /// What a command of this release sees on top of the allowlisted environment.
     pub fn environment(&self, dir: &Path) -> Vec<(String, String)> {
         let exe = std::env::current_exe()
             .map(|path| path.display().to_string())
@@ -187,8 +188,10 @@ impl Job {
         ]
     }
 
-    /// Run a declared command (argv, no shell) in the repository with the release environment. `true` when it passed.
-    fn run_command(&self, argv: &[String], dir: &Path, credentials: bool) -> Result<bool> {
+    /// Run a declared command (argv, no shell) in the repository root. The command sees the allowlisted environment
+    /// ([`allowed_environment`]) and the release variables, never a credential, and runs in its own process group: the
+    /// deadline, and the end of the command, stop everything it started. `true` when it passed.
+    fn run_command(&self, argv: &[String], extra: &[(String, String)]) -> Result<bool> {
         let deadline = std::env::var("CIDR_RELEASE_DEADLINE")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -200,25 +203,27 @@ impl Job {
         command
             .current_dir(&self.repo)
             .args(arguments)
-            .envs(self.environment(dir))
-            .stdin(Stdio::null());
-        if !credentials {
-            for name in CREDENTIALS {
-                command.env_remove(name);
-            }
-        }
+            .env_clear()
+            .envs(allowed_environment())
+            .envs(extra.iter().cloned())
+            .stdin(Stdio::null())
+            .process_group(0);
         let mut child = command
             .spawn()
             .map_err(|error| failed(format!("cannot run {program}: {error}")))?;
+        let group = child.id();
         let limit = Instant::now() + Duration::from_secs(deadline);
         loop {
             if let Some(status) = child
                 .try_wait()
                 .map_err(|error| failed(format!("cannot wait for {program}: {error}")))?
             {
+                // Whatever the command left running in its group goes with it.
+                kill_group(group);
                 return Ok(status.success());
             }
             if Instant::now() >= limit {
+                kill_group(group);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(failed(format!(
@@ -228,6 +233,64 @@ impl Job {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// Stop every process of a process group.
+fn kill_group(group: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--"])
+        .arg(format!("-{group}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// The variables a build, a leg or a seal command may see: the toolchain's and the locale's, nothing that carries a
+/// secret. Everything else of the process environment is dropped (an allowlist, never a list of names to strip).
+const ALLOWED_NAMES: [&str; 14] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SOURCE_DATE_EPOCH",
+    "CI",
+];
+const ALLOWED_PREFIXES: [&str; 6] = ["LC_", "CARGO_", "RUSTUP_", "RUST_", "RUSTC_", "NIX_"];
+
+/// Whether a variable of the process environment is passed on to a command of the release.
+pub fn allowed_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let secret = [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+        "API_KEY",
+    ]
+    .iter()
+    .any(|word| upper.contains(word));
+    !secret
+        && (ALLOWED_NAMES.contains(&name)
+            || name == "RUSTFLAGS"
+            || ALLOWED_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix)))
+}
+
+/// The allowlisted part of this process's environment.
+pub fn allowed_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(name, _)| name.to_str().is_some_and(allowed_name))
+        .collect()
 }
 
 /// Append `key=value` lines to the job's outputs (`$GITHUB_OUTPUT`), when the runner provides the file.
@@ -296,7 +359,33 @@ fn describe(job: &Job) -> String {
     )
 }
 
-// ---- build -----------------------------------------------------------------------------------------------------
+// ---- build and upload --------------------------------------------------------------------------------------------
+
+/// What `build` records beside the files it leaves, so that `upload` can tell what it is handed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BuildInfo {
+    program: String,
+    version: String,
+    commit: String,
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path)
+        .map_err(|error| failed(format!("cannot read {}: {error}", path.display())))?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        refused(format!(
+            "{} is not what cidr wrote: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    fs::write(path, text)?;
+    Ok(())
+}
 
 fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let names = snapshot(dir)?;
@@ -311,6 +400,11 @@ fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
             "the build left a {SUMS}: cidr writes that file itself"
         )));
     }
+    if let Some(name) = names.keys().find(|name| is_marker(name)) {
+        return Err(refused(format!(
+            "the build left {name}: names of the form leg-<os>.done belong to the legs"
+        )));
+    }
     Ok(names
         .into_keys()
         .map(|name| {
@@ -320,16 +414,82 @@ fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
         .collect())
 }
 
-/// `cidr release build`: the release job.
-pub fn build(repo: &Path, program: Option<&str>, forge: &Forge) -> Result<ExitCode> {
+/// `cidr release build --out DIR`: the program's build command, with no forge and no token. The files it leaves are
+/// `DIR/files`, their sums `DIR/files.sums`, what they were built from `DIR/build.json`; `upload` is the step that
+/// takes them to the forge.
+pub fn build(repo: &Path, program: Option<&str>, out: &Path) -> Result<ExitCode> {
+    require_tokenless()?;
     let job = Job::load(repo, program, None)?;
     eprintln!("cidr release: {}", describe(&job));
-    preflight(&job, forge)?;
-    let dir = tempfile::Builder::new().prefix("cidr-release-").tempdir()?;
-    if !job.run_command(&job.config.build, dir.path(), false)? {
+    if out.exists() && fs::read_dir(out)?.next().is_some() {
+        return Err(refused(format!(
+            "{} is not empty: a build starts from nothing",
+            out.display()
+        )));
+    }
+    let files_dir = out.join("files");
+    fs::create_dir_all(&files_dir)?;
+    let extra = job.environment(&files_dir);
+    if !job.run_command(&job.config.build, &extra)? {
         return Ok(ExitCode::from(1));
     }
-    let files = collect(dir.path())?;
+    let files = collect(&files_dir)?;
+    fs::write(out.join("files.sums"), sums_text(&snapshot(&files_dir)?))?;
+    write_json(
+        &out.join("build.json"),
+        &BuildInfo {
+            program: job.config.name.clone(),
+            version: job.plan.version.to_string(),
+            commit: job.sha.clone(),
+        },
+    )?;
+    eprintln!(
+        "cidr release: {} files built into {}",
+        files.len(),
+        out.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The files of a build directory, after checking that they are what `build` left: the commit, the program and the
+/// version it was built for, and exactly the files and sums it recorded.
+fn checked_build(job: &Job, from: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let info: BuildInfo = read_json(&from.join("build.json"))?;
+    if info.commit != job.sha
+        || info.program != job.config.name
+        || info.version != job.plan.version.to_string()
+    {
+        return Err(refused(format!(
+            "{} was built for {} {} at {}, not for {} {} at {}",
+            from.display(),
+            info.program,
+            info.version,
+            info.commit,
+            job.config.name,
+            job.plan.version,
+            job.sha
+        )));
+    }
+    let files_dir = from.join("files");
+    let held = sums_text(&snapshot(&files_dir)?);
+    let recorded = fs::read_to_string(from.join("files.sums"))
+        .map_err(|error| failed(format!("cannot read the sums of the build: {error}")))?;
+    if held != recorded {
+        return Err(refused(format!(
+            "the files in {} are not the files the build recorded (changed, added or removed since)",
+            files_dir.display()
+        )));
+    }
+    collect(&files_dir)
+}
+
+/// `cidr release upload --from DIR`: preflight, then the draft with every file of a build, size-checked and resumable.
+/// The only code that runs here is cidr's own, on files whose sums it has checked.
+pub fn upload(repo: &Path, program: Option<&str>, from: &Path, forge: &Forge) -> Result<ExitCode> {
+    let job = Job::load(repo, program, None)?;
+    let files = checked_build(&job, from)?;
+    eprintln!("cidr release: {}", describe(&job));
+    preflight(&job, forge)?;
     let mut draft = forge.ensure_draft(
         &job.config.draft_prefix(),
         &job.sha,
@@ -369,48 +529,183 @@ pub fn build(repo: &Path, program: Option<&str>, forge: &Forge) -> Result<ExitCo
 }
 
 // ---- legs ------------------------------------------------------------------------------------------------------
+//
+// A leg is three steps on its label. `leg fetch` and `leg put` are cidr's own code and hold the token; `leg run` runs
+// the repository's command and holds none: it finds the draft's files in `$CIDR_RELEASE_IN`, leaves what it makes in
+// `$CIDR_RELEASE_DIR`, and cidr delivers that.
 
-/// `cidr release leg <os>`: the declared leg command, run on its label against the draft.
-pub fn leg(repo: &Path, program: Option<&str>, os: &str, forge: &Forge) -> Result<ExitCode> {
-    let job = Job::load(repo, program, None)?;
-    let argv = job
-        .config
+/// The name of the file a finished leg leaves in the draft: promotion refuses a release whose declared leg has not left it.
+pub fn marker_name(os: &str) -> String {
+    format!("leg-{os}.done")
+}
+
+pub fn is_marker(name: &str) -> bool {
+    name.strip_prefix("leg-")
+        .and_then(|rest| rest.strip_suffix(".done"))
+        .is_some_and(|os| !os.is_empty())
+}
+
+fn marker_text(os: &str, sha: &str) -> String {
+    format!("{{\"leg\":\"{os}\",\"commit\":\"{sha}\"}}\n")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegInfo {
+    os: String,
+    commit: String,
+    /// The version holds no platform of this OS: nothing to do in the next steps.
+    skip: bool,
+}
+
+fn leg_info(work: &Path, job: &Job, os: &str) -> Result<LegInfo> {
+    let info: LegInfo = read_json(&work.join("leg.json"))?;
+    if info.os != os || info.commit != job.sha {
+        return Err(refused(format!(
+            "{} was staged for the {} leg at {}, not for {os} at {}",
+            work.display(),
+            info.os,
+            info.commit,
+            job.sha
+        )));
+    }
+    Ok(info)
+}
+
+fn leg_command(job: &Job, os: &str) -> Result<Vec<String>> {
+    job.config
         .legs
         .get(os)
-        .ok_or_else(|| refused(format!("the program declares no {os} leg")))?
-        .clone();
+        .cloned()
+        .ok_or_else(|| refused(format!("the program declares no {os} leg")))
+}
+
+/// `cidr release leg fetch <os> --work DIR`: the draft's files into `DIR/in`, an empty `DIR/out`.
+pub fn leg_fetch(
+    repo: &Path,
+    program: Option<&str>,
+    os: &str,
+    work: &Path,
+    forge: &Forge,
+) -> Result<ExitCode> {
+    let job = Job::load(repo, program, None)?;
+    leg_command(&job, os)?;
+    fs::create_dir_all(work)?;
     if !job.plan.legs.contains(&os) {
         eprintln!(
             "cidr release: {} is a {} release: it has no {os} leg",
             job.plan.version, job.plan.class
         );
+        write_json(
+            &work.join("leg.json"),
+            &LegInfo {
+                os: os.into(),
+                commit: job.sha.clone(),
+                skip: true,
+            },
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
-    let Some(draft) = forge.draft(&job.config.draft_prefix(), &job.sha)? else {
-        return Err(refused(format!(
-            "there is no draft {}: the release run has not left one",
-            job.draft_tag()
-        )));
-    };
-    if !draft.is_draft() {
-        eprintln!(
-            "cidr release: {} is public already: nothing is left to run",
-            job.draft_tag()
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
+    let draft = forge
+        .draft(&job.config.draft_prefix(), &job.sha)?
+        .ok_or_else(|| {
+            refused(format!(
+                "there is no draft {}: the release run has not left one",
+                job.draft_tag()
+            ))
+        })?;
+    draft.require_draft()?;
     require_current(forge, &job)?;
-    let dir = tempfile::Builder::new()
-        .prefix("cidr-release-leg-")
-        .tempdir()?;
-    Ok(if job.run_command(&argv, dir.path(), true)? {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    })
+    for sub in ["in", "out"] {
+        let dir = work.join(sub);
+        if dir.exists() && fs::read_dir(&dir)?.next().is_some() {
+            return Err(refused(format!("{} is not empty", dir.display())));
+        }
+        fs::create_dir_all(&dir)?;
+    }
+    draft.fetch_all(&work.join("in"))?;
+    write_json(
+        &work.join("leg.json"),
+        &LegInfo {
+            os: os.into(),
+            commit: job.sha.clone(),
+            skip: false,
+        },
+    )?;
+    Ok(ExitCode::SUCCESS)
 }
 
-// ---- promote ---------------------------------------------------------------------------------------------------
+/// `cidr release leg run <os> --work DIR`: the declared leg command, with no token. It reads `$CIDR_RELEASE_IN`, writes
+/// `$CIDR_RELEASE_DIR`.
+pub fn leg_run(repo: &Path, program: Option<&str>, os: &str, work: &Path) -> Result<ExitCode> {
+    require_tokenless()?;
+    let job = Job::load(repo, program, None)?;
+    let argv = leg_command(&job, os)?;
+    let info = leg_info(work, &job, os)?;
+    if info.skip {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut extra = job.environment(&work.join("out"));
+    extra.push((
+        "CIDR_RELEASE_IN".into(),
+        work.join("in").display().to_string(),
+    ));
+    if !job.run_command(&argv, &extra)? {
+        return Ok(ExitCode::from(1));
+    }
+    fs::write(work.join("ran.ok"), marker_text(os, &job.sha))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `cidr release leg put <os> --work DIR`: what the leg left in `DIR/out` into the draft, then the leg's marker. A leg
+/// adds files and replaces its receipts and the declared manifests; it never replaces a built file.
+pub fn leg_put(
+    repo: &Path,
+    program: Option<&str>,
+    os: &str,
+    work: &Path,
+    forge: &Forge,
+) -> Result<ExitCode> {
+    let job = Job::load(repo, program, None)?;
+    leg_command(&job, os)?;
+    let info = leg_info(work, &job, os)?;
+    if info.skip {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let expected = marker_text(os, &job.sha);
+    if fs::read_to_string(work.join("ran.ok")).ok().as_deref() != Some(expected.as_str()) {
+        return Err(refused(format!(
+            "the {os} leg has not run successfully in {}: nothing is delivered",
+            work.display()
+        )));
+    }
+    let out = work.join("out");
+    let files = snapshot(&out)?;
+    let mut draft = forge
+        .draft(&job.config.draft_prefix(), &job.sha)?
+        .ok_or_else(|| refused(format!("there is no draft {}", job.draft_tag())))?;
+    draft.require_draft()?;
+    for name in files.keys() {
+        if name == SUMS || is_marker(name) {
+            return Err(refused(format!(
+                "the {os} leg left {name}, a name cidr keeps for itself"
+            )));
+        }
+        let evidence = job.config.is_receipt(name) || job.config.manifests.contains(name);
+        if draft.release().file(name).is_some() && !evidence {
+            return Err(refused(format!(
+                "the {os} leg left {name}, which the draft holds already: a leg adds files and replaces its receipts and the manifests, nothing else"
+            )));
+        }
+    }
+    for name in files.keys() {
+        let outcome = draft.put(&out.join(name))?;
+        println!("{name}: {outcome:?}");
+    }
+    let marker = work.join(marker_name(os));
+    fs::write(&marker, &expected)?;
+    draft.put(&marker)?;
+    Ok(ExitCode::SUCCESS)
+}
 
 /// What a seal command may have changed: nothing but the declared manifests (and the sums file).
 pub fn verify_seal(
@@ -447,35 +742,191 @@ pub fn verify_seal(
     Ok(())
 }
 
-/// `cidr release promote`: the draft of this commit becomes the public release `v<version>`.
-pub fn promote(repo: &Path, program: Option<&str>, forge: &Forge) -> Result<ExitCode> {
+// ---- promote ---------------------------------------------------------------------------------------------------
+//
+// Promotion is three steps. `stage` (token) checks that every declared leg delivered and downloads the draft; `seal`
+// (no token) runs the repository's seal command on the download; `promote` (token) writes the manifests and
+// `SHA256SUMS` and renames the draft to its public tag.
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Staged {
+    /// The public release exists already: the next steps do nothing.
+    public: bool,
+    /// The sha256 of every downloaded file, as the draft held it.
+    before: BTreeMap<String, String>,
+    commit: String,
+}
+
+fn staged(work: &Path, job: &Job) -> Result<Staged> {
+    let staged: Staged = read_json(&work.join("staged.json"))?;
+    if staged.commit != job.sha {
+        return Err(refused(format!(
+            "{} was staged at {}, not at {}",
+            work.display(),
+            staged.commit,
+            job.sha
+        )));
+    }
+    Ok(staged)
+}
+
+/// Every declared leg has left its marker in the draft, naming this commit.
+fn require_legs(draft: &cidf::draft::Draft<'_>, job: &Job) -> Result<()> {
+    for os in &job.plan.legs {
+        let name = marker_name(os);
+        let file = draft.release().file(&name).ok_or_else(|| {
+            refused(format!(
+                "the {os} leg has not delivered its files: nothing is promoted until every declared leg has run (cidr release leg fetch, run and put)"
+            ))
+        })?;
+        if draft.download(file)? != marker_text(os, &job.sha).as_bytes() {
+            return Err(refused(format!(
+                "the marker {name} does not name this commit: the {os} leg ran for another run"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_public(
+    forge: &Forge,
+    job: &Job,
+    public: &str,
+    release: &cidf::ReleaseInfo,
+) -> Result<()> {
+    if release.draft {
+        return Err(refused(format!(
+            "release {public} is a draft of another run; nothing is promoted"
+        )));
+    }
+    check_public(forge, job, public)?;
+    let work = tempfile::tempdir()?;
+    for file in &release.files {
+        fs::write(work.path().join(&file.name), forge.download(file)?)?;
+    }
+    let held = snapshot(work.path())?;
+    let expected = sums_text(&held);
+    let sums = fs::read_to_string(work.path().join(SUMS)).unwrap_or_default();
+    if sums != expected {
+        return Err(refused(format!(
+            "the {SUMS} of {public} does not cover its files"
+        )));
+    }
+    Ok(())
+}
+
+/// `cidr release stage --work DIR`: check that every declared leg delivered, and download the draft into `DIR/draft`
+/// (without the legs' markers and the scratch files, which only the legs needed).
+pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> Result<ExitCode> {
+    let job = Job::load(repo, program, None)?;
+    let public = job.public_tag();
+    eprintln!("cidr release: staging {}", describe(&job));
+    require_current(forge, &job)?;
+    fs::create_dir_all(work)?;
+    if let Some(release) = forge.release(&public)? {
+        verify_public(forge, &job, &public, &release)?;
+        eprintln!("cidr release: {public} is public already");
+        write_json(
+            &work.join("staged.json"),
+            &Staged {
+                public: true,
+                before: BTreeMap::new(),
+                commit: job.sha.clone(),
+            },
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let draft = forge
+        .draft(&job.config.draft_prefix(), &job.sha)?
+        .ok_or_else(|| {
+            refused(format!(
+                "there is no release {} to promote",
+                job.draft_tag()
+            ))
+        })?;
+    draft.require_draft()?;
+    require_legs(&draft, &job)?;
+    let dir = work.join("draft");
+    if dir.exists() && fs::read_dir(&dir)?.next().is_some() {
+        return Err(refused(format!("{} is not empty", dir.display())));
+    }
+    fs::create_dir_all(&dir)?;
+    for file in &draft.release().files {
+        if is_marker(&file.name) || job.config.is_scratch(&file.name) {
+            continue;
+        }
+        draft.fetch(&file.name, &dir.join(&file.name))?;
+    }
+    write_json(
+        &work.join("staged.json"),
+        &Staged {
+            public: false,
+            before: snapshot(&dir)?,
+            commit: job.sha.clone(),
+        },
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `cidr release seal --work DIR`: the declared seal command on the staged draft, with no token. It may change the
+/// declared manifests and nothing else.
+pub fn seal(repo: &Path, program: Option<&str>, work: &Path) -> Result<ExitCode> {
+    require_tokenless()?;
+    let job = Job::load(repo, program, None)?;
+    let staged = staged(work, &job)?;
+    if staged.public {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let dir = work.join("draft");
+    if let Some(argv) = &job.config.seal {
+        let extra = job.environment(&dir);
+        if !job.run_command(argv, &extra)? {
+            eprintln!("cidr release: the seal refused the draft; nothing is promoted");
+            return Ok(ExitCode::from(1));
+        }
+    }
+    verify_seal(&staged.before, &snapshot(&dir)?, &job.config.manifests)?;
+    fs::write(work.join("sealed.ok"), marker_text("seal", &job.sha))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `cidr release promote [--work DIR]`: the staged and sealed draft becomes the public release `v<version>`. A repeat,
+/// when the public release exists, verifies its `SHA256SUMS` and releases nothing again.
+pub fn promote(
+    repo: &Path,
+    program: Option<&str>,
+    work: Option<&Path>,
+    forge: &Forge,
+) -> Result<ExitCode> {
     let job = Job::load(repo, program, None)?;
     let public = job.public_tag();
     eprintln!("cidr release: promoting {}", describe(&job));
     require_current(forge, &job)?;
     if let Some(release) = forge.release(&public)? {
         // A repeat: it must be this commit's, public and complete.
-        if release.draft {
-            return Err(refused(format!(
-                "release {public} is a draft of another run; nothing is promoted"
-            )));
-        }
-        check_public(forge, &job, &public)?;
-        let work = tempfile::tempdir()?;
-        for file in &release.files {
-            fs::write(work.path().join(&file.name), forge.download(file)?)?;
-        }
-        let held = snapshot(work.path())?;
-        let expected = sums_text(&held);
-        let sums = fs::read_to_string(work.path().join(SUMS)).unwrap_or_default();
-        if sums != expected {
-            return Err(refused(format!(
-                "the {SUMS} of {public} does not cover its files"
-            )));
-        }
+        verify_public(forge, &job, &public, &release)?;
         eprintln!("cidr release: {public} is public already");
         return Ok(ExitCode::SUCCESS);
     }
+    let work = work.ok_or_else(|| {
+        refused("promote needs the staged and sealed directory of this release: --work DIR")
+    })?;
+    let staged = staged(work, &job)?;
+    if staged.public {
+        return Err(refused(format!(
+            "{} was staged when {public} was public, and it is not now",
+            work.display()
+        )));
+    }
+    if fs::read_to_string(work.join("sealed.ok")).ok().as_deref()
+        != Some(marker_text("seal", &job.sha).as_str())
+    {
+        return Err(refused(format!(
+            "{} has not been sealed: run cidr release seal first",
+            work.display()
+        )));
+    }
+    let dir = work.join("draft");
     let mut draft = forge
         .draft(&job.config.draft_prefix(), &job.sha)?
         .ok_or_else(|| {
@@ -485,43 +936,21 @@ pub fn promote(repo: &Path, program: Option<&str>, forge: &Forge) -> Result<Exit
             ))
         })?;
     draft.require_draft()?;
-    let work = tempfile::Builder::new()
-        .prefix("cidr-release-seal-")
-        .tempdir()?;
-    draft.fetch_all(work.path())?;
-    // Scratch files served the legs only: they leave the draft before the seal and the sums see it.
-    let scratch: Vec<String> = draft
-        .release()
-        .files
-        .iter()
-        .map(|file| file.name.clone())
-        .filter(|name| job.config.is_scratch(name))
-        .collect();
-    for name in &scratch {
-        eprintln!("cidr release: removing the scratch file {name} from the draft");
-        draft.delete_file(name)?;
-        fs::remove_file(work.path().join(name))?;
-    }
-    let before = snapshot(work.path())?;
-    if let Some(seal) = &job.config.seal {
-        if !job.run_command(seal, work.path(), false)? {
-            eprintln!("cidr release: the seal refused the draft; nothing is promoted");
-            return Ok(ExitCode::from(1));
-        }
-    }
-    let after = snapshot(work.path())?;
+    require_legs(&draft, &job)?;
+    let before = staged.before;
+    let after = snapshot(&dir)?;
     verify_seal(&before, &after, &job.config.manifests)?;
     for name in &job.config.manifests {
         if after.contains_key(name) && before.get(name) != after.get(name) {
             eprintln!(
                 "cidr release: the draft's {name} is not what its evidence says; replacing it"
             );
-            draft.put(&work.path().join(name))?;
+            draft.put(&dir.join(name))?;
         }
     }
     // The checksum file covers every file as it is now, so it comes last.
     let sums = sums_text(&after);
-    let sums_path = work.path().join(SUMS);
+    let sums_path = dir.join(SUMS);
     fs::write(&sums_path, &sums)?;
     let current = draft::sha256_file(&sums_path)?;
     if before.get(SUMS) != Some(&current) {
@@ -531,12 +960,15 @@ pub fn promote(repo: &Path, program: Option<&str>, forge: &Forge) -> Result<Exit
     draft.reload()?;
     let mut expected: BTreeMap<String, u64> = BTreeMap::new();
     for name in after.keys().chain([&SUMS.to_owned()]) {
-        expected.insert(name.clone(), fs::metadata(work.path().join(name))?.len());
+        expected.insert(name.clone(), fs::metadata(dir.join(name))?.len());
     }
+    // The legs' markers and the scratch files are in the draft, and not in the release.
+    let leaves = |name: &str| is_marker(name) || job.config.is_scratch(name);
     let held: BTreeMap<String, u64> = draft
         .release()
         .files
         .iter()
+        .filter(|file| !leaves(&file.name))
         .map(|file| (file.name.clone(), file.size))
         .collect();
     if held != expected {
@@ -546,6 +978,17 @@ pub fn promote(repo: &Path, program: Option<&str>, forge: &Forge) -> Result<Exit
     }
     version_is_free(forge, &public)?;
     require_current(forge, &job)?;
+    let going: Vec<String> = draft
+        .release()
+        .files
+        .iter()
+        .map(|file| file.name.clone())
+        .filter(|name| leaves(name))
+        .collect();
+    for name in &going {
+        eprintln!("cidr release: removing {name} from the draft");
+        draft.delete_file(name)?;
+    }
     draft.publish(&public, &job.plan.version.to_string(), &job.notes()?)?;
     check_public(forge, &job, &public)?;
     eprintln!("cidr release: promoted {} as {public}", job.draft_tag());
@@ -759,6 +1202,49 @@ mod tests {
         held.retain(|name, _| !config.is_scratch(name));
         let sums = sums_text(&held);
         assert!(sums.contains("a.bin") && !sums.contains("macos-tests"));
+    }
+
+    #[test]
+    fn a_command_gets_the_toolchain_and_the_locale_and_never_a_secret() {
+        for name in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "RUSTUP_TOOLCHAIN",
+            "RUSTFLAGS",
+            "SOURCE_DATE_EPOCH",
+        ] {
+            assert!(allowed_name(name), "{name}");
+        }
+        for name in [
+            "CREDENTIALS_DIRECTORY",
+            "CIDR_FORGE_TOKEN",
+            "GITHUB_TOKEN",
+            "ACTIONS_RUNTIME_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "RUST_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_SERVER_URL",
+            "SSH_AUTH_SOCK",
+            "NPM_CONFIG_USERCONFIG",
+            "KEY_PASSWORD",
+        ] {
+            assert!(!allowed_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_legs_marker_has_its_own_name_and_text() {
+        assert_eq!(marker_name("macos"), "leg-macos.done");
+        assert!(is_marker("leg-macos.done") && is_marker("leg-windows.done"));
+        assert!(!is_marker("leg-.done") && !is_marker("prog-leg.done") && !is_marker("leg-macos"));
+        assert_eq!(
+            marker_text("macos", &"a".repeat(40)),
+            format!("{{\"leg\":\"macos\",\"commit\":\"{}\"}}\n", "a".repeat(40))
+        );
     }
 
     #[test]

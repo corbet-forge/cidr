@@ -55,6 +55,8 @@ enum ReleaseCommands {
         #[command(flatten)]
         which: Which,
     },
+    /// Print the SHA256SUMS text of the files of a directory.
+    Sums { dir: PathBuf },
     /// Refuse a release that must not start: a source that is not main, a version already released, a red verdict.
     Preflight {
         #[command(flatten)]
@@ -62,17 +64,47 @@ enum ReleaseCommands {
         #[arg(long)]
         commit: Option<String>,
     },
-    /// The release job: preflight, the build command, the draft with every file.
+    /// Run the program's build command with no forge and no token (it refuses to start while a token is set).
     Build {
         #[command(flatten)]
         which: Which,
+        /// Directory that receives `files/`, `files.sums` and `build.json`; empty or absent.
+        #[arg(long)]
+        out: PathBuf,
     },
-    /// A platform leg (windows or macos): the declared leg command, run against the draft of this commit.
-    Leg {
-        /// `windows` or `macos`.
-        os: String,
+    /// Preflight, then the draft with every file of a build (token). The only code that runs is cidr's own.
+    Upload {
         #[command(flatten)]
         which: Which,
+        /// The directory `build --out` filled.
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// A platform leg (windows or macos): fetch, run and put are three steps; only `run` runs repository code.
+    Leg {
+        #[command(subcommand)]
+        step: LegSteps,
+    },
+    /// Promotion, step 1 (token): check that every declared leg delivered; download the draft into `DIR/draft`.
+    Stage {
+        #[command(flatten)]
+        which: Which,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// Promotion, step 2 (no token): run the declared seal command on the staged draft.
+    Seal {
+        #[command(flatten)]
+        which: Which,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// Promotion, step 3 (token): write the manifests and SHA256SUMS, rename the draft to the public tag. A repeat verifies.
+    Promote {
+        #[command(flatten)]
+        which: Which,
+        #[arg(long)]
+        work: Option<PathBuf>,
     },
     /// Put files into the draft of the commit: added, replaced when other bytes are held, or left alone when identical.
     Put {
@@ -93,19 +125,41 @@ enum ReleaseCommands {
         #[arg(long)]
         commit: Option<String>,
     },
-    /// Print the SHA256SUMS text of the files of a directory.
-    Sums { dir: PathBuf },
-    /// Make the draft of this commit the public release: seal, SHA256SUMS, rename.
-    Promote {
-        #[command(flatten)]
-        which: Which,
-    },
     /// Delete the draft of the commit (never a public release).
     Discard {
         #[command(flatten)]
         which: Which,
         #[arg(long)]
         commit: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LegSteps {
+    /// Token: the draft's files into `DIR/in`, an empty `DIR/out`.
+    Fetch {
+        /// `windows` or `macos`.
+        os: String,
+        #[command(flatten)]
+        which: Which,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// No token: the leg command; it reads `$CIDR_RELEASE_IN` and leaves its files in `$CIDR_RELEASE_DIR`.
+    Run {
+        os: String,
+        #[command(flatten)]
+        which: Which,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// Token: what the leg left in `DIR/out` into the draft, then the leg's marker.
+    Put {
+        os: String,
+        #[command(flatten)]
+        which: Which,
+        #[arg(long)]
+        work: PathBuf,
     },
 }
 
@@ -119,19 +173,49 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
             flow::describe_version(&which.repo, which.program.as_deref(), true)
         }
         C::Sums { dir } => flow::sums(&dir),
+        C::Build { which, out } => flow::build(&which.repo, which.program.as_deref(), &out),
+        C::Leg { step } => match step {
+            LegSteps::Run { os, which, work } => {
+                flow::leg_run(&which.repo, which.program.as_deref(), &os, &work)
+            }
+            LegSteps::Fetch { os, which, work } => flow::leg_fetch(
+                &which.repo,
+                which.program.as_deref(),
+                &os,
+                &work,
+                &Forge::from_env()?,
+            ),
+            LegSteps::Put { os, which, work } => flow::leg_put(
+                &which.repo,
+                which.program.as_deref(),
+                &os,
+                &work,
+                &Forge::from_env()?,
+            ),
+        },
+        C::Seal { which, work } => flow::seal(&which.repo, which.program.as_deref(), &work),
         C::Preflight { which, commit } => flow::preflight_command(
             &which.repo,
             which.program.as_deref(),
             commit.as_deref(),
             &Forge::from_env()?,
         ),
-        C::Build { which } => {
-            flow::build(&which.repo, which.program.as_deref(), &Forge::from_env()?)
-        }
-        C::Leg { os, which } => flow::leg(
+        C::Upload { which, from } => flow::upload(
             &which.repo,
             which.program.as_deref(),
-            &os,
+            &from,
+            &Forge::from_env()?,
+        ),
+        C::Stage { which, work } => flow::stage(
+            &which.repo,
+            which.program.as_deref(),
+            &work,
+            &Forge::from_env()?,
+        ),
+        C::Promote { which, work } => flow::promote(
+            &which.repo,
+            which.program.as_deref(),
+            work.as_deref(),
             &Forge::from_env()?,
         ),
         C::Put {
@@ -158,9 +242,6 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
             &into,
             &Forge::from_env()?,
         ),
-        C::Promote { which } => {
-            flow::promote(&which.repo, which.program.as_deref(), &Forge::from_env()?)
-        }
         C::Discard { which, commit } => flow::discard(
             &which.repo,
             which.program.as_deref(),

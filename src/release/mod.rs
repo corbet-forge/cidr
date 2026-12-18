@@ -1,23 +1,27 @@
 //! `cidr release`: the release flow every repository shares.
 //!
-//! One release is the work of three jobs on a forge's runners:
+//! One release is the work of steps on a forge's runners. A step that runs the repository's own code holds no token; a
+//! step that talks to the forge is cidr's own code:
 //!
 //! ```text
-//! dispatch on main ─ build (linux) ──┬─ leg windows (windows)  if the version holds Windows
-//!                                    ├─ leg macos   (macos)    if the version holds macOS
-//!                                    └─ promote (linux)        after every leg that ran
+//! preflight (token)
+//! build --out DIR            (NO token: the program's build command, allowlisted environment)
+//! upload --from DIR          (token: checks the sums of DIR, makes the draft build-<commit>, uploads, resumes)
+//! leg fetch <os>             (token: the draft's files to DIR/in)
+//! leg run <os>               (NO token: the leg command; it reads DIR/in and leaves its files in DIR/out)
+//! leg put <os>               (token: DIR/out into the draft, then the leg's marker leg-<os>.done)
+//! stage --work DIR           (token: every declared leg delivered? the draft downloaded)
+//! seal --work DIR            (NO token: the seal command on the download)
+//! promote --work DIR         (token: manifests, SHA256SUMS last, the draft renamed to the public tag)
 //! ```
 //!
-//! * `cidr release build`: preflight (a version is released once; the source is main; no red verdict), the program's
-//!   `build` command into one directory, ONE draft `build-<commit>` that holds every file, size-checked and resumable.
-//! * `cidr release leg <os>`: the declared leg command runs on that label against the draft and leaves its evidence there
-//!   (`cidr release fetch` and `cidr release put`).
-//! * `cidr release promote`: the derived manifests and `SHA256SUMS` are written again from the complete draft (these are
-//!   the only files promotion may replace, and only while the release is a draft), then the draft becomes the public
-//!   release `v<version>`.
-//!
-//! The version is read from the repository's version file, the platform set follows from it ([`version`]), and nothing
-//! else is a knob. The declaration is a `binary` program of `.ci/release.toml` ([`crate::decl::BinaryDecl`]).
+//! * The token exists only in the steps that run cidr's own code. A child of the same user can read its parent's initial
+//!   environment, so the steps that run repository code refuse to start while a token is set
+//!   ([`forge::require_tokenless`]) and give their command an allowlisted environment ([`flow::allowed_environment`]).
+//!   The checkout must not keep the job's credential either (`persist-credentials: false`).
+//! * Promotion is refused until every declared leg has left its marker in the draft.
+//! * The version is read from the repository's version file, the platform set follows from it ([`version`]), and nothing
+//!   else is a knob. The declaration is a `binary` program of `.ci/release.toml` ([`crate::decl::BinaryDecl`]).
 
 pub mod flow;
 pub mod forge;

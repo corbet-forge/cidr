@@ -16,7 +16,8 @@ fn refused(message: impl Into<String>) -> Error {
 /// * a truncated part of one (shorter, and a byte prefix of this run's file): removed, then uploaded again;
 /// * a declared manifest (seal and the legs add their evidence to it) or a receipt whose content identity matches
 ///   (`receipt_identity`; run, job and time keys are the run's own): kept as it is;
-/// * a receipt this run does not produce (the evidence of a leg): kept.
+/// * a receipt this run does not produce (the evidence of a leg), a leg's marker, and the `SHA256SUMS` of a promotion that
+///   failed before it published: kept.
 ///
 /// Anything else is refused: a draft never mixes two runs' bytes.
 pub fn settle_existing(
@@ -47,6 +48,9 @@ pub fn settle_existing(
         let Some(path) = files.get(&file.name) else {
             if config.is_receipt(&file.name) {
                 continue; // the evidence of a leg
+            }
+            if file.name == super::SUMS || super::flow::is_marker(&file.name) {
+                continue; // promotion's sums of an earlier try, a leg's marker: both are cidr's own and are written again
             }
             return Err(refused(format!(
                 "the draft {} holds {}, which this run does not produce: delete the draft (cidr release discard) and release again",

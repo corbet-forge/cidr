@@ -1,4 +1,7 @@
 //! The release flow end to end: the real `cidr` binary against a forge in memory (tests/support).
+//!
+//! The steps that run repository code (`build`, `leg run`, `seal`) run with no token; the steps that talk to the forge
+//! (`upload`, `leg fetch`, `leg put`, `stage`, `promote`) are cidr's own code.
 mod support;
 
 use sha2::{Digest, Sha256};
@@ -10,7 +13,8 @@ struct Repo {
     dir: tempfile::TempDir,
     fake: Fake,
     token_file: PathBuf,
-    _secrets: tempfile::TempDir,
+    /// Outside the checkout: the read token, the build output, the work directories.
+    scratch: tempfile::TempDir,
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -31,40 +35,68 @@ fn repo(version: &str, programs: &str) -> Repo {
         format!("schema = 1\n{programs}"),
     )
     .unwrap();
-    // The token file stays out of the release's checkout.
-    let secrets = tempfile::tempdir().unwrap();
-    let token_file = secrets.path().join("read-token");
+    let scratch = tempfile::tempdir().unwrap();
+    let token_file = scratch.path().join("read-token");
     std::fs::write(&token_file, READ).unwrap();
     Repo {
         dir,
         fake: Fake::start(),
         token_file,
-        _secrets: secrets,
+        scratch,
     }
 }
+
+const TOKEN_VARS: [&str; 8] = [
+    "CIDR_FORGE_TOKEN",
+    "CCID_FORGE_TOKEN",
+    "FORGEJO_TOKEN",
+    "GITEA_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+];
 
 impl Repo {
     fn path(&self) -> &Path {
         self.dir.path()
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    fn out(&self) -> String {
+        self.scratch.path().join("out").display().to_string()
+    }
+
+    fn work(&self, name: &str) -> String {
+        self.scratch.path().join(name).display().to_string()
+    }
+
+    /// A step without the token: the build, a leg's command, the seal.
+    fn tokenless(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cidr"));
         command
             .args(args)
             .current_dir(self.path())
+            .env("CI_COMMIT_SHA", SHA)
+            .env("HOME", self.path())
+            .env_remove("CIDR_RELEASE_PROGRAM")
+            .env_remove("CIDR_FORGE_READ_TOKEN_FILE")
+            .env_remove("CIDR_RELEASE_DEADLINE")
+            .env_remove("GITHUB_OUTPUT");
+        for name in TOKEN_VARS {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    /// A step with the token: it talks to the forge.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.tokenless(args);
+        command
             .env("GITHUB_SERVER_URL", self.fake.base())
             .env("GITHUB_REPOSITORY", "o/r")
             .env("CIDR_FORGE_TOKEN", WRITE)
             .env("CIDR_FORGE_READ_TOKEN_FILE", &self.token_file)
-            .env("CIDR_RELEASE_RETRY_DELAY", "0")
-            .env("CI_COMMIT_SHA", SHA)
-            .env_remove("CIDR_RELEASE_PROGRAM")
-            .env_remove("CCID_FORGE_TOKEN")
-            .env_remove("FORGEJO_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .env_remove("GITHUB_OUTPUT")
-            .env("HOME", self.path());
+            .env("CIDR_RELEASE_RETRY_DELAY", "0");
         command
     }
 
@@ -72,8 +104,7 @@ impl Repo {
         self.command(args).output().unwrap()
     }
 
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
+    fn succeeded(args: &[&str], out: Output) -> String {
         assert!(
             out.status.success(),
             "cidr {args:?} failed: {}\n{}",
@@ -83,10 +114,57 @@ impl Repo {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    fn ok(&self, args: &[&str]) -> String {
+        Self::succeeded(args, self.run(args))
+    }
+
+    fn ok_tokenless(&self, args: &[&str]) -> String {
+        Self::succeeded(args, self.tokenless(args).output().unwrap())
+    }
+
     fn stderr_of_failure(&self, args: &[&str]) -> String {
         let out = self.run(args);
         assert!(!out.status.success(), "cidr {args:?} should fail");
         String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    fn stderr_of_tokenless_failure(&self, args: &[&str]) -> String {
+        let out = self.tokenless(args).output().unwrap();
+        assert!(!out.status.success(), "cidr {args:?} should fail");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    /// The build into a fresh output directory, without the token.
+    fn build(&self) {
+        let _ = std::fs::remove_dir_all(self.out());
+        self.ok_tokenless(&["release", "build", "--out", &self.out()]);
+    }
+
+    fn upload(&self) -> String {
+        self.ok(&["release", "upload", "--from", &self.out()])
+    }
+
+    fn built_and_uploaded(&self) {
+        self.build();
+        self.upload();
+    }
+
+    /// One leg: fetch (token), run (none), put (token).
+    fn leg(&self, os: &str) {
+        let work = self.work(&format!("leg-{os}"));
+        let _ = std::fs::remove_dir_all(&work);
+        self.ok(&["release", "leg", "fetch", os, "--work", &work]);
+        self.ok_tokenless(&["release", "leg", "run", os, "--work", &work]);
+        self.ok(&["release", "leg", "put", os, "--work", &work]);
+    }
+
+    /// Promotion: stage (token), seal (none), promote (token).
+    fn promote(&self) {
+        let work = self.work("promote");
+        let _ = std::fs::remove_dir_all(&work);
+        self.ok(&["release", "stage", "--work", &work]);
+        self.ok_tokenless(&["release", "seal", "--work", &work]);
+        self.ok(&["release", "promote", "--work", &work]);
     }
 }
 
@@ -100,24 +178,58 @@ build = ["sh", "-c", "printf 'binary-bytes' > \"$CIDR_RELEASE_DIR/prog-linux-x86
 legs = { macos = ["true"] }
 "#;
 
+/// A minor release with a macOS leg that fetches nothing itself: it finds the draft in `$CIDR_RELEASE_IN`.
+const MINOR_PROGRAM: &str = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64", "macos-arm64"]
+build = ["sh", "-c", "printf 'binary' > \"$CIDR_RELEASE_DIR/prog-linux-x86_64\" && printf 'macbin' > \"$CIDR_RELEASE_DIR/prog-macos-arm64\" && printf 'tests' > \"$CIDR_RELEASE_DIR/macos-tests-arm64.tar\""]
+legs = { macos = ["sh", "-c", "set -e; test -f \"$CIDR_RELEASE_IN/prog-macos-arm64\"; test -f \"$CIDR_RELEASE_IN/macos-tests-arm64.tar\"; test -z \"$CIDR_FORGE_TOKEN$CIDR_FORGE_READ_TOKEN_FILE\"; printf '{\"source\":\"x\",\"platform\":\"macos\",\"sha256\":\"%s\"}' \"$(sha256sum \"$CIDR_RELEASE_IN/prog-macos-arm64\" | cut -d' ' -f1)\" > \"$CIDR_RELEASE_DIR/macos.receipt.json\""] }
+seal = ["sh", "-c", "set -e; test -f \"$CIDR_RELEASE_DIR/macos.receipt.json\"; test ! -e \"$CIDR_RELEASE_DIR/macos-tests-arm64.tar\"; test ! -e \"$CIDR_RELEASE_DIR/leg-macos.done\"; printf '{\"legs\":\"%s\"}' \"$CIDR_RELEASE_LEGS\" > \"$CIDR_RELEASE_DIR/manifest.json\""]
+manifests = ["manifest.json"]
+scratch = ["macos-tests-*"]
+receipts = ["*.receipt.json"]
+receipt_identity = ["source", "platform", "sha256"]
+"#;
+
 fn draft_tag() -> String {
     format!("build-{SHA}")
 }
 
+fn names(files: &[(String, Vec<u8>)]) -> Vec<&str> {
+    files.iter().map(|(name, _)| name.as_str()).collect()
+}
+
 #[test]
-fn a_patch_is_built_into_a_draft_promoted_and_repeated_without_effect() {
+fn a_patch_is_built_uploaded_staged_sealed_promoted_and_repeated_without_effect() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
     assert_eq!(repo.ok(&["release", "version"]).trim(), "0.1.1 patch");
     assert_eq!(repo.ok(&["release", "platforms"]).trim(), "linux-x86_64");
-    repo.ok(&["release", "build"]);
+    repo.build();
+    // The build touched no forge: no draft, no request at all.
+    assert!(repo.fake.release(&draft_tag()).is_none());
+    assert_eq!(repo.fake.count("GET") + repo.fake.count("POST"), 0);
+    let out = PathBuf::from(repo.out());
+    assert!(out.join("files/prog-linux-x86_64").is_file() && out.join("build.json").is_file());
+    assert_eq!(
+        std::fs::read_to_string(out.join("files.sums")).unwrap(),
+        format!(
+            "{}  README.txt\n{}  prog-linux-x86_64\n",
+            sha256(b"notes"),
+            sha256(b"binary-bytes")
+        )
+    );
+
+    repo.upload();
     let (draft, files) = repo.fake.release(&draft_tag()).unwrap();
     assert!(draft);
-    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, vec!["README.txt", "prog-linux-x86_64"]);
+    assert_eq!(names(&files), vec!["README.txt", "prog-linux-x86_64"]);
     // No tag exists before promotion.
     assert!(repo.fake.tags().is_empty());
 
-    repo.ok(&["release", "promote"]);
+    repo.promote();
     let (draft, files) = repo.fake.release("v0.1.1").unwrap();
     assert!(!draft);
     assert!(repo.fake.release(&draft_tag()).is_none());
@@ -135,50 +247,40 @@ fn a_patch_is_built_into_a_draft_promoted_and_repeated_without_effect() {
     assert!(notes.starts_with(&format!("prog 0.1.1 (patch release), built from {SHA}.")));
     assert!(notes.contains("## Security and dependencies"));
 
-    // A repeat promotion verifies and releases nothing again.
+    // A repeat promotion verifies and releases nothing again; a repeat of the steps before it is quiet too.
     repo.ok(&["release", "promote"]);
+    repo.promote();
     assert_eq!(repo.fake.count("PATCH"), 1);
     // A version is released once.
-    let error = repo.stderr_of_failure(&["release", "build"]);
+    let error = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
     assert!(error.contains("a version is released once"), "{error}");
 }
 
 #[test]
-fn a_minor_release_runs_its_leg_and_the_seal_derives_a_manifest_and_scratch_never_ships() {
-    let program = r#"
-[[program]]
-name = "prog"
-kind = "binary"
-version = "Cargo.toml"
-platforms = ["linux-x86_64", "macos-arm64"]
-build = ["sh", "-c", "printf 'binary' > \"$CIDR_RELEASE_DIR/prog-linux-x86_64\" && printf 'macbin' > \"$CIDR_RELEASE_DIR/prog-macos-arm64\" && printf 'tests' > \"$CIDR_RELEASE_DIR/macos-tests-arm64.tar\""]
-legs = { macos = ["sh", "-c", "set -e; \"$CIDR_BIN\" release fetch prog-macos-arm64 --into \"$CIDR_RELEASE_DIR\"; printf '{\"source\":\"x\",\"platform\":\"macos\",\"sha256\":\"%s\"}' \"$(sha256sum \"$CIDR_RELEASE_DIR/prog-macos-arm64\" | cut -d' ' -f1)\" > \"$CIDR_RELEASE_DIR/macos.receipt.json\"; \"$CIDR_BIN\" release put \"$CIDR_RELEASE_DIR/macos.receipt.json\""] }
-seal = ["sh", "-c", "set -e; test -f \"$CIDR_RELEASE_DIR/macos.receipt.json\"; test ! -e \"$CIDR_RELEASE_DIR/macos-tests-arm64.tar\"; printf '{\"legs\":\"%s\"}' \"$CIDR_RELEASE_LEGS\" > \"$CIDR_RELEASE_DIR/manifest.json\""]
-manifests = ["manifest.json"]
-scratch = ["macos-tests-*"]
-receipts = ["*.receipt.json"]
-receipt_identity = ["source", "platform", "sha256"]
-"#;
-    let repo = repo("0.2.0", program);
+fn a_minor_release_runs_its_leg_without_a_token_and_the_seal_derives_a_manifest() {
+    let repo = repo("0.2.0", MINOR_PROGRAM);
     assert_eq!(repo.ok(&["release", "version"]).trim(), "0.2.0 minor");
     assert_eq!(
         repo.ok(&["release", "platforms"]).trim(),
         "linux-x86_64\nmacos-arm64"
     );
-    repo.ok(&["release", "build"]);
-    repo.ok(&["release", "leg", "macos"]);
+    repo.built_and_uploaded();
+    repo.leg("macos");
     let (_, held) = repo.fake.release(&draft_tag()).unwrap();
-    assert!(held.iter().any(|(name, _)| name == "macos.receipt.json"));
+    assert!(names(&held).contains(&"macos.receipt.json"));
+    assert!(names(&held).contains(&"leg-macos.done"));
 
-    // The build resumed after the leg: the receipt (not the build's) and the scratch file stay, nothing is refused.
-    repo.ok(&["release", "build"]);
+    // The upload runs again after the leg (a re-run of every job): the receipt, the marker and the scratch file
+    // stay, nothing is refused and nothing is uploaded twice.
+    let posts = repo.fake.count("POST /api/v1/repos/o/r/releases/");
+    repo.upload();
+    assert_eq!(repo.fake.count("POST /api/v1/repos/o/r/releases/"), posts);
 
-    repo.ok(&["release", "promote"]);
+    repo.promote();
     let (draft, files) = repo.fake.release("v0.2.0").unwrap();
     assert!(!draft);
-    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
-        names,
+        names(&files),
         vec![
             "prog-linux-x86_64",
             "prog-macos-arm64",
@@ -197,15 +299,91 @@ receipt_identity = ["source", "platform", "sha256"]
     assert_eq!(get("manifest.json"), "{\"legs\":\"macos\"}");
     let sums = get("SHA256SUMS");
     assert!(sums.contains("manifest.json") && sums.contains("macos.receipt.json"));
-    assert!(!sums.contains("macos-tests") && !sums.contains("SHA256SUMS"));
+    assert!(
+        !sums.contains("macos-tests") && !sums.contains("SHA256SUMS") && !sums.contains("leg-")
+    );
+}
+
+#[test]
+fn promotion_is_refused_until_every_declared_leg_has_delivered() {
+    let repo = repo("0.2.0", MINOR_PROGRAM);
+    repo.built_and_uploaded();
+    let work = repo.work("promote");
+    let error = repo.stderr_of_failure(&["release", "stage", "--work", &work]);
+    assert!(error.contains("macos leg has not delivered"), "{error}");
+    assert!(repo.fake.release("v0.2.0").is_none());
+    // A marker of another run does not count.
+    repo.leg("macos");
+    repo.fake.with(|s| {
+        let draft = s.releases.iter_mut().find(|r| r.draft).unwrap();
+        let marker = draft
+            .files
+            .iter_mut()
+            .find(|f| f.name == "leg-macos.done")
+            .unwrap();
+        marker.bytes = b"{\"leg\":\"macos\",\"commit\":\"deadbeef\"}\n".to_vec();
+    });
+    let error = repo.stderr_of_failure(&["release", "stage", "--work", &work]);
+    assert!(error.contains("does not name this commit"), "{error}");
+    assert_eq!(repo.fake.count("PATCH"), 0);
+}
+
+#[test]
+fn promote_needs_a_staged_and_sealed_directory() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    let error = repo.stderr_of_failure(&["release", "promote"]);
+    assert!(error.contains("--work"), "{error}");
+    let work = repo.work("promote");
+    repo.ok(&["release", "stage", "--work", &work]);
+    // Staged but not sealed.
+    let error = repo.stderr_of_failure(&["release", "promote", "--work", &work]);
+    assert!(error.contains("has not been sealed"), "{error}");
+    repo.ok_tokenless(&["release", "seal", "--work", &work]);
+    repo.ok(&["release", "promote", "--work", &work]);
+    assert!(repo.fake.release("v0.1.1").is_some());
+}
+
+#[test]
+fn a_seal_that_changes_a_built_file_or_fails_stops_the_promotion() {
+    let evil = MINOR_PROGRAM.replace(
+        "seal = [\"sh\", \"-c\", \"set -e;",
+        "seal = [\"sh\", \"-c\", \"printf x > \\\"$CIDR_RELEASE_DIR/prog-linux-x86_64\\\"; set -e;",
+    );
+    let repo = repo("0.2.0", &evil);
+    repo.built_and_uploaded();
+    repo.leg("macos");
+    let work = repo.work("promote");
+    repo.ok(&["release", "stage", "--work", &work]);
+    let error = repo.stderr_of_tokenless_failure(&["release", "seal", "--work", &work]);
+    assert!(error.contains("changed prog-linux-x86_64"), "{error}");
+    let error = repo.stderr_of_failure(&["release", "promote", "--work", &work]);
+    assert!(error.contains("has not been sealed"), "{error}");
+    // A seal that refuses exits 1.
+    let refusing = MINOR_PROGRAM.replace(
+        "seal = [\"sh\", \"-c\", \"set -e;",
+        "seal = [\"sh\", \"-c\", \"exit 3;",
+    );
+    let repo = self::repo("0.2.0", &refusing);
+    repo.built_and_uploaded();
+    repo.leg("macos");
+    let work = repo.work("promote");
+    repo.ok(&["release", "stage", "--work", &work]);
+    let out = repo
+        .tokenless(&["release", "seal", "--work", &work])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(repo.fake.release("v0.2.0").is_none());
 }
 
 #[test]
 fn a_rerun_resumes_the_draft_and_a_draft_with_other_bytes_is_refused_until_it_is_discarded() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
-    repo.ok(&["release", "build"]);
+    repo.built_and_uploaded();
     let uploads = repo.fake.count("POST /api/v1/repos/o/r/releases/");
-    repo.ok(&["release", "build"]);
+    repo.build();
+    repo.upload();
     assert_eq!(
         repo.fake.count("POST /api/v1/repos/o/r/releases/"),
         uploads,
@@ -218,7 +396,8 @@ fn a_rerun_resumes_the_draft_and_a_draft_with_other_bytes_is_refused_until_it_is
         format!("schema = 1\n{changed}"),
     )
     .unwrap();
-    let error = repo.stderr_of_failure(&["release", "build"]);
+    repo.build();
+    let error = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
     assert!(
         error.contains("differs from this run's") && error.contains("cidr release discard"),
         "{error}"
@@ -228,16 +407,38 @@ fn a_rerun_resumes_the_draft_and_a_draft_with_other_bytes_is_refused_until_it_is
     assert!(repo
         .ok(&["release", "discard"])
         .contains("there is no draft"));
-    repo.ok(&["release", "build"]);
+    repo.upload();
     let (_, files) = repo.fake.release(&draft_tag()).unwrap();
     assert!(files.contains(&("prog-linux-x86_64".into(), b"other-bytes".to_vec())));
 }
 
 #[test]
+fn an_upload_after_a_failed_promotion_that_had_written_the_sums_is_not_refused() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    // What a promotion that wrote SHA256SUMS and then failed before publishing leaves behind.
+    repo.fake.with(|s| {
+        let d = s.releases.iter_mut().find(|r| r.draft).unwrap();
+        d.files.push(support::StoredFile {
+            id: 9999,
+            name: "SHA256SUMS".into(),
+            bytes: b"x".to_vec(),
+        });
+    });
+    repo.upload();
+    // And the promotion goes through afterwards, replacing the old sums.
+    repo.promote();
+    let (_, files) = repo.fake.release("v0.1.1").unwrap();
+    let sums = files.iter().find(|(n, _)| n == "SHA256SUMS").unwrap();
+    assert!(String::from_utf8_lossy(&sums.1).contains("prog-linux-x86_64"));
+}
+
+#[test]
 fn a_truncated_part_of_an_interrupted_upload_is_removed_and_the_file_uploaded_again() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.build();
     repo.fake.with(|s| s.break_uploads.push_back(3));
-    repo.ok(&["release", "build"]);
+    repo.upload();
     let (_, files) = repo.fake.release(&draft_tag()).unwrap();
     assert!(
         files.contains(&("README.txt".into(), b"notes".to_vec())),
@@ -250,7 +451,7 @@ fn a_truncated_part_of_an_interrupted_upload_is_removed_and_the_file_uploaded_ag
 #[test]
 fn a_leftover_part_from_an_earlier_run_is_dropped_but_a_foreign_file_is_refused() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
-    repo.ok(&["release", "build"]);
+    repo.built_and_uploaded();
     // Cut the binary in the draft to a prefix of this run's bytes: the earlier run broke off.
     repo.fake.with(|s| {
         let draft = s.releases.iter_mut().find(|r| r.draft).unwrap();
@@ -261,7 +462,7 @@ fn a_leftover_part_from_an_earlier_run_is_dropped_but_a_foreign_file_is_refused(
             .unwrap();
         file.bytes.truncate(4);
     });
-    repo.ok(&["release", "build"]);
+    repo.upload();
     let (_, files) = repo.fake.release(&draft_tag()).unwrap();
     assert!(files.contains(&("prog-linux-x86_64".into(), b"binary-bytes".to_vec())));
     // A file this run does not produce, and no receipt: the draft is refused.
@@ -273,7 +474,7 @@ fn a_leftover_part_from_an_earlier_run_is_dropped_but_a_foreign_file_is_refused(
             bytes: b"?".to_vec(),
         });
     });
-    let error = repo.stderr_of_failure(&["release", "build"]);
+    let error = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
     assert!(
         error.contains("stranger.bin") && error.contains("does not produce"),
         "{error}"
@@ -281,8 +482,35 @@ fn a_leftover_part_from_an_earlier_run_is_dropped_but_a_foreign_file_is_refused(
 }
 
 #[test]
+fn a_draft_holding_one_file_name_twice_is_refused_before_anything_is_uploaded_or_published() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    repo.fake.with(|s| {
+        let d = s.releases.iter_mut().find(|r| r.draft).unwrap();
+        d.files.push(support::StoredFile {
+            id: 9998,
+            name: "README.txt".into(),
+            bytes: b"notes".to_vec(),
+        });
+    });
+    let posts = repo.fake.count("POST");
+    let error = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
+    assert!(
+        error.contains("README.txt") && error.contains("twice"),
+        "{error}"
+    );
+    let work = repo.work("promote");
+    let error = repo.stderr_of_failure(&["release", "stage", "--work", &work]);
+    assert!(error.contains("twice"), "{error}");
+    assert_eq!(repo.fake.count("POST"), posts);
+    assert_eq!(repo.fake.count("PATCH"), 0);
+    assert!(repo.fake.release("v0.1.1").is_none());
+}
+
+#[test]
 fn preflight_refuses_a_moved_main_a_red_verdict_and_an_existing_tag() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.build();
     assert!(repo.ok(&["release", "preflight"]).contains("may proceed"));
     repo.fake.with(|s| {
         s.statuses
@@ -294,7 +522,7 @@ fn preflight_refuses_a_moved_main_a_red_verdict_and_an_existing_tag() {
         .stderr_of_failure(&["release", "preflight"])
         .contains("verdict"));
     assert!(repo
-        .stderr_of_failure(&["release", "build"])
+        .stderr_of_failure(&["release", "upload", "--from", &repo.out()])
         .contains("verdict"));
     repo.fake.with(|s| s.statuses.clear());
     repo.fake.with(|s| {
@@ -314,15 +542,196 @@ fn preflight_refuses_a_moved_main_a_red_verdict_and_an_existing_tag() {
     assert_eq!(repo.fake.count("POST"), 0);
 }
 
+// ---------------------------------------------------------------- secret isolation
+
 #[test]
-fn the_build_runs_without_credentials_and_its_failure_leaves_no_draft() {
-    let program = PATCH_PROGRAM.replace(
-        "build = [\"sh\", \"-c\", \"printf",
-        "build = [\"sh\", \"-c\", \"test -z \\\"$CIDR_FORGE_TOKEN$CIDR_FORGE_READ_TOKEN_FILE$FORGEJO_TOKEN\\\" && printf",
+fn the_build_refuses_to_start_while_any_forge_token_is_in_its_environment() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    for name in TOKEN_VARS {
+        let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
+        command.env(name, "s3cret-value");
+        let out = command.output().unwrap();
+        assert!(!out.status.success(), "{name}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains(name) && error.contains("without any forge token"),
+            "{name}: {error}"
+        );
+        assert!(
+            !PathBuf::from(repo.out()).exists(),
+            "{name}: the build started"
+        );
+    }
+    // An empty value is no token (a runner that blanks it).
+    let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
+    command.env("GITHUB_TOKEN", "");
+    assert!(command.output().unwrap().status.success());
+}
+
+#[test]
+fn the_leg_command_and_the_seal_refuse_to_start_with_a_token_and_never_see_the_forge() {
+    let repo = repo("0.2.0", MINOR_PROGRAM);
+    repo.built_and_uploaded();
+    let work = repo.work("leg-macos");
+    repo.ok(&["release", "leg", "fetch", "macos", "--work", &work]);
+    let error = repo.stderr_of_failure(&["release", "leg", "run", "macos", "--work", &work]);
+    assert!(error.contains("without any forge token"), "{error}");
+    assert!(!PathBuf::from(&work).join("ran.ok").exists());
+    repo.ok_tokenless(&["release", "leg", "run", "macos", "--work", &work]);
+    repo.ok(&["release", "leg", "put", "macos", "--work", &work]);
+    let promote = repo.work("promote");
+    repo.ok(&["release", "stage", "--work", &promote]);
+    let error = repo.stderr_of_failure(&["release", "seal", "--work", &promote]);
+    assert!(error.contains("without any forge token"), "{error}");
+}
+
+#[test]
+fn the_build_cannot_read_a_token_from_its_parent_because_the_parent_never_held_one() {
+    let program = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ > \"$CIDR_RELEASE_DIR/parent-env.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog\""]
+"#;
+    let repo = repo("0.1.1", program);
+    repo.build();
+    let seen =
+        std::fs::read_to_string(PathBuf::from(repo.out()).join("files/parent-env.txt")).unwrap();
+    assert!(
+        !seen.contains(WRITE) && !seen.contains(READ) && !seen.contains("FORGE_TOKEN"),
+        "{seen}"
     );
-    let repo = repo("0.1.1", &program);
-    repo.ok(&["release", "build"]);
-    // A failing build: exit 1, no draft.
+    // The token lives only in the steps that talk to the forge, which run no repository code.
+    repo.upload();
+    assert!(repo.fake.release(&draft_tag()).is_some());
+}
+
+#[test]
+fn a_command_sees_only_the_allowlisted_environment() {
+    let program = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt\""]
+"#;
+    let repo = repo("0.1.1", program);
+    let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
+    command
+        .env("FOO_TOKEN", "x")
+        .env("CREDENTIALS_DIRECTORY", "/run/credentials")
+        .env("AWS_SECRET_ACCESS_KEY", "x")
+        .env("ACTIONS_CACHE_URL", "x")
+        .env("MYVAR", "x")
+        .env("CARGO_HOME", "/cargo")
+        .env("CARGO_REGISTRY_TOKEN", "x")
+        .env("SOURCE_DATE_EPOCH", "1")
+        .env("LC_ALL", "C");
+    assert!(command.output().unwrap().status.success());
+    let text = std::fs::read_to_string(PathBuf::from(repo.out()).join("files/names.txt")).unwrap();
+    let seen: Vec<&str> = text.lines().collect();
+    for want in [
+        "PATH",
+        "CARGO_HOME",
+        "SOURCE_DATE_EPOCH",
+        "LC_ALL",
+        "CIDR_RELEASE_DIR",
+        "CIDR_BIN",
+    ] {
+        assert!(seen.contains(&want), "{want} missing in {seen:?}");
+    }
+    for never in [
+        "FOO_TOKEN",
+        "CREDENTIALS_DIRECTORY",
+        "AWS_SECRET_ACCESS_KEY",
+        "ACTIONS_CACHE_URL",
+        "MYVAR",
+        "CARGO_REGISTRY_TOKEN",
+        "GITHUB_SERVER_URL",
+    ] {
+        assert!(!seen.contains(&never), "{never} leaked in {seen:?}");
+    }
+    // Everything seen is allowlisted, one of cidr's own, or set by the shell itself.
+    for name in &seen {
+        assert!(
+            cidr::release::flow::allowed_name(name)
+                || name.starts_with("CIDR_")
+                || ["PWD", "OLDPWD", "SHLVL", "_"].contains(name),
+            "{name} is not allowlisted"
+        );
+    }
+}
+
+#[test]
+fn a_leg_adds_files_and_replaces_its_receipts_but_never_a_built_file_or_a_name_cidr_keeps() {
+    let evil = MINOR_PROGRAM.replace(
+        "> \\\"$CIDR_RELEASE_DIR/macos.receipt.json\\\"",
+        "> \\\"$CIDR_RELEASE_DIR/macos.receipt.json\\\"; printf evil > \\\"$CIDR_RELEASE_DIR/prog-linux-x86_64\\\"",
+    );
+    let repo = repo("0.2.0", &evil);
+    repo.built_and_uploaded();
+    let work = repo.work("leg-macos");
+    repo.ok(&["release", "leg", "fetch", "macos", "--work", &work]);
+    repo.ok_tokenless(&["release", "leg", "run", "macos", "--work", &work]);
+    let error = repo.stderr_of_failure(&["release", "leg", "put", "macos", "--work", &work]);
+    assert!(
+        error.contains("prog-linux-x86_64") && error.contains("nothing else"),
+        "{error}"
+    );
+    let (_, files) = repo.fake.release(&draft_tag()).unwrap();
+    assert!(files.contains(&("prog-linux-x86_64".into(), b"binary".to_vec())));
+    // A leg that did not run delivers nothing, and cannot say it did.
+    let other = repo.work("leg-other");
+    repo.ok(&["release", "leg", "fetch", "macos", "--work", &other]);
+    let error = repo.stderr_of_failure(&["release", "leg", "put", "macos", "--work", &other]);
+    assert!(error.contains("has not run successfully"), "{error}");
+    // A name cidr keeps.
+    std::fs::write(PathBuf::from(&work).join("out/SHA256SUMS"), b"x").unwrap();
+    std::fs::write(PathBuf::from(&work).join("out/leg-windows.done"), b"x").unwrap();
+    std::fs::remove_file(PathBuf::from(&work).join("out/prog-linux-x86_64")).unwrap();
+    let error = repo.stderr_of_failure(&["release", "leg", "put", "macos", "--work", &work]);
+    assert!(error.contains("keeps for itself"), "{error}");
+}
+
+#[test]
+fn a_leg_of_a_version_without_that_platform_is_a_quiet_success_and_an_undeclared_leg_is_refused() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    let work = repo.work("leg-macos");
+    repo.ok(&["release", "leg", "fetch", "macos", "--work", &work]);
+    repo.ok_tokenless(&["release", "leg", "run", "macos", "--work", &work]);
+    repo.ok(&["release", "leg", "put", "macos", "--work", &work]);
+    let (_, files) = repo.fake.release(&draft_tag()).unwrap();
+    assert!(!names(&files).iter().any(|name| name.starts_with("leg-")));
+    let error = repo.stderr_of_failure(&[
+        "release",
+        "leg",
+        "fetch",
+        "windows",
+        "--work",
+        &repo.work("w"),
+    ]);
+    assert!(error.contains("declares no windows leg"), "{error}");
+    // No draft: the leg says so.
+    let repo = self::repo("0.2.0", MINOR_PROGRAM);
+    let error = repo.stderr_of_failure(&[
+        "release",
+        "leg",
+        "fetch",
+        "macos",
+        "--work",
+        &repo.work("w"),
+    ]);
+    assert!(error.contains("there is no draft"), "{error}");
+}
+
+// ---------------------------------------------------------------- the build step
+
+#[test]
+fn a_failing_build_exits_one_and_a_build_that_leaves_nothing_or_reserved_names_is_refused() {
     let failing = r#"
 [[program]]
 name = "prog"
@@ -331,24 +740,37 @@ version = "Cargo.toml"
 platforms = ["linux-x86_64"]
 build = ["false"]
 "#;
-    let broken = self::repo("0.1.1", failing);
-    let out = broken.run(&["release", "build"]);
+    let broken = repo("0.1.1", failing);
+    let out = broken
+        .tokenless(&["release", "build", "--out", &broken.out()])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(broken.fake.release(&draft_tag()).is_none());
-    // A build that leaves nothing, or a SHA256SUMS of its own, is refused.
     let empty = failing.replace("[\"false\"]", "[\"true\"]");
-    let nothing = self::repo("0.1.1", &empty);
+    let nothing = repo("0.1.1", &empty);
     assert!(nothing
-        .stderr_of_failure(&["release", "build"])
+        .stderr_of_tokenless_failure(&["release", "build", "--out", &nothing.out()])
         .contains("left no file"));
-    let sums = failing.replace(
-        "[\"false\"]",
-        "[\"sh\", \"-c\", \"echo x > \\\"$CIDR_RELEASE_DIR/SHA256SUMS\\\"\"]",
-    );
-    let own = self::repo("0.1.1", &sums);
-    assert!(own
-        .stderr_of_failure(&["release", "build"])
-        .contains("writes that file itself"));
+    for (file, message) in [
+        ("SHA256SUMS", "writes that file itself"),
+        ("leg-macos.done", "belong to the legs"),
+    ] {
+        let program = failing.replace(
+            "[\"false\"]",
+            &format!("[\"sh\", \"-c\", \"echo x > \\\"$CIDR_RELEASE_DIR/{file}\\\"\"]"),
+        );
+        let own = repo("0.1.1", &program);
+        assert!(own
+            .stderr_of_tokenless_failure(&["release", "build", "--out", &own.out()])
+            .contains(message));
+    }
+    // A build starts from nothing.
+    let again = repo("0.1.1", PATCH_PROGRAM);
+    again.build();
+    assert!(again
+        .stderr_of_tokenless_failure(&["release", "build", "--out", &again.out()])
+        .contains("is not empty"));
 }
 
 #[test]
@@ -363,37 +785,95 @@ build = ["sleep", "30"]
 "#;
     let repo = repo("0.1.1", slow);
     let started = std::time::Instant::now();
-    let error = {
-        let mut command = repo.command(&["release", "build"]);
-        command.env("CIDR_RELEASE_DEADLINE", "1");
-        let out = command.output().unwrap();
-        assert!(!out.status.success());
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    };
+    let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
+    command.env("CIDR_RELEASE_DEADLINE", "1");
+    let out = command.output().unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains("ran longer than 1 seconds"), "{error}");
     assert!(started.elapsed().as_secs() < 20);
 }
 
 #[test]
-fn a_public_release_is_never_discarded_or_put_into() {
-    let repo = repo("0.1.1", PATCH_PROGRAM);
-    repo.ok(&["release", "build"]);
-    repo.ok(&["release", "promote"]);
-    // The draft's tag is gone; there is nothing to discard and nothing to put into.
-    assert!(repo
-        .ok(&["release", "discard"])
-        .contains("there is no draft"));
-    let file = repo.path().join("x.txt");
-    std::fs::write(&file, b"x").unwrap();
-    let error = repo.stderr_of_failure(&["release", "put", file.to_str().unwrap()]);
-    assert!(error.contains("there is no draft"), "{error}");
-    assert!(repo.fake.release("v0.1.1").is_some());
+fn the_deadline_stops_everything_the_command_started_not_only_the_command() {
+    let tree = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["sh", "-c", "sleep 25 & wait"]
+"#;
+    let repo = repo("0.1.1", tree);
+    let started = std::time::Instant::now();
+    let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
+    command.env("CIDR_RELEASE_DEADLINE", "1");
+    let out = command.output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "a grandchild outlived the deadline ({}s)",
+        started.elapsed().as_secs()
+    );
 }
+
+#[test]
+fn what_a_command_left_running_goes_with_it() {
+    let leaver = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["sh", "-c", "printf x > \"$CIDR_RELEASE_DIR/prog\"; sleep 25 &"]
+"#;
+    let repo = repo("0.1.1", leaver);
+    let started = std::time::Instant::now();
+    // `output()` waits for the pipes: a daemon that kept them open would hold it for 25 s.
+    repo.build();
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "{}s",
+        started.elapsed().as_secs()
+    );
+}
+
+#[test]
+fn an_upload_refuses_files_that_are_not_what_the_build_left() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.build();
+    let files = PathBuf::from(repo.out()).join("files");
+    // Changed after the build.
+    std::fs::write(files.join("prog-linux-x86_64"), b"tampered").unwrap();
+    let error = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
+    assert!(
+        error.contains("not the files the build recorded"),
+        "{error}"
+    );
+    // Added after the build.
+    repo.build();
+    std::fs::write(files.join("extra.bin"), b"x").unwrap();
+    let error = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
+    assert!(
+        error.contains("not the files the build recorded"),
+        "{error}"
+    );
+    // Built for another commit.
+    repo.build();
+    let mut command = repo.command(&["release", "upload", "--from", &repo.out()]);
+    command.env("CI_COMMIT_SHA", "f".repeat(40));
+    let out = command.output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("was built for"));
+    // Nothing reached the forge.
+    assert_eq!(repo.fake.count("POST"), 0);
+}
+
+// ---------------------------------------------------------------- the commands of the token holder
 
 #[test]
 fn put_adds_replaces_and_fetch_reads_a_draft_back_with_the_reading_credential() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
-    repo.ok(&["release", "build"]);
+    repo.built_and_uploaded();
     let file = repo.path().join("extra.json");
     std::fs::write(&file, b"one").unwrap();
     assert!(repo
@@ -428,7 +908,7 @@ fn put_adds_replaces_and_fetch_reads_a_draft_back_with_the_reading_credential() 
     assert!(repo
         .stderr_of_failure(&["release", "put", sums_file.to_str().unwrap()])
         .contains("written by cidr release promote"));
-    // Without the reading credential a draft cannot be read back.
+    // Without the reading credential a draft cannot be read back on this forge.
     let mut command = repo.command(&[
         "release",
         "fetch",
@@ -442,6 +922,46 @@ fn put_adds_replaces_and_fetch_reads_a_draft_back_with_the_reading_credential() 
     let out = command.output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("reading one"));
+}
+
+#[test]
+fn put_twice_without_a_reading_credential_stops_instead_of_rewriting_the_draft() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    let file = repo.path().join("extra.json");
+    std::fs::write(&file, b"one").unwrap();
+    let put = |repo: &Repo| {
+        let mut c = repo.command(&["release", "put", file.to_str().unwrap()]);
+        c.env_remove("CIDR_FORGE_READ_TOKEN_FILE")
+            .env_remove("CREDENTIALS_DIRECTORY");
+        c.output().unwrap()
+    };
+    assert!(put(&repo).status.success());
+    let deletes = repo.fake.count("DELETE");
+    let second = put(&repo);
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("reading one"));
+    assert_eq!(
+        repo.fake.count("DELETE"),
+        deletes,
+        "nothing was removed on a guess"
+    );
+}
+
+#[test]
+fn a_public_release_is_never_discarded_or_put_into() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.built_and_uploaded();
+    repo.promote();
+    // The draft's tag is gone; there is nothing to discard and nothing to put into.
+    assert!(repo
+        .ok(&["release", "discard"])
+        .contains("there is no draft"));
+    let file = repo.path().join("x.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let error = repo.stderr_of_failure(&["release", "put", file.to_str().unwrap()]);
+    assert!(error.contains("there is no draft"), "{error}");
+    assert!(repo.fake.release("v0.1.1").is_some());
 }
 
 #[test]
@@ -464,35 +984,30 @@ build = ["sh", "-c", "printf tui > \"$CIDR_RELEASE_DIR/tui-linux\""]
     let repo = repo("0.1.1", programs);
     let error = repo.stderr_of_failure(&["release", "version"]);
     assert!(error.contains("several binary programs"), "{error}");
-    repo.ok(&["release", "build", "--program", "cli"]);
-    repo.ok(&["release", "build", "--program", "tui"]);
+    for program in ["cli", "tui"] {
+        let out = repo.work(&format!("out-{program}"));
+        repo.ok_tokenless(&["release", "build", "--program", program, "--out", &out]);
+        repo.ok(&["release", "upload", "--program", program, "--from", &out]);
+    }
     assert!(repo.fake.release(&format!("build-cli-{SHA}")).is_some());
     assert!(repo.fake.release(&format!("build-tui-{SHA}")).is_some());
-    repo.ok(&["release", "promote", "--program", "cli"]);
+    let work = repo.work("promote-cli");
+    repo.ok(&["release", "stage", "--program", "cli", "--work", &work]);
+    repo.ok_tokenless(&["release", "seal", "--program", "cli", "--work", &work]);
+    repo.ok(&["release", "promote", "--program", "cli", "--work", &work]);
     assert!(repo.fake.release("cli-v0.1.1").is_some());
     assert!(repo.fake.release("tui-v0.1.1").is_none());
-    let mut command = repo.command(&["release", "promote"]);
+    let work = repo.work("promote-tui");
+    let mut command = repo.command(&["release", "stage", "--work", &work]);
+    command.env("CIDR_RELEASE_PROGRAM", "tui");
+    assert!(command.output().unwrap().status.success());
+    let mut command = repo.tokenless(&["release", "seal", "--work", &work]);
+    command.env("CIDR_RELEASE_PROGRAM", "tui");
+    assert!(command.output().unwrap().status.success());
+    let mut command = repo.command(&["release", "promote", "--work", &work]);
     command.env("CIDR_RELEASE_PROGRAM", "tui");
     assert!(command.output().unwrap().status.success());
     assert!(repo.fake.release("tui-v0.1.1").is_some());
-}
-
-#[test]
-fn a_leg_that_does_not_run_for_this_version_and_a_missing_draft_are_told_apart() {
-    let repo = repo("0.1.1", PATCH_PROGRAM);
-    // A patch holds no macOS platform: its leg is a quiet success.
-    assert!(repo.run(&["release", "leg", "macos"]).status.success());
-    let error = repo.stderr_of_failure(&["release", "leg", "windows"]);
-    assert!(error.contains("declares no windows leg"), "{error}");
-    let minor = repo.path().join(".ci/release.toml");
-    std::fs::write(
-        repo.path().join("Cargo.toml"),
-        "[package]\nname = \"p\"\nversion = \"0.3.0\"\n",
-    )
-    .unwrap();
-    let _ = minor;
-    let error = repo.stderr_of_failure(&["release", "leg", "macos"]);
-    assert!(error.contains("there is no draft"), "{error}");
 }
 
 #[test]
@@ -500,8 +1015,8 @@ fn a_notes_file_is_the_body_and_the_security_section_can_be_turned_off() {
     let program = format!("{PATCH_PROGRAM}notes = \"NOTES.md\"\n");
     let repo = repo("0.1.1", &format!("[security]\nnotes = false\n{program}"));
     std::fs::write(repo.path().join("NOTES.md"), "Hand written notes.\n").unwrap();
-    repo.ok(&["release", "build"]);
-    repo.ok(&["release", "promote"]);
+    repo.built_and_uploaded();
+    repo.promote();
     assert_eq!(
         repo.fake.with(|s| s.releases[0].notes.clone()),
         "Hand written notes.\n"
@@ -511,11 +1026,12 @@ fn a_notes_file_is_the_body_and_the_security_section_can_be_turned_off() {
 #[test]
 fn the_forge_must_be_named_and_reachable_over_https() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
-    let mut command = repo.command(&["release", "build"]);
+    repo.build();
+    let mut command = repo.command(&["release", "upload", "--from", &repo.out()]);
     command.env("GITHUB_SERVER_URL", "http://forge.example");
     let out = command.output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("https://"));
-    let mut command = repo.command(&["release", "build"]);
+    let mut command = repo.command(&["release", "upload", "--from", &repo.out()]);
     command.env_remove("CIDR_FORGE_TOKEN");
     let out = command.output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("job token"));

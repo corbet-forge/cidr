@@ -12,16 +12,33 @@ use cidf::{Api, Kind, RepoId, StatusState, Token};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The variables that carry a forge credential; the build and seal commands never see them.
-pub const CREDENTIALS: [&str; 7] = [
+/// The variables that carry a credential for the forge or the runner. A step that runs repository code (`build`, `seal`,
+/// `leg run`) refuses to start while any of them is set: the token exists only in the steps that are cidr's own code.
+pub const TOKEN_VARS: [&str; 8] = [
     "CIDR_FORGE_TOKEN",
     "CCID_FORGE_TOKEN",
     "FORGEJO_TOKEN",
+    "GITEA_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
-    "CIDR_FORGE_READ_TOKEN_FILE",
-    "CCID_FORGE_READ_TOKEN_FILE",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 ];
+
+/// Refuse to go on while a forge token is in this process's environment. A child of the same user can read its parent's
+/// initial environment (`/proc/<pid>/environ`), so removing the names from the child's environment is not isolation:
+/// the process that runs repository code must never have held the token. The runner's step sets the variable empty or
+/// leaves it out.
+pub fn require_tokenless() -> Result<()> {
+    for name in TOKEN_VARS {
+        if variable(name).is_some() {
+            return Err(Error::Refused(format!(
+                "{name} is set: this step runs the repository's own code and must run without any forge token (give the token to the upload, stage and promote steps only)"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// The seconds one exchange with the forge may take: a release file is large and the uplink slow.
 const EXCHANGE_TIMEOUT: u64 = 3_600;
