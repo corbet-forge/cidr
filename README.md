@@ -583,6 +583,12 @@ endpoint with its `forge-write` credential, so a private repository releases lik
 (it holds no credential by design), so it fails by name on a private repository; giving it a read credential is a decision of the
 unit's owner (it runs the repository's own code, which could read the same file).
 
+The build unit's credential-lessness is judged by the names of its environment variables only (`require_tokenless`), so the unit's
+sandbox must keep credential files away from it (no `LoadCredential=`, no readable key in its home). `--source-url` is for tests and
+mirrors: a production unit leaves it unset so that the source is the forge's own address of the repository, and the commit it
+fetches is the one the gates checked (git verifies the objects against that id). The program name of the record also decides which
+workflow contexts count as the flow's own.
+
 ### What is not proven yet
 
 Every destination was exercised against fakes only (and, for the AUR's host-key check, a real `sshd` on the loopback); the unit is
