@@ -25,6 +25,9 @@
 //! `SHA256SUMS` the public release holds at the moment of the retry: nothing the run kept is compared. So a release replaced
 //! in that window is bound as it is, and the record then only catches a replacement made after it (tamper-evident, as above).
 //!
+//! The reader's side is [`check`]: the publication unit takes the assets of a release for a channel only when the status
+//! agrees with the `SHA256SUMS` it fetched.
+//!
 //! The context and the description are the delivery tool's contract (`cidd`'s `guard::release_sums_context` and
 //! `release_sums_description`); the job needs `statuses: write` to set it.
 use crate::worker::pack::sha256_hex;
@@ -91,6 +94,40 @@ fn read(api: &dyn Api, repo: &RepoId, sha: &str, context: &str) -> Result<Vec<ci
         .into_iter()
         .filter(|status| status.context == context)
         .collect())
+}
+
+/// The reader's side of the binding: the release `tag` of commit `sha` is bound to exactly these `sums` (the bytes of the
+/// `SHA256SUMS` just fetched). Every status of the tag's context must carry the digest of the sums and at least one must be
+/// `success`; no status at all, a conflicting one, no success, or a list that may be cut short (nothing is judged on it)
+/// is an [`Error::Refused`]. A channel whose bytes are release assets, which any job of the repository could replace, takes
+/// them only after this passes. It is tamper-evident, not tamper-proof (see the module doc).
+pub fn check(api: &dyn Api, repo: &RepoId, sha: &str, tag: &str, sums: &[u8]) -> Result<()> {
+    let context = context(tag)?;
+    let wanted = description(&sha256_hex(sums));
+    let held = read(api, repo, sha, &context)?;
+    if held.is_empty() {
+        return Err(refused(format!(
+            "the commit {sha} has no {context} status: the release job did not record the SHA256SUMS of {tag}, so its assets are not bound to the run that was green"
+        )));
+    }
+    if let Some(other) = held
+        .iter()
+        .find(|status| status.description.trim() != wanted)
+    {
+        return Err(refused(format!(
+            "the commit {sha} carries a {context} status that says {:?}, not {wanted}: the SHA256SUMS of the release is not the one that was recorded",
+            other.description
+        )));
+    }
+    if !held
+        .iter()
+        .any(|status| status.state == StatusState::Success)
+    {
+        return Err(refused(format!(
+            "no {context} status of the commit {sha} is success"
+        )));
+    }
+    Ok(())
 }
 
 /// Set the status of the context of `tag` that binds `sums` (the bytes of the published `SHA256SUMS`) to the commit `sha`,
@@ -217,6 +254,85 @@ mod tests {
             assert!(error.to_string().contains("cut short"), "{error}");
             assert_eq!(*api.writes.lock().unwrap(), 0);
         }
+    }
+
+    fn bound(state: StatusState, sums: &[u8]) -> CommitStatus {
+        CommitStatus {
+            state,
+            context: context("v1.0.0").unwrap(),
+            description: description(&sha256_hex(sums)),
+            target_url: None,
+            created: "1".into(),
+        }
+    }
+
+    #[test]
+    fn a_reader_takes_a_release_only_when_every_status_of_its_context_binds_the_sums_it_fetched() {
+        let repo = RepoId::parse("o/r").unwrap();
+        let sums = b"the sums";
+        let check = |items: Vec<CommitStatus>, sums: &[u8]| {
+            let api = Listing::new(false, None, items);
+            let result = super::check(&api, &repo, SHA, "v1.0.0", sums);
+            assert_eq!(*api.writes.lock().unwrap(), 0, "a reader writes nothing");
+            result
+        };
+        // Bound once, with other contexts beside it.
+        check(
+            vec![other_context(), bound(StatusState::Success, sums)],
+            sums,
+        )
+        .unwrap();
+        // No status of its context (another release's context is none of its business), a status for other sums, a conflict
+        // beside a good one, a status that never was success.
+        let mut another_tag = bound(StatusState::Success, sums);
+        another_tag.context = context("v2.0.0").unwrap();
+        for (items, sums, message) in [
+            (
+                vec![other_context()],
+                &sums[..],
+                "has no release-sums/v1.0.0 status",
+            ),
+            (
+                vec![another_tag],
+                &sums[..],
+                "has no release-sums/v1.0.0 status",
+            ),
+            (
+                vec![bound(StatusState::Success, b"replaced")],
+                &sums[..],
+                "not the one that was recorded",
+            ),
+            (
+                vec![
+                    bound(StatusState::Success, sums),
+                    bound(StatusState::Success, b"replaced"),
+                ],
+                &sums[..],
+                "not the one that was recorded",
+            ),
+            (
+                vec![bound(StatusState::Failure, sums)],
+                &sums[..],
+                "is success",
+            ),
+            (
+                vec![bound(StatusState::Pending, sums)],
+                &sums[..],
+                "is success",
+            ),
+        ] {
+            let error = check(items, sums).unwrap_err();
+            assert!(matches!(error, Error::Refused(_)), "{error}");
+            assert!(error.to_string().contains(message), "{message}: {error}");
+        }
+        // A list that may be cut short is never judged, even when what was read looks bound.
+        for (truncated, total) in [(true, None), (false, Some(7))] {
+            let api = Listing::new(truncated, total, vec![bound(StatusState::Success, sums)]);
+            let error = super::check(&api, &repo, SHA, "v1.0.0", sums).unwrap_err();
+            assert!(error.to_string().contains("cut short"), "{error}");
+        }
+        // A tag that cannot make a context is refused before anything is read.
+        assert!(super::check(&Listing::new(false, None, vec![]), &repo, SHA, "a b", sums).is_err());
     }
 
     #[test]

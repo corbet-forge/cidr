@@ -143,8 +143,14 @@ impl Rig {
             .iter()
             .map(|(n, b)| format!("{}  {n}\n", sha256(b)))
             .collect();
+        let sums_digest = sha256(sums.as_bytes());
         files.push(("SHA256SUMS".into(), sums.into_bytes()));
         fake.with(|s| {
+            // The release job's record of the SHA256SUMS it published (`cidr release promote`).
+            s.statuses.insert(
+                format!("release-sums/{TAG}"),
+                vec![("success".into(), format!("sha256:{sums_digest}"))],
+            );
             s.tags.insert(TAG.into(), SHA.into());
             s.annotated.insert(
                 TAG.into(),
@@ -420,6 +426,52 @@ fn the_gates_refuse_before_any_publication_credential_is_read() {
                 })
             }),
             "SHA256SUMS",
+        ),
+        (
+            "no release-sums status for a channel whose bytes are release assets",
+            Box::new(|r| {
+                r.fake.with(|s| {
+                    s.statuses.remove(&format!("release-sums/{TAG}"));
+                })
+            }),
+            "has no release-sums/v1.2.0 status",
+        ),
+        (
+            "a release-sums status of another digest",
+            Box::new(|r| {
+                r.fake.with(|s| {
+                    s.statuses.get_mut(&format!("release-sums/{TAG}")).unwrap()[0].1 =
+                        format!("sha256:{}", "0".repeat(64))
+                })
+            }),
+            "is not the one that was recorded",
+        ),
+        (
+            "a second release-sums status that conflicts",
+            Box::new(|r| {
+                r.fake.with(|s| {
+                    s.statuses
+                        .get_mut(&format!("release-sums/{TAG}"))
+                        .unwrap()
+                        .push(("success".into(), format!("sha256:{}", "1".repeat(64))))
+                })
+            }),
+            "is not the one that was recorded",
+        ),
+        (
+            "a release-sums status that is not success",
+            Box::new(|r| {
+                r.fake.with(|s| {
+                    s.statuses.get_mut(&format!("release-sums/{TAG}")).unwrap()[0].0 =
+                        "failure".into()
+                })
+            }),
+            "is success",
+        ),
+        (
+            "a statuses list the forge counts as longer than what was read",
+            Box::new(|r| r.fake.with(|s| s.status_total = Some(500))),
+            "may be cut short",
         ),
         (
             "a draft",

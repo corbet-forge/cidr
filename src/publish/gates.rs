@@ -4,11 +4,12 @@
 //!    lightweight tag signs nothing). `--signature commit` judges the commit's own signature instead.
 //! 2. The tagged commit is an ancestor of `main` (main's tip is usually an unsigned queue merge: the tip is not judged).
 //! 3. Every CI status of the commit except this flow's own is success (a pending one is waited for, up to a bound); a commit
-//!    with no status is judged by its newest run of the CI workflow.
+//!    with no status is judged by its newest run of the CI workflow. A status list the forge says is longer than what was read,
+//!    or that stopped at the page limit, is refused: a red status could be missing from it.
 //! 4. The release is public, its `release-record.json` is the file `SHA256SUMS` covers, every asset's digest in the record is
 //!    the sums' digest and every size is the forge's, every address is on this forge. The files that will be uploaded are
 //!    downloaded and their bytes are checked against the record before they are handed to anything.
-use crate::release::channels::read_record;
+use crate::release::channels::read_release;
 use crate::release::forge::Forge;
 use crate::release::record::Record;
 use crate::worker::pack::sha256_hex;
@@ -45,6 +46,9 @@ pub struct Gates {
 pub struct Verified {
     pub commit: String,
     pub record: Record,
+    /// The bytes of the release's `SHA256SUMS`, which the record was checked against: what the commit status
+    /// `release-sums/<tag>` binds.
+    pub sums: Vec<u8>,
 }
 
 /// The state of the CI of a commit: the latest state of every context but this flow's own.
@@ -109,8 +113,17 @@ pub fn ci_from_runs(runs: &[cidf::WorkflowRun], workflow: &str) -> Ci {
 fn gate_ci(forge: &Forge, commit: &str, gates: &Gates, sleep: &dyn Fn(Duration)) -> Result<()> {
     let mut waited = Duration::ZERO;
     loop {
-        let statuses = forge.api.statuses(&forge.repo, commit)?;
-        let mut state = ci_from_statuses(&statuses, &gates.own_context_prefix);
+        // A list that may be cut short is never judged: a red status could be missing from it.
+        let listing = forge.api.statuses_listing(&forge.repo, commit)?;
+        if !listing.is_complete() {
+            return Err(refused(format!(
+                "the statuses of {commit} may be cut short (truncated: {}, the forge counts {:?}, read {}): CI is not judged on a part of them",
+                listing.truncated,
+                listing.total,
+                listing.items.len()
+            )));
+        }
+        let mut state = ci_from_statuses(&listing.items, &gates.own_context_prefix);
         if state == Ci::None {
             let runs = forge.api.commit_runs(&forge.repo, commit)?;
             state = ci_from_runs(&runs, &gates.ci_workflow);
@@ -197,14 +210,18 @@ pub fn verify(
 
     gate_ci(forge, &commit, gates, sleep)?;
 
-    let record = read_record(forge, tag)?;
+    let (record, sums) = read_release(forge, tag)?;
     if record.commit != commit {
         return Err(refused(format!(
             "the record of {tag} is for {}, not for {commit}",
             record.commit
         )));
     }
-    Ok(Verified { commit, record })
+    Ok(Verified {
+        commit,
+        record,
+        sums,
+    })
 }
 
 /// The bytes of one asset of the public release `tag`, checked against the record's size and digest.

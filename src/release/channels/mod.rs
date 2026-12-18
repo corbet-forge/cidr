@@ -92,6 +92,12 @@ pub fn generate(
 
 /// The record of the public release `tag`, read back and checked against the release's own `SHA256SUMS`.
 pub fn read_record(forge: &Forge, tag: &str) -> Result<Record> {
+    read_release(forge, tag).map(|(record, _)| record)
+}
+
+/// The record of the public release `tag` and the bytes of the `SHA256SUMS` it was checked against: the sums are what the
+/// commit status `release-sums/<tag>` binds ([`crate::release::binding`]).
+pub fn read_release(forge: &Forge, tag: &str) -> Result<(Record, Vec<u8>)> {
     let release = forge
         .release(tag)?
         .ok_or_else(|| refused(format!("release {tag} is not there")))?;
@@ -106,8 +112,10 @@ pub fn read_record(forge: &Forge, tag: &str) -> Result<Record> {
             .ok_or_else(|| refused(format!("release {tag} holds no {name}")))?;
         forge.download(file)
     };
-    let record = Record::parse(&get(RECORD)?)?;
-    let sums = String::from_utf8(get(SUMS)?)
+    let record_bytes = get(RECORD)?;
+    let record = Record::parse(&record_bytes)?;
+    let sums_bytes = get(SUMS)?;
+    let sums = String::from_utf8(sums_bytes.clone())
         .map_err(|_| refused(format!("{SUMS} of {tag} is not text")))?;
     let own = sums
         .lines()
@@ -116,7 +124,7 @@ pub fn read_record(forge: &Forge, tag: &str) -> Result<Record> {
         .ok_or_else(|| refused(format!("{SUMS} of {tag} does not cover {RECORD}")))?
         .0
         .to_owned();
-    let held = crate::worker::pack::sha256_hex(&get(RECORD)?);
+    let held = crate::worker::pack::sha256_hex(&record_bytes);
     if own != held {
         return Err(refused(format!(
             "{RECORD} of {tag} is not the file {SUMS} covers"
@@ -160,7 +168,7 @@ pub fn read_record(forge: &Forge, tag: &str) -> Result<Record> {
             record.tag
         )));
     }
-    Ok(record)
+    Ok((record, sums_bytes))
 }
 
 /// Whether `existing` is a file this generator wrote for `repository`.

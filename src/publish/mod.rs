@@ -7,6 +7,9 @@
 //!
 //! 1. [`gates`]: the tag's signature, the commit on `main`, its CI, the release record against `SHA256SUMS` and every asset's
 //!    digest: before any publication credential is read.
+//!    A list of commit statuses that may be cut short is never judged. When the plan holds a channel whose bytes are the
+//!    release's own assets ([`BINARY_CHANNELS`]), the commit status `release-sums/<tag>` must also agree with the
+//!    `SHA256SUMS` fetched ([`crate::release::binding::check`]).
 //! 2. The plan: what the table asks for ([`crate::decl::BinaryDecl::channels`]) and what the [`permit`] allows; a disagreement
 //!    refuses the run by name.
 //! 3. Every destination ([`dest`]) concurrently, each under the rules of [`engine`]: identity instead of "exists", pacing per
@@ -21,6 +24,7 @@ pub mod permit;
 pub mod secret;
 
 use crate::decl::{self, BinaryDecl};
+use crate::release::binding;
 use crate::release::channels::{generate, missing_platforms, Manager};
 use crate::release::forge::Forge;
 use crate::release::record::Record;
@@ -34,6 +38,12 @@ use secret::{Credentials, FORGE_WRITE};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The channels whose bytes are the release's own assets (a Homebrew formula and a Scoop manifest name their digests, the
+/// Debian registry takes the file): they require the commit status `release-sums/<tag>` to agree with the `SHA256SUMS`
+/// fetched ([`crate::release::binding::check`]). The package channels (crates, npm, PyPI, the AUR) take their bytes from
+/// the build unit's spool instead.
+pub const BINARY_CHANNELS: [&str; 3] = ["homebrew", "scoop", "deb"];
 
 /// The Unix second now.
 pub fn unix_now() -> u64 {
@@ -476,6 +486,24 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
         })?
         .clone();
     let channels = permit::effective(&entry, &config.channels)?;
+    // The channels whose bytes are assets of the release, which any job of the repository can write, take them only when the
+    // status of the release's own tag binds exactly the SHA256SUMS fetched: before any credential of theirs is read.
+    if channels
+        .iter()
+        .any(|channel| BINARY_CHANNELS.contains(&channel.as_str()))
+    {
+        binding::check(
+            forge.api.as_ref(),
+            &forge.repo,
+            &verified.commit,
+            &record.tag,
+            &verified.sums,
+        )?;
+        eprintln!(
+            "cidr release publish: gate binding: {} agrees with the SHA256SUMS fetched",
+            binding::context(&record.tag)?
+        );
+    }
 
     std::fs::create_dir_all(&options.state)?;
     let work = tempfile::Builder::new()

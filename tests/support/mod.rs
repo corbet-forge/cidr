@@ -45,6 +45,8 @@ pub struct State {
     pub branches: BTreeMap<String, String>,
     /// context -> (state, description), newest first
     pub statuses: BTreeMap<String, Vec<(String, String)>>,
+    /// The count the forge claims for a statuses listing (`X-Total-Count`); none sends no header.
+    pub status_total: Option<u64>,
     /// The commit of every status that was set, in order, with its context.
     pub status_writes: Vec<(String, String)>,
     pub next: u64,
@@ -162,8 +164,16 @@ fn decode(s: &str) -> String {
 }
 
 fn respond(stream: &mut TcpStream, status: u16, body: &[u8]) {
+    respond_with(stream, status, &[], body)
+}
+
+fn respond_with(stream: &mut TcpStream, status: u16, headers: &[(&str, String)], body: &[u8]) {
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let head = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -423,7 +433,15 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
                 .find_map(|p| p.strip_prefix("page="))
                 .unwrap_or("1");
             let body = if page == "1" { json!(all) } else { json!([]) };
-            respond(&mut stream, 200, body.to_string().as_bytes())
+            match s.status_total {
+                Some(total) => respond_with(
+                    &mut stream,
+                    200,
+                    &[("X-Total-Count", total.to_string())],
+                    body.to_string().as_bytes(),
+                ),
+                None => respond(&mut stream, 200, body.to_string().as_bytes()),
+            }
         }
         ("POST", ["statuses", sha]) => {
             let context = json_body["context"].as_str().unwrap().to_owned();
