@@ -233,7 +233,7 @@ impl PackageSpool {
 }
 
 #[cfg(unix)]
-mod sys {
+pub(crate) mod sys {
     use super::{refused, SpoolConfig};
     use crate::Result;
     use std::fs;
@@ -396,7 +396,7 @@ mod sys {
 }
 
 #[cfg(not(unix))]
-mod sys {
+pub(crate) mod sys {
     use super::{refused, SpoolConfig};
     use crate::Result;
     use std::path::Path;

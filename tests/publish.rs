@@ -1418,3 +1418,197 @@ fn a_private_repository_is_read_with_the_units_credential_and_the_anonymous_buil
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+impl Rig {
+    /// The fetch unit's command: `release source`, with the read credential as a file of its credentials directory.
+    fn fetch_command(&self, source: &std::path::Path, out: &std::path::Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cidr"));
+        command
+            .args(["release", "source", "--forge", &self.fake.base()])
+            .args(["--repo", "o/r", "--tag", TAG, "--commit", &self.sha])
+            .args(["--signer", "signer", "--ci-wait", "0", "--source-url"])
+            .arg(format!("file://{}", source.display()))
+            .arg("--out")
+            .arg(out)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        command
+    }
+
+    fn with_read_credential(&self, command: &mut Command) {
+        std::fs::write(
+            self.creds().join("forge-read"),
+            format!("{}\n", support::READ),
+        )
+        .unwrap();
+        command.env("CREDENTIALS_DIRECTORY", self.creds());
+    }
+
+    /// The build unit's command over the fetch unit's directory: no forge address, no signer.
+    fn build_from_source(&self, fetched: &std::path::Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cidr"));
+        command
+            .args(["release", "spool", "--repo", "o/r", "--tag", TAG])
+            .args(["--commit", &self.sha, "--source"])
+            .arg(fetched.canonicalize().unwrap())
+            .args(["--fetch-owner", &me().to_string()])
+            .args(
+                trusted_above(fetched)
+                    .iter()
+                    .map(|a| a.replace("--from-trust-above", "--source-trust-above")),
+            )
+            .arg("--out")
+            .arg(self.spool())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        command
+    }
+}
+
+#[test]
+fn a_private_repository_is_fetched_with_the_read_credential_and_built_by_a_unit_with_none() {
+    let (source, sha) = source_repository(SOURCE_TABLE, BUILD_SH);
+    let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &sha);
+    rig.fake.with(|s| s.private = true);
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    let fetched = rig.dir.path().join("fetched");
+
+    // Without a credential the forge answers 404: a failure by name, nothing written.
+    let out = rig.fetch_command(source.path(), &fetched).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is not found on the forge") && stderr.contains("private repository"),
+        "{stderr}"
+    );
+    assert!(!fetched.exists());
+
+    // With the read credential: the bundle, then the manifest, in modes only its account can change.
+    let mut command = rig.fetch_command(source.path(), &fetched);
+    rig.with_read_credential(&mut command);
+    let out = command.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest = std::fs::read_to_string(fetched.join("source.json")).unwrap();
+    assert!(
+        manifest.contains(&sha)
+            && manifest.contains("\"tag\": \"v1.2.0\"")
+            && manifest.contains("\"tree\""),
+        "{manifest}"
+    );
+    for (path, bits) in [
+        (fetched.clone(), 0o755),
+        (fetched.join("source.json"), 0o644),
+        (fetched.join("source.bundle"), 0o644),
+    ] {
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            bits,
+            "{}",
+            path.display()
+        );
+    }
+    // The credential is nowhere in what it wrote.
+    for file in ["source.json", "source.bundle"] {
+        let bytes = std::fs::read(fetched.join(file)).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(support::READ));
+    }
+
+    // The build unit holds nothing and asks the forge nothing: the repository may be gone for it.
+    rig.fake.with(|s| s.repo_gone = true);
+    let out = rig.build_from_source(&fetched).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("thing-1.2.0.crate\t{}", sha256(&rig.krate))
+    );
+    // And the publication unit publishes from that spool, reading the private repository with its own credential.
+    rig.fake.with(|s| s.repo_gone = false);
+    let published = rig.ok(&[]);
+    assert!(
+        line_of(&published, "crates:thing").contains("\tcomplete\tpublished"),
+        "{published}"
+    );
+}
+
+#[test]
+fn the_build_unit_refuses_a_source_directory_that_was_changed_or_is_for_another_release() {
+    let (source, sha) = source_repository(SOURCE_TABLE, BUILD_SH);
+    let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &sha);
+    let fetched = rig.dir.path().join("fetched");
+    let mut command = rig.fetch_command(source.path(), &fetched);
+    rig.with_read_credential(&mut command);
+    assert!(command.output().unwrap().status.success());
+    let good = std::fs::read_to_string(fetched.join("source.json")).unwrap();
+    let json = |text: &str| std::fs::write(fetched.join("source.json"), text).unwrap();
+    let bundle = std::fs::read(fetched.join("source.bundle")).unwrap();
+    let attempt = |message: &str| {
+        std::fs::remove_dir_all(rig.spool()).ok();
+        let out = rig.build_from_source(&fetched).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{message}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(message), "{message}: {error}");
+        assert!(!rig.spool().join("packages.json").exists(), "{message}");
+    };
+    // Another tag, another commit, another tree, other bytes of the bundle.
+    json(&good.replace("v1.2.0", "v9.9.9"));
+    attempt("it was fetched for the tag");
+    json(&good.replacen(&sha, &"e".repeat(40), 1));
+    attempt("it was fetched at");
+    let tree = good
+        .lines()
+        .find(|l| l.contains("\"tree\""))
+        .unwrap()
+        .split('"')
+        .nth(3)
+        .unwrap()
+        .to_owned();
+    json(&good.replace(&tree, &"d".repeat(40)));
+    attempt("the tree of");
+    json(&good);
+    let mut changed = bundle.clone();
+    changed.push(0);
+    std::fs::write(fetched.join("source.bundle"), &changed).unwrap();
+    attempt("changed after the manifest was written");
+    // A file that others can write, a symlink in place of the bundle.
+    std::fs::write(fetched.join("source.bundle"), &bundle).unwrap();
+    std::fs::set_permissions(
+        fetched.join("source.bundle"),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    attempt("writable by group or others");
+    std::fs::remove_file(fetched.join("source.bundle")).unwrap();
+    std::fs::write(rig.dir.path().join("real.bundle"), &bundle).unwrap();
+    std::os::unix::fs::symlink(
+        rig.dir.path().join("real.bundle"),
+        fetched.join("source.bundle"),
+    )
+    .unwrap();
+    attempt("is a symlink");
+    // The forge flags and the source cannot be mixed: the unit has one source of truth.
+    let out = Command::new(env!("CARGO_BIN_EXE_cidr"))
+        .args([
+            "release",
+            "spool",
+            "--repo",
+            "o/r",
+            "--tag",
+            TAG,
+            "--forge",
+            "https://f.example",
+        ])
+        .args(["--source", "/x", "--fetch-owner", "0", "--out", "/y"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

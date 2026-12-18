@@ -21,11 +21,13 @@
 pub mod build;
 pub mod dest;
 pub mod engine;
+pub mod fetch;
 pub mod gates;
 pub mod journal;
 pub mod ledger;
 pub mod permit;
 pub mod secret;
+pub mod source;
 pub mod spool;
 
 use crate::decl::{self, BinaryDecl};

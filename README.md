@@ -576,12 +576,28 @@ is refused before the key leaves its file.
 
 ### A repository or tag the forge does not find
 
-The forge answers 404 for a repository that does not exist and, to anybody who cannot read it, for a private one. Both units treat
-"not found" for the named repository or tag as a failure with its reason (exit 1, the message names the repository or the tag and
-says it may be a private repository the credential cannot read), never a quiet skip. The publication unit reads every forge
-endpoint with its `forge-write` credential, so a private repository releases like any other. The build unit reads anonymously
-(it holds no credential by design), so it fails by name on a private repository; giving it a read credential is a decision of the
-unit's owner (it runs the repository's own code, which could read the same file).
+The forge answers 404 for a repository that does not exist and, to anybody who cannot read it, for a private one. Every unit
+treats "not found" for the named repository or tag as a failure with its reason (exit 1, the message names the repository or the
+tag and says it may be a private repository the credential cannot read), never a quiet skip. The publication unit reads every
+forge endpoint with its `forge-write` credential, so a private repository releases like any other.
+
+### Three units: what each holds and never does
+
+| Unit | Command | Holds | Never |
+| --- | --- | --- | --- |
+| fetch | `cidr release source` | a read-only forge credential, the file `forge-read` of its credentials directory (none for a public repository) | runs the repository's code |
+| build | `cidr release spool` | nothing: it refuses to start while a secret is in its environment | holds a credential; it is the one that runs the repository's code |
+| publish | `cidr release publish` | the registries' keys and `forge-write` | runs the repository's code |
+
+For a public repository the build unit fetches anonymously itself (the second and third units are enough). For a private one the
+fetch unit makes the gates that need the forge (the repository and the tag exist, the tag's signature, the commit on the branch,
+CI green on a complete list of statuses, the public release and its record), fetches exactly the gated commit with `git` (the
+credential goes to that one process as an HTTP header, never into an argument or a file) and writes `source.bundle` (a git bundle of
+that commit) and then `source.json` (repository, program, version, tag, commit, tree, the bundle's digest) into an empty directory
+that only its account can write. The build unit reads it with `--source DIR --fetch-owner ACCOUNT`, with the same ownership,
+mode, symlink and link checks as the package spool, compares the bundle's digest, lets git unpack it (every object is checked
+against its id), requires the commit on `refs/heads/source` and its tree to be the manifest's, and builds; it asks the forge
+nothing, and `--forge`, `--signer` and `--source-url` are refused beside `--source`.
 
 The build unit's credential-lessness is judged by the names of its environment variables only (`require_tokenless`), so the unit's
 sandbox must keep credential files away from it (no `LoadCredential=`, no readable key in its home). `--source-url` is for tests and

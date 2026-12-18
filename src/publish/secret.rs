@@ -30,6 +30,8 @@ pub struct Credentials {
 
 /// The names of the credential files, one per channel (the unit's `LoadCredential=` names).
 pub const FORGE_WRITE: &str = "forge-write";
+/// The fetch unit's read-only forge credential (none for a public repository).
+pub const FORGE_READ: &str = "forge-read";
 pub const CRATES_IO: &str = "crates-io";
 pub const NPM: &str = "npm";
 pub const PYPI: &str = "pypi";

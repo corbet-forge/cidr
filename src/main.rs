@@ -133,6 +133,10 @@ enum ReleaseCommands {
     /// the tagged commit, run the program's own build and write the program's declared package files (crates, npm, pypi,
     /// aur) into a spool directory that `release publish --from` reads.
     Spool(Box<SpoolArgs>),
+    /// The command of the fetch unit, for a private repository: with a read-only forge credential (the file `forge-read`; none
+    /// for a public repository) and no repository code, check the gates that need the forge, fetch the gated commit and write
+    /// it with a manifest into a directory that `release spool --source` reads.
+    Source(Box<FetchArgs>),
     /// Put files into the draft of the commit: added, replaced when other bytes are held, or left alone when identical.
     Put {
         #[arg(required = true)]
@@ -163,6 +167,53 @@ enum ReleaseCommands {
 
 #[derive(clap::Args)]
 struct SpoolArgs {
+    /// The forge's address (https). Not with `--source`: the fetch unit made the gates.
+    #[arg(long, required_unless_present = "source", conflicts_with = "source")]
+    forge: Option<String>,
+    /// The repository, `owner/name`.
+    #[arg(long)]
+    repo: String,
+    /// The release tag (an annotated, signed tag).
+    #[arg(long)]
+    tag: String,
+    /// The commit the unit was started for; the tag must name it.
+    #[arg(long)]
+    commit: Option<String>,
+    /// The user whose key must have signed the tag (or the commit). Not with `--source`.
+    #[arg(long, required_unless_present = "source", conflicts_with = "source")]
+    signer: Option<String>,
+    /// What the signature gate judges: the `tag` or the `commit`.
+    #[arg(long, default_value = "tag")]
+    signature: String,
+    #[arg(long, default_value = "main")]
+    branch: String,
+    /// Where `git` fetches the source from (default: the forge's address of the repository). Not with `--source`.
+    #[arg(long, conflicts_with = "source")]
+    source_url: Option<String>,
+    /// The fetch unit's directory (`cidr release fetch --out`): a private repository's source and the facts of its release,
+    /// read like the package spool (owned by root or `--fetch-owner`, no symlink, nothing writable by others). The forge is not
+    /// asked at all and this unit holds no credential.
+    #[arg(long, requires = "fetch_owner")]
+    source: Option<PathBuf>,
+    /// The fetch unit's account (a name or a numeric uid).
+    #[arg(long, requires = "source")]
+    fetch_owner: Option<String>,
+    /// Further uids accepted as owners of the directories ABOVE the source directory (a user namespace or a container).
+    #[arg(long = "source-trust-above", requires = "source")]
+    source_trust_above: Vec<u32>,
+    /// The spool directory to write: it must not exist or be empty.
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 5400)]
+    ci_wait: u64,
+    #[arg(long, default_value_t = 60)]
+    ci_poll: u64,
+    #[arg(long, default_value = "ci.yml")]
+    ci_workflow: String,
+}
+
+#[derive(clap::Args)]
+struct FetchArgs {
     /// The forge's address (https).
     #[arg(long)]
     forge: String,
@@ -183,10 +234,10 @@ struct SpoolArgs {
     signature: String,
     #[arg(long, default_value = "main")]
     branch: String,
-    /// Where `git` fetches the source from (default: the forge's address of the repository).
+    /// Where `git` fetches from (default: the forge's address of the repository). For tests and mirrors.
     #[arg(long)]
     source_url: Option<String>,
-    /// The spool directory to write: it must not exist or be empty.
+    /// The directory to write (`source.bundle`, then `source.json`): it must not exist or be empty.
     #[arg(long)]
     out: PathBuf,
     #[arg(long, default_value_t = 5400)]
@@ -197,28 +248,42 @@ struct SpoolArgs {
     ci_workflow: String,
 }
 
-fn build_spool(args: SpoolArgs) -> cidr::Result<std::process::ExitCode> {
-    use cidr::publish::{build, gates::Signature};
+fn signature_arg(text: &str) -> cidr::Result<cidr::publish::gates::Signature> {
+    use cidr::publish::gates::Signature;
+    match text {
+        "tag" => Ok(Signature::Tag),
+        "commit" => Ok(Signature::Commit),
+        other => Err(cidr::Error::Refused(format!(
+            "--signature is tag or commit, not {other:?}"
+        ))),
+    }
+}
+
+fn http_client() -> std::sync::Arc<dyn cidf::http::Http> {
+    std::sync::Arc::new(cidf::http::Retry::new(
+        cidf::http::Client::with(cidf::http::Settings {
+            user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
+            timeout: std::time::Duration::from_secs(3_600),
+            limit: u64::MAX,
+            ..cidf::http::Settings::default()
+        }),
+        std::time::Duration::from_secs(20),
+    ))
+}
+
+/// The command of the fetch unit: the gates that need the forge, with its read credential if it has one, and the gated commit.
+fn fetch_source(args: FetchArgs) -> cidr::Result<std::process::ExitCode> {
+    use cidr::publish::{fetch, secret::Credentials};
     use std::time::Duration;
-    let refused = |m: String| cidr::Error::Refused(m);
     let repo = cidf::RepoId::parse(&args.repo)
-        .map_err(|_| refused(format!("{:?} is not owner/name", args.repo)))?;
-    let signature = match args.signature.as_str() {
-        "tag" => Signature::Tag,
-        "commit" => Signature::Commit,
-        other => {
-            return Err(refused(format!(
-                "--signature is tag or commit, not {other:?}"
-            )))
-        }
-    };
-    let options = build::Options {
+        .map_err(|_| cidr::Error::Refused(format!("{:?} is not owner/name", args.repo)))?;
+    let options = fetch::Options {
         forge: args.forge.clone(),
         repo,
         tag: args.tag.clone(),
         commit: args.commit.clone(),
         signer: args.signer.clone(),
-        signature,
+        signature: signature_arg(&args.signature)?,
         branch: args.branch.clone(),
         ci_wait: Duration::from_secs(args.ci_wait),
         ci_poll: Duration::from_secs(args.ci_poll),
@@ -226,16 +291,42 @@ fn build_spool(args: SpoolArgs) -> cidr::Result<std::process::ExitCode> {
         source_url: args.source_url.clone(),
         out: args.out.clone(),
     };
-    let http = std::sync::Arc::new(cidf::http::Retry::new(
-        cidf::http::Client::with(cidf::http::Settings {
-            user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
-            timeout: Duration::from_secs(3_600),
-            limit: u64::MAX,
-            ..cidf::http::Settings::default()
+    // A public repository needs no credential: with no credentials directory the unit reads anonymously.
+    let creds = Credentials::from_env().ok();
+    let manifest = fetch::run(&options, creds.as_ref(), http_client())?;
+    println!("{}\t{}", manifest.commit, manifest.tree);
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn build_spool(args: SpoolArgs) -> cidr::Result<std::process::ExitCode> {
+    use cidr::publish::build;
+    use std::time::Duration;
+    let repo = cidf::RepoId::parse(&args.repo)
+        .map_err(|_| cidr::Error::Refused(format!("{:?} is not owner/name", args.repo)))?;
+    let source = match (&args.source, &args.fetch_owner) {
+        (Some(dir), Some(owner)) => Some(cidr::publish::spool::SpoolConfig {
+            dir: dir.clone(),
+            owner: cidr::publish::spool::resolve_owner(owner)?,
+            ancestors_also_owned_by: args.source_trust_above.clone(),
         }),
-        Duration::from_secs(20),
-    ));
-    let built = build::run(&options, http)?;
+        _ => None,
+    };
+    let options = build::Options {
+        forge: args.forge.clone().unwrap_or_default(),
+        repo,
+        tag: args.tag.clone(),
+        commit: args.commit.clone(),
+        signer: args.signer.clone().unwrap_or_default(),
+        signature: signature_arg(&args.signature)?,
+        branch: args.branch.clone(),
+        ci_wait: Duration::from_secs(args.ci_wait),
+        ci_poll: Duration::from_secs(args.ci_poll),
+        ci_workflow: args.ci_workflow.clone(),
+        source_url: args.source_url.clone(),
+        source,
+        out: args.out.clone(),
+    };
+    let built = build::run(&options, http_client())?;
     for (file, digest) in &built.files {
         println!("{file}\t{digest}");
     }
@@ -507,6 +598,7 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
         ),
         C::Publish(args) => publish_release(*args),
         C::Spool(args) => build_spool(*args),
+        C::Source(args) => fetch_source(*args),
         C::Tap {
             manager,
             which,
