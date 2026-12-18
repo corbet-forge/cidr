@@ -592,7 +592,7 @@ forge endpoint with its `forge-write` credential, so a private repository releas
 For a public repository the build unit fetches anonymously itself (the second and third units are enough). For a private one the
 fetch unit makes the gates that need the forge (the repository and the tag exist, the tag's signature, the commit on the branch,
 CI green on a complete list of statuses, the public release and its record), fetches exactly the gated commit with `git` (the
-credential goes to that one process as an HTTP header, never into an argument or a file) and writes `source.bundle` (a git bundle of
+credential goes to that one process as an HTTP header scoped to the fetch address with redirects off, never into an argument or a file; the header path is covered by a unit test of the environment only, the end-to-end test fetches from a file path and sends none) and writes `source.bundle` (a git bundle of
 that commit) and then `source.json` (repository, program, version, tag, commit, tree, the bundle's digest) into an empty directory
 that only its account can write. The build unit reads it with `--source DIR --fetch-owner ACCOUNT`, with the same ownership,
 mode, symlink and link checks as the package spool, compares the bundle's digest, lets git unpack it (every object is checked

@@ -59,13 +59,23 @@ pub fn auth_header(token: &str) -> String {
     )
 }
 
-/// The environment of the one `git fetch` that needs the credential: the header through git's own configuration variables.
-fn header_env(token: Option<&str>) -> Vec<(String, String)> {
+/// The environment of the one `git fetch` that needs the credential: the header through git's own configuration variables,
+/// scoped to the fetch URL alone (`http.<url>.extraHeader`) and with redirects off (`http.followRedirects=false`), so that the
+/// token goes to that address and to no other, not even to the target of a redirect on the same host over plain http.
+fn header_env(token: Option<&str>, url: &str) -> Vec<(String, String)> {
     match token {
         Some(token) => vec![
-            ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
-            ("GIT_CONFIG_KEY_0".to_owned(), "http.extraHeader".to_owned()),
+            ("GIT_CONFIG_COUNT".to_owned(), "2".to_owned()),
+            (
+                "GIT_CONFIG_KEY_0".to_owned(),
+                format!("http.{url}.extraHeader"),
+            ),
             ("GIT_CONFIG_VALUE_0".to_owned(), auth_header(token)),
+            (
+                "GIT_CONFIG_KEY_1".to_owned(),
+                "http.followRedirects".to_owned(),
+            ),
+            ("GIT_CONFIG_VALUE_1".to_owned(), "false".to_owned()),
         ],
         None => Vec::new(),
     }
@@ -132,7 +142,7 @@ pub fn run(
     let url = options.source_url.as_deref().unwrap_or(&default_url);
     // The credential only to a forge address over https: never to a path, never in clear.
     let header = if url.starts_with("https://") {
-        header_env(token.as_ref().map(|t| t.expose()))
+        header_env(token.as_ref().map(|t| t.expose()), url)
     } else {
         Vec::new()
     };
@@ -217,16 +227,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_credential_goes_to_git_as_one_header_and_to_nothing_else() {
-        let env = header_env(Some("tok"));
-        assert_eq!(env.len(), 3);
-        assert!(env
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_VALUE_0" && v.starts_with("Authorization: Basic ")));
+    fn the_credential_goes_to_git_as_one_header_for_one_address_with_no_redirect() {
+        let url = "https://forge.example/o/r.git";
+        let env = header_env(Some("tok"), url);
+        let get = |name: &str| {
+            env.iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_default()
+        };
+        assert_eq!(get("GIT_CONFIG_COUNT"), "2");
+        assert_eq!(
+            get("GIT_CONFIG_KEY_0"),
+            "http.https://forge.example/o/r.git.extraHeader"
+        );
+        assert!(get("GIT_CONFIG_VALUE_0").starts_with("Authorization: Basic "));
+        assert_eq!(get("GIT_CONFIG_KEY_1"), "http.followRedirects");
+        assert_eq!(get("GIT_CONFIG_VALUE_1"), "false");
         assert!(
             !auth_header("tok").contains("tok"),
             "it is encoded, not plain"
         );
-        assert!(header_env(None).is_empty());
+        assert!(env
+            .iter()
+            .all(|(_, v)| !v.contains("tok") || v.starts_with("Authorization")));
+        assert!(header_env(None, url).is_empty());
     }
 }
