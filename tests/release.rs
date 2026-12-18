@@ -660,7 +660,7 @@ kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
 artifacts = { linux-x86_64 = "prog" }
-build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt\""]
+build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog\""]
 "#;
     let repo = repo("0.1.1", program);
     let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
@@ -1822,4 +1822,28 @@ fn a_record_that_points_at_another_forge_never_reaches_the_tap() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(repo.fake.with(|s| s.tap_files.is_empty()));
+}
+
+#[test]
+fn a_build_that_forgets_the_asset_of_a_platform_no_leg_produces_is_refused_before_the_forge() {
+    // Linux has no leg: its asset can only come from the build. The macOS asset may come from its leg.
+    let forgetful = PATCH_PROGRAM.replace("prog-linux-x86_64\\\"", "prog-linux-elsewhere\\\"");
+    assert_ne!(forgetful, PATCH_PROGRAM);
+    let repo = repo("0.1.1", &forgetful);
+    let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
+    assert!(
+        error.contains("prog-linux-x86_64") && error.contains("no leg produces that platform"),
+        "{error}"
+    );
+    assert_eq!(repo.fake.count("GET") + repo.fake.count("POST"), 0);
+    // A minor release whose build leaves no macOS asset is fine: the leg may bring it.
+    let minor = MINOR_PROGRAM.replace(
+        " && printf 'macbin' > \\\"$CIDR_RELEASE_DIR/prog-macos-arm64\\\"",
+        "",
+    );
+    assert_ne!(minor, MINOR_PROGRAM);
+    let repo = self::repo("0.2.0", &minor);
+    repo.build();
+    // The check is repeated by upload: a directory edited after the build is not what the build recorded anyway.
+    repo.upload();
 }

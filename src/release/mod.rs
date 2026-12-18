@@ -84,7 +84,7 @@ pub struct Plan {
     pub legs: Vec<&'static str>,
 }
 
-fn os_of(platform: &str) -> &str {
+pub(crate) fn os_of(platform: &str) -> &str {
     platform.split('-').next().unwrap_or("")
 }
 

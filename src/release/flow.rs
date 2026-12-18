@@ -432,6 +432,24 @@ fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
         .collect())
 }
 
+/// The platforms of the plan are resolved before anything is built (`Job::load`); what the build must leave is every asset
+/// of a platform that no leg produces: an OS with a leg gets its asset from the leg (or the build), the others only from
+/// the build, so a build that forgets one is refused here, before anything reaches the forge.
+fn require_built_assets(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+    for platform in &job.plan.platforms {
+        if job.config.legs.contains_key(super::os_of(platform)) {
+            continue;
+        }
+        let name = artifact_of(job, platform)?;
+        if !files.contains_key(&name) {
+            return Err(refused(format!(
+                "the build left no {name}, the asset of the {platform} platform of this release, and no leg produces that platform"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `cidr release build --out DIR`: the program's build command, with no forge and no token. The files it leaves are
 /// `DIR/files`, their sums `DIR/files.sums`, what they were built from `DIR/build.json`; `upload` is the step that
 /// takes them to the forge.
@@ -452,6 +470,7 @@ pub fn build(repo: &Path, program: Option<&str>, out: &Path) -> Result<ExitCode>
         return Ok(ExitCode::from(1));
     }
     let files = collect(&files_dir)?;
+    require_built_assets(&job, &files)?;
     fs::write(out.join("files.sums"), sums_text(&snapshot(&files_dir)?))?;
     write_json(
         &out.join("build.json"),
@@ -498,7 +517,9 @@ fn checked_build(job: &Job, from: &Path) -> Result<BTreeMap<String, PathBuf>> {
             files_dir.display()
         )));
     }
-    collect(&files_dir)
+    let files = collect(&files_dir)?;
+    require_built_assets(job, &files)?;
+    Ok(files)
 }
 
 /// `cidr release upload --from DIR`: preflight, then the draft with every file of a build, size-checked and resumable.
