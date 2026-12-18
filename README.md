@@ -481,6 +481,11 @@ because a release asset is a file any workflow run of the repository can replace
 A package channel in the plan with no `--from` refuses the run before any credential is read; a binary channel with no or a
 conflicting `release-sums/<tag>` status does the same.
 
+The release page itself is written by `cidr release promote` with the job token, and the status `release-sums/<tag>` is written
+once beside it: it is tamper-evident, not tamper-proof (the same token writes both, and a forge cannot delete a status, so a later
+replacement can only add a conflicting one, which every reader refuses). Only the destination of the `aur` channel is pinned in
+addition: the push goes to the host whose key the unit's `--aur-known-hosts` file holds.
+
 ```sh
 cidr release publish --forge https://forge.example --repo owner/name --tag v1.2.0 --commit <40 hex> \
   --signer <user> --permit /etc/release/permit.toml --state /var/lib/release-publish \
@@ -568,6 +573,25 @@ machine, which is what the tests use; the AUR's push address may be `ssh://`), a
 credential is read. The AUR push over ssh needs `--aur-known-hosts FILE`, the AUR's host keys as data of the unit: the host is
 checked strictly against that file (no `accept-new`, no other known_hosts file, no ssh configuration), and a push without the file
 is refused before the key leaves its file.
+
+### What is not proven yet
+
+Every destination was exercised against fakes only (and, for the AUR's host-key check, a real `sshd` on the loopback); the unit is
+not deployed. Each of these must be seen once against the real service by a person before it is: crates.io (the upload body
+made from the `.crate`'s `Cargo.toml`, features with `dep:`, the index's `cksum` and how soon it serves a version), npm (the
+version document with the tarball, scoped names, an account that wants a one-time password, `dist.integrity`), PyPI (the legacy
+form post for wheels and sdists, `digests.sha256`, the 429 delay), the AUR (the ssh push on `master`, the RPC `info` answer), the
+tap (the generated formula under `brew audit`, the branch rules for the unit's token), the forge's Debian registry (the upload
+path and token scheme), and the forge itself (`X-Total-Count` on the statuses listing, the `verification` objects of tags and
+commits, `head_sha` on the runs listing, immutable generic package files).
+
+### JSR
+
+JSR is `unsupported`: nothing is published to it and no credential is read. When its step is built it goes through JSR's own HTTP
+interface with the token read from the file `jsr` of the credentials directory (never the `deno` or `jsr` CLI, never OIDC), the
+bytes from the spool like every package channel, and the same rules (gates first, the destination read before the credential,
+identity by the version's per-file checksums, a first publish is the owner's). Its endpoints are not guessed here: a person
+confirms them against the real API when the step is built.
 
 ## Tests and checks
 
