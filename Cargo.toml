@@ -26,7 +26,7 @@ tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 toml = "1.0"
-cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "a56350f280e7e4d561acb81427a92a79907cb888" }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "151eac77ead524329356756409d22040d1d717be" }
 walkdir = "3"
 sha1 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
