@@ -49,9 +49,8 @@ Keys of `kind = "worker"`:
 | `output` | no | `.cloudflare/output/v1` | `build-output` only: the output directory, relative to `dir`. |
 | `output_worker` | no | `default` | `build-output` only: which Worker of the output (`workers/<name>`). |
 
-Unknown keys inside a `worker` program are refused. Programs of the `binary` kind are described
-below and are not built by `cidr worker`; programs of any other
-kind are ignored and reported as
+Unknown keys inside a `worker` program are refused. Programs of the `binary` and `library` kinds are described
+below and are not built by `cidr worker`; programs of any other kind are ignored and reported as
 `skipped: kind <kind> is not built by this version`. Schema must be `1`.
 
 ## Build Output v1: a Worker without wrangler
@@ -655,11 +654,72 @@ commits, `head_sha` on the runs listing, immutable generic package files).
 
 ### JSR
 
-JSR is `unsupported`: nothing is published to it and no credential is read. When its step is built it goes through JSR's own HTTP
+JSR is `unsupported`: nothing is published to it and no credential is read. Its journal entry and its status line say
+"dry run, not published", so a listed channel is never read as delivered. When its step is built it goes through JSR's own HTTP
 interface with the token read from the file `jsr` of the credentials directory (never the `deno` or `jsr` CLI, never OIDC), the
 bytes from the spool like every package channel, and the same rules (gates first, the destination read before the credential,
 identity by the version's per-file checksums, a first publish is the owner's). Its endpoints are not guessed here: a person
 confirms them against the real API when the step is built.
+
+## Library programs: `cidr release` with `kind = "library"`
+
+A `library` program is one release per program, built once, under the tag `v<version>` (or `<name>-v<version>` for a
+product, the same rule as a binary's). There are no platforms and no legs: `cidr release platforms` prints nothing for
+a library, and `cidr release version` prints its version and class as for a binary.
+
+```toml
+schema = 1
+
+[[program]]
+name = "lib"
+kind = "library"
+version = "Cargo.toml"             # Cargo.toml, package.json or pyproject.toml; workspace inheritance is followed
+build = ["ccid", "check", "--repo", ".", "--check", "pack"]   # argv, no shell; leaves the package files in $CIDR_RELEASE_DIR
+channels = ["crates", "npm", "pypi", "jsr", "aur"]
+packages = [
+  { registry = "crates", name = "lib", file = "lib-{version}.crate" },
+  { registry = "npm", name = "@team/lib", file = "team-lib-{version}.tgz" },
+  { registry = "pypi", name = "lib", file = "lib-{version}.tar.gz" },
+  { registry = "aur", name = "lib", file = "PKGBUILD", srcinfo = ".SRCINFO" },
+]
+notes = "CHANGELOG.md"             # optional: the body of the release (default: one generated line)
+# product = true                   # optional: release as <name>-v<version> even alone
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `name`, `kind` | yes | The program; `kind = "library"`. Several library programs (counted with the binaries, since both share the tag space) are products. |
+| `version` | yes | The file the version is read from, as for a binary. |
+| `build` | yes | The build command (argv); it leaves the declared package files in `$CIDR_RELEASE_DIR`, which cidr also exports as `$CCID_RELEASE_DIR`. |
+| `channels` | yes | The registries (`crates`, `npm`, `pypi`, `jsr`, `aur`, `typst` and any other channel the rules allow). |
+| `packages` | yes | The package files, in publish order: registry, name, file with `{version}`, and `srcinfo` for `aur`. |
+
+Refused, with the key named: `platforms`, `supported`, `artifacts`, `legs`, `seal`, `manifests`, `homebrew`, `scoop`, an
+empty `packages`, a channel with no package (except `jsr`, which publishes the repository's files as today, and what
+already goes without one), and a package for a channel not listed. The build must leave exactly the declared package
+files — a missing or an extra file is refused — and the release's assets are those files plus `SHA256SUMS` and
+`release-record.json`. Upload, stage, seal (the marker is still written; a library declares no seal command), promote and
+the `release-sums/<tag>` status work as for a binary.
+
+### The toolchain in the record, and the spool check
+
+A `.crate`'s normalized `Cargo.toml` depends on the cargo version, and the tarballs on npm and the Python build backend,
+so a library's `release-record.json` carries a `toolchain` object: `cargo`, `npm` and `python`, each only when present
+on the machine that built it (`cargo --version`, `npm --version`, `python3 --version`, probed in the build step; when the
+build is wrapped in `ccid runtime-run`, the three are probed through one `runtime-run` as well, so the record names the
+runtime's tools that built the packages), and `ccid` when the build command starts with `ccid` (`ccid source-revision`, else `ccid --version`). A binary record has
+no `toolchain` key and its bytes are unchanged. `cidr release spool` for a library compares the same versions (probed the same way) on its own
+machine with the record's and refuses a difference before building, naming the tool and both versions. It also refuses a
+record whose packages or assets are not exactly the table's, and rebuilt bytes that differ from the record's digests.
+
+### Publish order
+
+`cidr release publish` publishes a library's packages in the order `packages` lists them (dependency order comes from
+the table, e.g. a workspace's crates). A failed package stops the later ones of that program: they are not attempted at
+all, and the journal records each attempt that was made. Already-published packages reuse the checks the channels have
+(the crates index `cksum`, npm's `dist.integrity`): the same bytes are "already there, same bytes". Publication uses only
+the credential files the publish unit reads today (`crates-io`, `npm`, `pypi`, `jsr`, `aur-push`); no new credential is
+introduced.
 
 ## Tests and checks
 

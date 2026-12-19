@@ -34,6 +34,24 @@ pub struct Package {
     pub sha256: String,
 }
 
+/// The toolchain that built a library release (absent in a binary record).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Toolchain {
+    pub cargo: Option<String>,
+    pub npm: Option<String>,
+    pub python: Option<String>,
+    /// `ccid source-revision` (else `--version`) of the build that ran `ccid`, when it starts with it.
+    pub ccid: Option<String>,
+}
+
+impl Toolchain {
+    /// Whether no tool was recorded.
+    pub fn is_empty(&self) -> bool {
+        self.cargo.is_none() && self.npm.is_none() && self.python.is_none() && self.ccid.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub schema: u32,
@@ -48,6 +66,9 @@ pub struct Record {
     pub release_url: String,
     pub assets: Vec<Asset>,
     pub packages: Vec<Package>,
+    /// The toolchain of a library release; a binary record carries none (skipped, so its bytes stay identical).
+    #[serde(default, skip_serializing_if = "Toolchain::is_empty")]
+    pub toolchain: Toolchain,
 }
 
 /// The origin of a forge as a record may carry it: `https://host[:port]` (or the loopback form of the fixtures), made of
@@ -69,7 +90,8 @@ fn strict_origin(base: &str) -> bool {
 pub type Files = BTreeMap<String, (u64, String)>;
 
 /// The record of the release of `config` at `plan`, made of `files` (every file the release holds except the sums and
-/// the record itself). Every platform of the plan must have the asset the program's `artifacts` name.
+/// the record itself). Every platform of the plan must have the asset the program's `artifacts` name. A library's
+/// `packages` are named (in declaration order) and its `toolchain` is carried; a binary's stay as before.
 pub fn build(
     config: &Config,
     plan: &Plan,
@@ -77,6 +99,27 @@ pub fn build(
     forge_base: &str,
     repository: &str,
     files: &Files,
+) -> Result<Record> {
+    build_with_toolchain(
+        config,
+        plan,
+        commit,
+        forge_base,
+        repository,
+        files,
+        Toolchain::default(),
+    )
+}
+
+/// [`build`] with the toolchain the build step recorded (a library), or none (a binary).
+pub fn build_with_toolchain(
+    config: &Config,
+    plan: &Plan,
+    commit: &str,
+    forge_base: &str,
+    repository: &str,
+    files: &Files,
+    toolchain: Toolchain,
 ) -> Result<Record> {
     let version = plan.version.to_string();
     let tag = config.public_tag(&plan.version);
@@ -120,13 +163,39 @@ pub fn build(
         program: config.name.clone(),
         product: config.product.clone(),
         repository: repository.to_owned(),
-        version,
+        version: version.clone(),
         class: plan.class.to_string(),
         commit: commit.to_owned(),
         release_url: format!("{base}/{repository}/releases/tag/{tag}"),
         tag,
         assets,
-        packages: Vec::new(),
+        packages: if config.library {
+            config
+                .packages
+                .iter()
+                .map(|package| {
+                    let file = super::package_file(&package.file, &version);
+                    let sha256 = files
+                        .get(&file)
+                        .map(|(_, sha)| sha.clone())
+                        .ok_or_else(|| {
+                            refused(format!(
+                                "the library package {} ({}) is not among the files of the release: a release holds exactly the declared package files",
+                                package.name, file
+                            ))
+                        })?;
+                    Ok(Package {
+                        registry: package.registry.clone(),
+                        name: package.name.clone(),
+                        file,
+                        sha256,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        },
+        toolchain,
     })
 }
 
@@ -488,6 +557,54 @@ mod tests {
         // The key order is fixed: schema first, packages last.
         assert!(text.starts_with("{\n  \"schema\": 1,\n  \"program\": \"cdct\""));
         assert!(text.contains("\"packages\": []\n}"));
+    }
+
+    #[test]
+    fn a_library_record_names_its_packages_and_toolchain_and_a_binary_stays_byte_identical() {
+        // A binary record has no toolchain key at all: its bytes are what they were.
+        let binary_text = full().to_json().unwrap();
+        assert!(!binary_text.contains("toolchain"), "{binary_text}");
+        assert!(binary_text.contains("\"packages\": []\n}"));
+        // A library record names its packages in order and its toolchain after them.
+        let text = "name = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nchannels = [\"crates\", \"npm\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"npm\", name = \"lib\", file = \"lib-{version}.tgz\" }]\n";
+        let programs = crate::decl::parse(&format!("schema = 1\n[[program]]\n{text}")).unwrap();
+        let config = programs.programs[0].binary.clone().unwrap();
+        let plan = config.plan(Version::parse("1.2.0").unwrap(), None).unwrap();
+        assert!(plan.platforms.is_empty() && plan.legs.is_empty());
+        let record = build_with_toolchain(
+            &config,
+            &plan,
+            SHA,
+            "https://forge.example",
+            "team/lib",
+            &files(&["lib-1.2.0.crate", "lib-1.2.0.tgz"]),
+            Toolchain {
+                cargo: Some("cargo 1.0".into()),
+                npm: None,
+                python: Some("Python 3.14".into()),
+                ccid: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(record.packages.len(), 2);
+        assert_eq!(record.packages[0].file, "lib-1.2.0.crate");
+        assert_eq!(record.toolchain.cargo.as_deref(), Some("cargo 1.0"));
+        let json = record.to_json().unwrap();
+        assert!(json.contains("\"toolchain\""), "{json}");
+        assert!(json.contains("\"cargo\": \"cargo 1.0\""), "{json}");
+        assert_eq!(Record::parse(json.as_bytes()).unwrap(), record);
+        // A missing package file refuses the record.
+        let error = build_with_toolchain(
+            &config,
+            &plan,
+            SHA,
+            "https://forge.example",
+            "team/lib",
+            &files(&["lib-1.2.0.crate"]),
+            Toolchain::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("lib-1.2.0.tgz"), "{error}");
     }
 
     #[test]

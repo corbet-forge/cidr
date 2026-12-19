@@ -153,6 +153,7 @@ mod tests {
             release_url: "https://forge.example/team/cdct/releases/tag/v1.2.0".into(),
             assets,
             packages: Vec::new(),
+            toolchain: Default::default(),
         }
     }
 

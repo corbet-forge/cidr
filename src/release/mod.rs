@@ -60,6 +60,9 @@ pub const CHANNELS: [&str; 9] = [
 
 /// The name of the machine-readable record of a release, written by `promote` into the release.
 pub const RECORD: &str = "release-record.json";
+/// The draft-only file a library build leaves beside its packages: the toolchain that built them. `promote` reads it
+/// into the record and deletes it from the draft before the sums, like a scratch file; it is never an asset.
+pub const TOOLCHAIN_FILE: &str = "toolchain.json";
 
 /// The asset a platform's template names for `version`.
 pub fn artifact_name(template: &str, version: &str) -> String {
@@ -115,6 +118,8 @@ fn plain_platform(platform: &str) -> bool {
 
 /// The declaration's own rules.
 pub fn validate(config: &Config) -> Result<()> {
+    // A library is validated by the rules below with its empty platforms and no artifacts; its channels and
+    // packages carry the extra library rules ([`validate_library`]).
     if config.kind != "binary" {
         return Err(refused(format!(
             "program {} has kind {}, not binary",
@@ -189,12 +194,12 @@ pub fn validate(config: &Config) -> Result<()> {
         )));
     }
     let all = config.declared_platforms();
-    if all.is_empty() {
+    if all.is_empty() && !config.library {
         return Err(refused(format!(
             "program {name} declares no platform (platforms or supported)"
         )));
     }
-    if config.supported.is_empty() && !all.iter().any(|p| p == BASE_PLATFORM) {
+    if config.supported.is_empty() && !config.library && !all.iter().any(|p| p == BASE_PLATFORM) {
         return Err(refused(format!(
             "program {name}: platforms must list {BASE_PLATFORM}: every release holds it"
         )));
@@ -236,6 +241,45 @@ pub fn validate(config: &Config) -> Result<()> {
     }
     validate_artifacts(config, &all)?;
     validate_channels(config)?;
+    Ok(())
+}
+
+/// The library rules: the synthesized declaration must hold no platform machinery and every channel that takes a
+/// file must name one; `jsr` (and what already goes without a package) may stand without one.
+pub fn validate_library(config: &Config) -> Result<()> {
+    let name = &config.name;
+    if !config.library {
+        return Err(refused(format!("program {name} is not a library program")));
+    }
+    if !config.platforms.is_empty()
+        || !config.supported.is_empty()
+        || !config.artifacts.is_empty()
+        || !config.legs.is_empty()
+        || config.seal.is_some()
+        || !config.manifests.is_empty()
+        || config.homebrew.is_some()
+        || config.scoop.is_some()
+    {
+        return Err(refused(format!(
+            "library program {name}: platforms, supported, artifacts, legs, seal, manifests, homebrew and scoop are refused: a library has no platforms, its only files are its packages"
+        )));
+    }
+    if config.packages.is_empty() {
+        return Err(refused(format!(
+            "library program {name} declares no packages: packages names the files its build leaves for the registries"
+        )));
+    }
+    validate(config)?;
+    // Every channel that takes its bytes from a package file needs one; jsr publishes the repository's files as
+    // today (a dry run), and a channel that already goes without a package (forge, typst) needs none either.
+    for channel in &config.channels {
+        let needs = !matches!(channel.as_str(), "forge" | "jsr" | "typst");
+        if needs && !config.packages.iter().any(|p| &p.registry == channel) {
+            return Err(refused(format!(
+                "library program {name}: channels names {channel} and no package is declared for it: a channel with no package is refused (except jsr)"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -561,6 +605,15 @@ impl Config {
     /// What `version` releases. A program with `supported` follows the release-platforms catalog (`tiers`); one with
     /// `platforms` keeps the older rule (a patch is `linux-x86_64` alone, every other version all platforms).
     pub fn plan(&self, version: version::Version, tiers: Option<&tiers::Tiers>) -> Result<Plan> {
+        // A library holds no platform and runs no leg: one build, its package files are the release.
+        if self.library {
+            return Ok(Plan {
+                class: version.class(),
+                version,
+                platforms: Vec::new(),
+                legs: Vec::new(),
+            });
+        }
         let platforms = if !self.supported.is_empty() {
             let tiers = tiers.ok_or_else(|| {
                 refused("a program that declares `supported` needs the release-platforms catalog")
