@@ -534,7 +534,7 @@ packages = [
 
 `file` is a file the build leaves in `$CIDR_RELEASE_DIR` (`{version}` is the released version); a program that asks for a package
 channel and declares no package for it is refused. The spool gets the package files (the AUR's as `aur/<name>/PKGBUILD` and
-`.SRCINFO`), then `packages.json` last, in modes only the build account can change. The same `build` command makes the release's
+`.SRCINFO`), then `packages.json` last, in modes only the build account can change. A program whose table asks for no package channel gets the same directory with an empty `packages` list and nothing else: the fact is written, not inferred from a missing file, so a unit that seals the spool can tell "nothing to build" from "the build did not finish". The same `build` command makes the release's
 own assets in the pipeline; this unit makes the registries' bytes itself and does not read the release's.
 
 1. **Gates, before any publication credential is read** (only `forge-write`, the forge's own, is): the tag is annotated and the

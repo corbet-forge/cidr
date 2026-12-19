@@ -65,7 +65,7 @@ pub struct Options {
 #[derive(Debug)]
 pub struct Built {
     pub commit: String,
-    /// The files of the spool, relative to it, with their digests; none when the table asks for no package channel.
+    /// The files of the spool, relative to it, with their digests; none when the table asks for no package channel (the manifest is written all the same, naming no package).
     pub files: Vec<(String, String)>,
 }
 
@@ -75,6 +75,19 @@ struct Facts {
     version: String,
     tag: String,
     commit: String,
+}
+
+/// The spool, written: the files first, then the manifest, in modes only the build account can change.
+fn write_spool(out: &Path, manifest: &Manifest, files: &[(String, Vec<u8>)]) -> Result<()> {
+    std::fs::create_dir_all(out)?;
+    mode(out, 0o755)?;
+    for (path, bytes) in files {
+        write_spool_file(out, path, bytes)?;
+    }
+    let mut text = serde_json::to_string_pretty(manifest)?;
+    text.push('\n');
+    write_spool_file(out, MANIFEST, text.as_bytes())?;
+    Ok(())
 }
 
 /// Exactly the commit `commit` of `branch`, checked out clean into `dest` (an empty directory), fetched anonymously.
@@ -198,9 +211,27 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
         .filter(|c| PACKAGE_CHANNELS.contains(c))
         .collect();
     if asked.is_empty() {
+        // The result is explicit, not an absence: a spool whose manifest names no package. A unit that seals the spool (and the
+        // publish unit, which opens it only when a package channel is in its plan) reads the fact instead of inferring it from
+        // a missing file.
+        write_spool(
+            &options.out,
+            &Manifest {
+                schema: 1,
+                repository,
+                program: record.program.clone(),
+                version: record.version.clone(),
+                tag: record.tag.clone(),
+                commit: commit.clone(),
+                packages: Vec::new(),
+            },
+            &[],
+        )?;
         eprintln!(
-            "cidr release spool: {} asks for no package channel: nothing to build",
-            config.name
+            "cidr release spool: {} asks for no package channel: nothing to build, an empty spool for {} written to {}",
+            config.name,
+            record.tag,
+            options.out.display()
         );
         return Ok(Built {
             commit,
@@ -310,11 +341,6 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
     }
 
     // The spool: files first, the manifest last.
-    std::fs::create_dir_all(&options.out)?;
-    mode(&options.out, 0o755)?;
-    for (path, bytes) in &staged {
-        write_spool_file(&options.out, path, bytes)?;
-    }
     let manifest = Manifest {
         schema: 1,
         repository,
@@ -324,9 +350,7 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
         commit: commit.clone(),
         packages: packages.clone(),
     };
-    let mut text = serde_json::to_string_pretty(&manifest)?;
-    text.push('\n');
-    write_spool_file(&options.out, MANIFEST, text.as_bytes())?;
+    write_spool(&options.out, &manifest, &staged)?;
     eprintln!(
         "cidr release spool: {} package file(s) for {} written to {}",
         packages.len(),

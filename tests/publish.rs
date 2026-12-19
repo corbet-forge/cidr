@@ -1342,6 +1342,56 @@ fn the_build_unit_writes_the_spool_the_publication_unit_reads_and_the_registry_g
 }
 
 #[test]
+fn a_table_with_no_package_channel_gets_an_empty_spool_that_states_it() {
+    // The owner's permit grants no channel and the table asks for none: the build unit has nothing to build, and says so in the
+    // spool (a manifest that names no package) instead of leaving a directory a sealing unit could only read as "nothing there".
+    let table = SOURCE_TABLE
+        .replace("channels = [\"crates\"]\n", "channels = []\n")
+        .replace("packages = [{ registry = \"crates\", name = \"thing\", file = \"thing-{version}.crate\" }]\n", "");
+    let (source, sha) = source_repository(&table, BUILD_SH);
+    let rig = Rig::at(
+        &table,
+        "schema = 1\n\n[[repository]]\nname = \"o/r\"\nchannels = []\n",
+        false,
+        &sha,
+    );
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    let out = rig.spool_command(source.path()).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("asks for no package channel"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names: Vec<String> = std::fs::read_dir(rig.spool())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["packages.json"]);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(rig.spool().join("packages.json")).unwrap()).unwrap();
+    assert_eq!(manifest["commit"], sha.as_str());
+    assert_eq!(manifest["tag"], TAG);
+    assert_eq!(manifest["packages"], serde_json::json!([]));
+    assert_eq!(
+        std::fs::metadata(rig.spool().join("packages.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    // The publication unit, given that spool, has no package channel in its plan and does not open it: the run goes through.
+    rig.ok(&[]);
+}
+
+#[test]
 fn the_build_unit_refuses_what_it_must_not_build() {
     let (source, sha) = source_repository(SOURCE_TABLE, BUILD_SH);
     let fresh = || {
