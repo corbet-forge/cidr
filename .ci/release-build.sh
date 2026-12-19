@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# The files of a cidr release, made by the release run (`ccid release build`; the tests ran on the commit):
+#   cidr   one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named
+#          cidr-v<version>-x86_64-unknown-linux-musl. It runs git from PATH.
+# The version and the output directory come from the release run; promotion adds SHA256SUMS.
+set -euo pipefail
+: "${CCID_RELEASE_DIR:?run by ccid release build}"
+: "${CCID_RELEASE_VERSION:?run by ccid release build}"
+target=x86_64-unknown-linux-musl
+root=$(git rev-parse --show-toplevel)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+git -C "$root" archive HEAD | tar -x -C "$work"
+export CARGO_TARGET_DIR="$work/target"
+
+sysroot=$(rustc --print sysroot)
+host=$(rustc -vV | sed -n 's/^host: //p')
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# Build paths end up in panic messages: map every local prefix to a neutral one, so the binary names no machine.
+remap=(--remap-path-prefix="$work=/src" --remap-path-prefix="$sysroot=/rustc")
+for src in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
+  [ -d "$src" ] && remap+=(--remap-path-prefix="${src%/}=/cargo")
+done
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot/lib/rustlib/$host/bin/rust-lld"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C strip=symbols ${remap[*]}"
+
+# cidr links aws-lc (C code, through rustls in cidf), so the musl target needs a C compiler for musl besides the toolchain's own linker:
+# the job's environment may name one (CC_x86_64_unknown_linux_musl) or carry one on PATH; else the same compiler is taken from nixpkgs.
+if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
+  for cc in x86_64-unknown-linux-musl-gcc x86_64-linux-musl-gcc musl-gcc; do
+    if command -v "$cc" >/dev/null 2>&1; then CC_x86_64_unknown_linux_musl=$(command -v "$cc"); break; fi
+  done
+fi
+if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
+  cc_out=$(nix build --no-link --print-out-paths 'nixpkgs#pkgsCross.musl64.stdenv.cc^out') \
+    || { echo "no C compiler for x86_64-unknown-linux-musl: set CC_x86_64_unknown_linux_musl or put musl-gcc on PATH" >&2; exit 1; }
+  CC_x86_64_unknown_linux_musl="$cc_out/bin/x86_64-unknown-linux-musl-gcc"
+fi
+export CC_x86_64_unknown_linux_musl
+
+grep -q "^version = \"$CCID_RELEASE_VERSION\"$" "$work/Cargo.toml" || { echo "Cargo.toml does not say version $CCID_RELEASE_VERSION" >&2; exit 1; }
+cd "$work"
+cargo build --locked --release --target "$target"
+out="$CCID_RELEASE_DIR/cidr-v${CCID_RELEASE_VERSION}-$target"
+install -m 0755 "$CARGO_TARGET_DIR/$target/release/cidr" "$out"
+# A release binary must be static and carry no build path.
+file -b "$out" | grep -q 'static' || { echo "$out is not statically linked: $(file -b "$out")" >&2; exit 1; }
+if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $out" >&2; exit 1; fi
+env -i "$out" --help >/dev/null || { echo "$out does not start" >&2; exit 1; }

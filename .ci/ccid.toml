@@ -1,0 +1,36 @@
+schema = 1
+project = "cidr"
+
+[render]
+render_schema = 3
+
+[checks.rust]
+kind = "cargo"
+actions = ["fmt", "test", "clippy"]
+cache_tools = [["rustc", "-vV"], ["cargo", "--version"]]
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["rust"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+# The first release of cidr is cut by the release flow of ccid (the chain that releases other repositories is cidr itself and
+# cannot release its own first binary): one static x86_64 Linux binary, built only when a release is dispatched.
+[checks.release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CCID_RELEASE_*
+cache = false
+
+[release]
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["release-build"]
+
+[runtime]
+tools = []
+
+[toolchain]

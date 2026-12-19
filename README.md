@@ -1,5 +1,9 @@
 # cidr
 
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
 `cidr` cuts immutable releases of a repository's programs. A `worker` program is bundled and published to a
 forge's generic package registry; a `binary` program goes through the release flow (`cidr release`, below): one draft
 per commit that collects every file, platform legs, a seal, and a public release `v<version>` with a `SHA256SUMS` over
