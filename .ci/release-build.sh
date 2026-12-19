@@ -16,6 +16,10 @@ export CARGO_TARGET_DIR="$work/target"
 # machine (a rebuild by a reviewer compares the checksum).
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=''
 
+# The locked sources are fetched first, so that every directory the build reads from exists when the path prefixes are listed below
+# (a cargo home that has never built this tree holds none of them yet, and its paths would stay in the binary).
+(cd "$work" && cargo fetch --locked --target "$target")
+
 sysroot=$(rustc --print sysroot)
 host=$(rustc -vV | sed -n 's/^host: //p')
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
