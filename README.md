@@ -9,6 +9,8 @@ forge's generic package registry; a `binary` program goes through the release fl
 per commit that collects every file, platform legs, a seal, and a public release `v<version>` with a `SHA256SUMS` over
 every file.
 
+`cfrgr`: release publishing of cfrg: one build artifact for one exact commit, immutable per version. Moved here from the cfrg repository.
+
 A release is built from a commit without any cloud credential. A separate
 delivery tool can later upload the release (`wrangler versions upload`
 understands the layout) without checking out or running the repository. The
