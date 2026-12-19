@@ -5,7 +5,7 @@
 //! the release's `SHA256SUMS`, and build nothing: the record names every asset, the platform it serves, its size, its
 //! sha256 and where it is downloaded from. It holds no time and no host name of its own: the same release gives the same
 //! bytes, and the addresses come from the forge the release was made on.
-use super::{artifact_name, plain_asset_name, plain_product, Config, Plan, RECORD, SUMS};
+use super::{entry_name, plain_asset_name, plain_product, Config, Plan, RECORD, SUMS};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -81,24 +81,28 @@ pub fn build(
     let version = plan.version.to_string();
     let tag = config.public_tag(&plan.version);
     for platform in &plan.platforms {
-        let template = config.artifacts.get(platform).ok_or_else(|| {
+        let entries = config.artifacts.get(platform).ok_or_else(|| {
             refused(format!(
                 "program {}: artifacts names no asset for the platform {platform}",
                 config.name
             ))
         })?;
-        let name = artifact_name(template, &version);
-        if !files.contains_key(&name) {
-            return Err(refused(format!(
-                "the {platform} asset {name} is not among the files of the release: a release holds the file a user installs on every platform of its plan"
-            )));
+        for entry in entries {
+            let name = entry_name(entry, &version);
+            if !files.contains_key(&name) {
+                return Err(refused(format!(
+                    "the {platform} asset {name} is not among the files of the release: a release holds the file a user installs on every platform of its plan"
+                )));
+            }
         }
     }
-    let platform_of: BTreeMap<String, &String> = config
-        .artifacts
-        .iter()
-        .map(|(platform, template)| (artifact_name(template, &version), platform))
-        .collect();
+    let mut owned: BTreeMap<String, &String> = BTreeMap::new();
+    for (platform, entries) in &config.artifacts {
+        for entry in entries {
+            owned.insert(entry_name(entry, &version), platform);
+        }
+    }
+    let platform_of = &owned;
     let base = forge_base.trim_end_matches('/');
     let assets = files
         .iter()
@@ -367,6 +371,54 @@ mod tests {
         );
         assert_eq!(record.assets[3].platform, None);
         assert!(record.packages.is_empty());
+    }
+
+    #[test]
+    fn several_files_of_a_platform_are_each_named_with_their_platform() {
+        let text = "name = \"cdct\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nplatforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [\"cdct-v{version}-linux-x86_64\", \"other-v{version}-linux-x86_64\", { upstream = \"seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz\" }] }\n";
+        let config: Config = toml::from_str(text).unwrap();
+        let plan = config.plan(Version::parse("1.2.1").unwrap(), None).unwrap();
+        let record = build(
+            &config,
+            &plan,
+            SHA,
+            "https://forge.example",
+            "team/cdct",
+            &files(&[
+                "cdct-v1.2.1-linux-x86_64",
+                "other-v1.2.1-linux-x86_64",
+                "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz",
+            ]),
+        )
+        .unwrap();
+        let tagged: Vec<&str> = record
+            .assets
+            .iter()
+            .filter(|a| a.platform.as_deref() == Some("linux-x86_64"))
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(
+            tagged,
+            vec![
+                "cdct-v1.2.1-linux-x86_64",
+                "other-v1.2.1-linux-x86_64",
+                "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz",
+            ]
+        );
+        // A missing second entry refuses the record.
+        let error = build(
+            &config,
+            &plan,
+            SHA,
+            "https://forge.example",
+            "team/cdct",
+            &files(&["cdct-v1.2.1-linux-x86_64"]),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("other-v1.2.1-linux-x86_64"),
+            "{error}"
+        );
     }
 
     #[test]

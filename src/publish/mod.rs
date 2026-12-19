@@ -261,6 +261,31 @@ fn plan_channel<'a>(
                     "the table asks for deb and the release record names no deb package".to_owned()
                 });
             }
+            if channel == "deb" {
+                // The deb channel installs exactly one file per platform it publishes: a platform declared with
+                // several own entries cannot be picked (upstream bundles are never installed by it either).
+                for platform in config.declared_platforms() {
+                    // Debian packages are linux platforms (amd64, arm64, ...): those are the ones deb publishes.
+                    if !platform.starts_with("linux-") {
+                        continue;
+                    }
+                    let own = config.own_artifact_names(&platform, &record.version);
+                    if own.len() > 1 {
+                        let deb_files: Vec<&str> = list
+                            .iter()
+                            .map(|p| p.file.as_str())
+                            .filter(|f| own.iter().any(|n| n == f))
+                            .collect();
+                        if !deb_files.is_empty() {
+                            return fail(format!(
+                                "program {}: the deb channel installs exactly one file per platform, but {platform} declares {} own entries: deb cannot pick one",
+                                config.name,
+                                own.len()
+                            ));
+                        }
+                    }
+                }
+            }
             let mut out = Vec::new();
             for package in list {
                 let bytes = match (package_channel, spool) {

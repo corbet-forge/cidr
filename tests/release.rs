@@ -182,8 +182,8 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64", "macos-arm64"]
-artifacts = { linux-x86_64 = "prog-linux-x86_64", macos-arm64 = "prog-macos-arm64" }
-build = ["sh", "-c", "printf 'binary-bytes' > \"$CIDR_RELEASE_DIR/prog-linux-x86_64\" && printf 'notes' > \"$CIDR_RELEASE_DIR/README.txt\""]
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64", macos-arm64 = "prog-v{version}-macos-arm64" }
+build = ["sh", "-c", "printf 'binary-bytes' > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\" && printf 'notes' > \"$CIDR_RELEASE_DIR/README.txt\""]
 legs = { macos = ["true"] }
 "#;
 
@@ -194,9 +194,9 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64", "macos-arm64"]
-artifacts = { linux-x86_64 = "prog-linux-x86_64", macos-arm64 = "prog-macos-arm64" }
-build = ["sh", "-c", "printf 'binary' > \"$CIDR_RELEASE_DIR/prog-linux-x86_64\" && printf 'macbin' > \"$CIDR_RELEASE_DIR/prog-macos-arm64\" && printf 'tests' > \"$CIDR_RELEASE_DIR/macos-tests-arm64.tar\""]
-legs = { macos = ["sh", "-c", "set -e; test -f \"$CIDR_RELEASE_IN/prog-macos-arm64\"; test -f \"$CIDR_RELEASE_IN/macos-tests-arm64.tar\"; test -z \"$CIDR_FORGE_TOKEN$CIDR_FORGE_READ_TOKEN_FILE\"; printf '{\"source\":\"x\",\"platform\":\"macos\",\"sha256\":\"%s\"}' \"$(sha256sum \"$CIDR_RELEASE_IN/prog-macos-arm64\" | cut -d' ' -f1)\" > \"$CIDR_RELEASE_DIR/macos.receipt.json\""] }
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64", macos-arm64 = "prog-v{version}-macos-arm64" }
+build = ["sh", "-c", "printf 'binary' > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\" && printf 'macbin' > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-macos-arm64\" && printf 'tests' > \"$CIDR_RELEASE_DIR/macos-tests-arm64.tar\""]
+legs = { macos = ["sh", "-c", "set -e; test -f \"$CIDR_RELEASE_IN/prog-v$CIDR_RELEASE_VERSION-macos-arm64\"; test -f \"$CIDR_RELEASE_IN/macos-tests-arm64.tar\"; test -z \"$CIDR_FORGE_TOKEN$CIDR_FORGE_READ_TOKEN_FILE\"; printf '{\"source\":\"x\",\"platform\":\"macos\",\"sha256\":\"%s\"}' \"$(sha256sum \"$CIDR_RELEASE_IN/prog-v$CIDR_RELEASE_VERSION-macos-arm64\" | cut -d' ' -f1)\" > \"$CIDR_RELEASE_DIR/macos.receipt.json\""] }
 seal = ["sh", "-c", "set -e; test -f \"$CIDR_RELEASE_DIR/macos.receipt.json\"; test ! -e \"$CIDR_RELEASE_DIR/macos-tests-arm64.tar\"; test ! -e \"$CIDR_RELEASE_DIR/leg-macos.done\"; printf '{\"legs\":\"%s\"}' \"$CIDR_RELEASE_LEGS\" > \"$CIDR_RELEASE_DIR/manifest.json\""]
 manifests = ["manifest.json"]
 scratch = ["macos-tests-*"]
@@ -222,11 +222,13 @@ fn a_patch_is_built_uploaded_staged_sealed_promoted_and_repeated_without_effect(
     assert!(repo.fake.release(&draft_tag()).is_none());
     assert_eq!(repo.fake.count("GET") + repo.fake.count("POST"), 0);
     let out = PathBuf::from(repo.out());
-    assert!(out.join("files/prog-linux-x86_64").is_file() && out.join("build.json").is_file());
+    assert!(
+        out.join("files/prog-v0.1.1-linux-x86_64").is_file() && out.join("build.json").is_file()
+    );
     assert_eq!(
         std::fs::read_to_string(out.join("files.sums")).unwrap(),
         format!(
-            "{}  README.txt\n{}  prog-linux-x86_64\n",
+            "{}  README.txt\n{}  prog-v0.1.1-linux-x86_64\n",
             sha256(b"notes"),
             sha256(b"binary-bytes")
         )
@@ -235,7 +237,10 @@ fn a_patch_is_built_uploaded_staged_sealed_promoted_and_repeated_without_effect(
     repo.upload();
     let (draft, files) = repo.fake.release(&draft_tag()).unwrap();
     assert!(draft);
-    assert_eq!(names(&files), vec!["README.txt", "prog-linux-x86_64"]);
+    assert_eq!(
+        names(&files),
+        vec!["README.txt", "prog-v0.1.1-linux-x86_64"]
+    );
     // No tag exists before promotion.
     assert!(repo.fake.tags().is_empty());
 
@@ -252,7 +257,7 @@ fn a_patch_is_built_uploaded_staged_sealed_promoted_and_repeated_without_effect(
     assert_eq!(
         String::from_utf8_lossy(&sums.1),
         format!(
-            "{}  README.txt\n{}  prog-linux-x86_64\n{}  release-record.json\n",
+            "{}  README.txt\n{}  prog-v0.1.1-linux-x86_64\n{}  release-record.json\n",
             sha256(b"notes"),
             sha256(b"binary-bytes"),
             sha256(&record.1)
@@ -268,13 +273,13 @@ fn a_patch_is_built_uploaded_staged_sealed_promoted_and_repeated_without_effect(
         ("v0.1.1", "0.1.1", SHA)
     );
     let asset = record.asset_for("linux-x86_64").unwrap();
-    assert_eq!(asset.name, "prog-linux-x86_64");
+    assert_eq!(asset.name, "prog-v0.1.1-linux-x86_64");
     assert_eq!(asset.sha256, sha256(b"binary-bytes"));
     assert_eq!(asset.size, 12);
     assert_eq!(
         asset.url,
         format!(
-            "{}/o/r/releases/download/v0.1.1/prog-linux-x86_64",
+            "{}/o/r/releases/download/v0.1.1/prog-v0.1.1-linux-x86_64",
             repo.fake.base()
         )
     );
@@ -323,8 +328,8 @@ fn a_minor_release_runs_its_leg_without_a_token_and_the_seal_derives_a_manifest(
     assert_eq!(
         names(&files),
         vec![
-            "prog-linux-x86_64",
-            "prog-macos-arm64",
+            "prog-v0.2.0-linux-x86_64",
+            "prog-v0.2.0-macos-arm64",
             "macos.receipt.json",
             "manifest.json",
             "release-record.json",
@@ -390,7 +395,7 @@ fn promote_needs_a_staged_and_sealed_directory() {
 fn a_seal_that_changes_a_built_file_or_fails_stops_the_promotion() {
     let evil = MINOR_PROGRAM.replace(
         "seal = [\"sh\", \"-c\", \"set -e;",
-        "seal = [\"sh\", \"-c\", \"printf x > \\\"$CIDR_RELEASE_DIR/prog-linux-x86_64\\\"; set -e;",
+        "seal = [\"sh\", \"-c\", \"printf x > \\\"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\\\"; set -e;",
     );
     let repo = repo("0.2.0", &evil);
     repo.built_and_uploaded();
@@ -398,7 +403,10 @@ fn a_seal_that_changes_a_built_file_or_fails_stops_the_promotion() {
     let work = repo.work("promote");
     repo.ok(&["release", "stage", "--work", &work]);
     let error = repo.stderr_of_tokenless_failure(&["release", "seal", "--work", &work]);
-    assert!(error.contains("changed prog-linux-x86_64"), "{error}");
+    assert!(
+        error.contains("changed prog-v0.2.0-linux-x86_64"),
+        "{error}"
+    );
     let error = repo.stderr_of_failure(&["release", "promote", "--work", &work]);
     assert!(error.contains("has not been sealed"), "{error}");
     // A seal that refuses exits 1.
@@ -451,7 +459,7 @@ fn a_rerun_resumes_the_draft_and_a_draft_with_other_bytes_is_refused_until_it_is
         .contains("there is no draft"));
     repo.upload();
     let (_, files) = repo.fake.release(&draft_tag()).unwrap();
-    assert!(files.contains(&("prog-linux-x86_64".into(), b"other-bytes".to_vec())));
+    assert!(files.contains(&("prog-v0.1.1-linux-x86_64".into(), b"other-bytes".to_vec())));
 }
 
 #[test]
@@ -472,7 +480,7 @@ fn an_upload_after_a_failed_promotion_that_had_written_the_sums_is_not_refused()
     repo.promote();
     let (_, files) = repo.fake.release("v0.1.1").unwrap();
     let sums = files.iter().find(|(n, _)| n == "SHA256SUMS").unwrap();
-    assert!(String::from_utf8_lossy(&sums.1).contains("prog-linux-x86_64"));
+    assert!(String::from_utf8_lossy(&sums.1).contains("prog-v0.1.1-linux-x86_64"));
 }
 
 #[test]
@@ -486,7 +494,7 @@ fn a_truncated_part_of_an_interrupted_upload_is_removed_and_the_file_uploaded_ag
         files.contains(&("README.txt".into(), b"notes".to_vec())),
         "{files:?}"
     );
-    assert!(files.contains(&("prog-linux-x86_64".into(), b"binary-bytes".to_vec())));
+    assert!(files.contains(&("prog-v0.1.1-linux-x86_64".into(), b"binary-bytes".to_vec())));
     assert!(repo.fake.count("DELETE /api/v1/repos/o/r/releases/") >= 1);
 }
 
@@ -500,13 +508,13 @@ fn a_leftover_part_from_an_earlier_run_is_dropped_but_a_foreign_file_is_refused(
         let file = draft
             .files
             .iter_mut()
-            .find(|f| f.name == "prog-linux-x86_64")
+            .find(|f| f.name == "prog-v0.1.1-linux-x86_64")
             .unwrap();
         file.bytes.truncate(4);
     });
     repo.upload();
     let (_, files) = repo.fake.release(&draft_tag()).unwrap();
-    assert!(files.contains(&("prog-linux-x86_64".into(), b"binary-bytes".to_vec())));
+    assert!(files.contains(&("prog-v0.1.1-linux-x86_64".into(), b"binary-bytes".to_vec())));
     // A file this run does not produce, and no receipt: the draft is refused.
     repo.fake.with(|s| {
         let draft = s.releases.iter_mut().find(|r| r.draft).unwrap();
@@ -635,8 +643,8 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog" }
-build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ > \"$CIDR_RELEASE_DIR/parent-env.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog\""]
+artifacts = { linux-x86_64 = "prog-v{version}" }
+build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ > \"$CIDR_RELEASE_DIR/parent-env.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
 "#;
     let repo = repo("0.1.1", program);
     repo.build();
@@ -672,8 +680,8 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog" }
-build = ["sh", "-c", "printf '%s=[%s]\\n' CARGO_INCREMENTAL \"${CARGO_INCREMENTAL-unset}\" RUSTC_WRAPPER \"${RUSTC_WRAPPER-unset}\" RUSTC_WORKSPACE_WRAPPER \"${RUSTC_WORKSPACE_WRAPPER-unset}\" CARGO_BUILD_RUSTC_WRAPPER \"${CARGO_BUILD_RUSTC_WRAPPER-unset}\" CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \"${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER-unset}\" > \"$CIDR_RELEASE_DIR/settings.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog\""]
+artifacts = { linux-x86_64 = "prog-v{version}" }
+build = ["sh", "-c", "printf '%s=[%s]\\n' CARGO_INCREMENTAL \"${CARGO_INCREMENTAL-unset}\" RUSTC_WRAPPER \"${RUSTC_WRAPPER-unset}\" RUSTC_WORKSPACE_WRAPPER \"${RUSTC_WORKSPACE_WRAPPER-unset}\" CARGO_BUILD_RUSTC_WRAPPER \"${CARGO_BUILD_RUSTC_WRAPPER-unset}\" CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \"${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER-unset}\" > \"$CIDR_RELEASE_DIR/settings.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
 "#;
     let repo = repo("0.1.1", program);
     let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
@@ -703,8 +711,8 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog" }
-build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog\""]
+artifacts = { linux-x86_64 = "prog-v{version}" }
+build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
 "#;
     let repo = repo("0.1.1", program);
     let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
@@ -758,7 +766,7 @@ build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt
 fn a_leg_adds_files_and_replaces_its_receipts_but_never_a_built_file_or_a_name_cidr_keeps() {
     let evil = MINOR_PROGRAM.replace(
         "> \\\"$CIDR_RELEASE_DIR/macos.receipt.json\\\"",
-        "> \\\"$CIDR_RELEASE_DIR/macos.receipt.json\\\"; printf evil > \\\"$CIDR_RELEASE_DIR/prog-linux-x86_64\\\"",
+        "> \\\"$CIDR_RELEASE_DIR/macos.receipt.json\\\"; printf evil > \\\"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\\\"",
     );
     let repo = repo("0.2.0", &evil);
     repo.built_and_uploaded();
@@ -767,11 +775,11 @@ fn a_leg_adds_files_and_replaces_its_receipts_but_never_a_built_file_or_a_name_c
     repo.ok_tokenless(&["release", "leg", "run", "macos", "--work", &work]);
     let error = repo.stderr_of_failure(&["release", "leg", "put", "macos", "--work", &work]);
     assert!(
-        error.contains("prog-linux-x86_64") && error.contains("nothing else"),
+        error.contains("prog-v0.2.0-linux-x86_64") && error.contains("nothing else"),
         "{error}"
     );
     let (_, files) = repo.fake.release(&draft_tag()).unwrap();
-    assert!(files.contains(&("prog-linux-x86_64".into(), b"binary".to_vec())));
+    assert!(files.contains(&("prog-v0.2.0-linux-x86_64".into(), b"binary".to_vec())));
     // A leg that did not run delivers nothing, and cannot say it did.
     let other = repo.work("leg-other");
     repo.ok(&["release", "leg", "fetch", "macos", "--work", &other]);
@@ -780,7 +788,7 @@ fn a_leg_adds_files_and_replaces_its_receipts_but_never_a_built_file_or_a_name_c
     // A name cidr keeps.
     std::fs::write(PathBuf::from(&work).join("out/SHA256SUMS"), b"x").unwrap();
     std::fs::write(PathBuf::from(&work).join("out/leg-windows.done"), b"x").unwrap();
-    std::fs::remove_file(PathBuf::from(&work).join("out/prog-linux-x86_64")).unwrap();
+    std::fs::remove_file(PathBuf::from(&work).join("out/prog-v0.2.0-linux-x86_64")).unwrap();
     let error = repo.stderr_of_failure(&["release", "leg", "put", "macos", "--work", &work]);
     assert!(error.contains("keeps for itself"), "{error}");
 }
@@ -827,7 +835,7 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog" }
+artifacts = { linux-x86_64 = "prog-v{version}" }
 build = ["false"]
 "#;
     let broken = repo("0.1.1", failing);
@@ -871,7 +879,7 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog" }
+artifacts = { linux-x86_64 = "prog-v{version}" }
 build = ["sleep", "30"]
 "#;
     let repo = repo("0.1.1", slow);
@@ -893,7 +901,7 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog" }
+artifacts = { linux-x86_64 = "prog-v{version}" }
 build = ["sh", "-c", "sleep 25 & wait"]
 "#;
     let repo = repo("0.1.1", tree);
@@ -917,8 +925,8 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog" }
-build = ["sh", "-c", "printf x > \"$CIDR_RELEASE_DIR/prog\"; sleep 25 &"]
+artifacts = { linux-x86_64 = "prog-v{version}" }
+build = ["sh", "-c", "printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\"; sleep 25 &"]
 "#;
     let repo = repo("0.1.1", leaver);
     let started = std::time::Instant::now();
@@ -937,7 +945,7 @@ fn an_upload_refuses_files_that_are_not_what_the_build_left() {
     repo.build();
     let files = PathBuf::from(repo.out()).join("files");
     // Changed after the build.
-    std::fs::write(files.join("prog-linux-x86_64"), b"tampered").unwrap();
+    std::fs::write(files.join("prog-v0.1.1-linux-x86_64"), b"tampered").unwrap();
     let error = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
     assert!(
         error.contains("not the files the build recorded"),
@@ -1065,16 +1073,16 @@ name = "cli"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "cli-linux" }
-build = ["sh", "-c", "printf cli > \"$CIDR_RELEASE_DIR/cli-linux\""]
+artifacts = { linux-x86_64 = "cli-v{version}-linux" }
+build = ["sh", "-c", "printf cli > \"$CIDR_RELEASE_DIR/cli-v$CIDR_RELEASE_VERSION-linux\""]
 
 [[program]]
 name = "tui"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "tui-linux" }
-build = ["sh", "-c", "printf tui > \"$CIDR_RELEASE_DIR/tui-linux\""]
+artifacts = { linux-x86_64 = "tui-v{version}-linux" }
+build = ["sh", "-c", "printf tui > \"$CIDR_RELEASE_DIR/tui-v$CIDR_RELEASE_VERSION-linux\""]
 "#;
     let repo = repo("0.1.1", programs);
     let error = repo.stderr_of_failure(&["release", "version"]);
@@ -1209,8 +1217,8 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog" }
-build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ | sed 's/=.*//' > \"$CIDR_RELEASE_DIR/parent-names.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog\""]
+artifacts = { linux-x86_64 = "prog-v{version}" }
+build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ | sed 's/=.*//' > \"$CIDR_RELEASE_DIR/parent-names.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
 "#;
     let repo = repo("0.1.1", program);
     repo.build();
@@ -1272,10 +1280,10 @@ fn repo_with_removed_markers() -> (Repo, String) {
 
 #[test]
 fn promotion_is_refused_when_a_platform_of_the_plan_has_no_asset() {
-    // The program says the macOS asset is `prog-macos-arm64-signed`; the build leaves `prog-macos-arm64`.
+    // The program says the macOS asset is `prog-v{version}-macos-arm64-signed`; the build leaves `prog-v{version}-macos-arm64`.
     let missing = MINOR_PROGRAM.replace(
-        "macos-arm64 = \"prog-macos-arm64\" }\nbuild",
-        "macos-arm64 = \"prog-macos-arm64-signed\" }\nbuild",
+        "macos-arm64 = \"prog-v{version}-macos-arm64\" }\nbuild",
+        "macos-arm64 = \"prog-v{version}-macos-arm64-signed\" }\nbuild",
     );
     assert_ne!(missing, MINOR_PROGRAM);
     let repo = repo("0.2.0", &missing);
@@ -1284,20 +1292,74 @@ fn promotion_is_refused_when_a_platform_of_the_plan_has_no_asset() {
     let work = repo.work("promote");
     let error = repo.stderr_of_failure(&["release", "stage", "--work", &work]);
     assert!(
-        error.contains("prog-macos-arm64-signed") && error.contains("macos-arm64 platform"),
+        error.contains("prog-v0.2.0-macos-arm64-signed") && error.contains("macos-arm64 platform"),
         "{error}"
     );
     assert!(repo.fake.release("v0.2.0").is_none());
     // A patch holds the Linux platform alone: it does not ask for the macOS asset.
     let patch_missing = PATCH_PROGRAM.replace(
-        "macos-arm64 = \"prog-macos-arm64\" }\nbuild",
-        "macos-arm64 = \"prog-macos-arm64-signed\" }\nbuild",
+        "macos-arm64 = \"prog-v{version}-macos-arm64\" }\nbuild",
+        "macos-arm64 = \"prog-v{version}-macos-arm64-signed\" }\nbuild",
     );
     assert_ne!(patch_missing, PATCH_PROGRAM);
     let patch = self::repo("0.1.1", &patch_missing);
     patch.built_and_uploaded();
     patch.promote();
     assert!(patch.fake.release("v0.1.1").is_some());
+}
+
+#[test]
+fn several_files_per_platform_are_all_required_in_the_sums_and_the_record() {
+    let program = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = ["cimx-v{version}-linux", "immich-v{version}-linux", { upstream = "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz" }] }
+build = ["sh", "-c", "printf a > \"$CIDR_RELEASE_DIR/cimx-v$CIDR_RELEASE_VERSION-linux\"; printf b > \"$CIDR_RELEASE_DIR/immich-v$CIDR_RELEASE_VERSION-linux\"; printf u > \"$CIDR_RELEASE_DIR/seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz\""]
+"#;
+    let repo = repo("0.1.1", program);
+    repo.built_and_uploaded();
+    repo.promote();
+    let (_, files) = repo.fake.release("v0.1.1").unwrap();
+    let sums = String::from_utf8_lossy(
+        files
+            .iter()
+            .find(|(n, _)| n == "SHA256SUMS")
+            .unwrap()
+            .1
+            .as_slice(),
+    );
+    for name in [
+        "cimx-v0.1.1-linux",
+        "immich-v0.1.1-linux",
+        "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz",
+    ] {
+        assert!(sums.contains(name), "{name} missing from {sums}");
+    }
+    let record_bytes = &files
+        .iter()
+        .find(|(n, _)| n == "release-record.json")
+        .unwrap()
+        .1;
+    let record = cidr::release::record::Record::parse(record_bytes).unwrap();
+    let tagged: Vec<&str> = record
+        .assets
+        .iter()
+        .filter(|a| a.platform.as_deref() == Some("linux-x86_64"))
+        .map(|a| a.name.as_str())
+        .collect();
+    assert_eq!(tagged.len(), 3, "{tagged:?}");
+    // A build that forgets the second own file (or the upstream bundle) is refused before the forge.
+    let forgetful = program.replace(
+        "immich-v$CIDR_RELEASE_VERSION-linux",
+        "immich-elsewhere-linux",
+    );
+    assert_ne!(forgetful, program);
+    let repo = self::repo("0.1.1", &forgetful);
+    let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
+    assert!(error.contains("immich-v0.1.1-linux"), "{error}");
 }
 
 #[test]
@@ -1417,12 +1479,12 @@ fn the_formula_is_generated_from_the_record_of_the_public_release_and_written_to
     assert!(formula.starts_with("# Generated by cidr from o/r; no product is compiled"));
     assert!(formula.contains("class Prog < Formula") && formula.contains("version \"0.2.0\""));
     assert!(formula.contains(&format!(
-        "url \"{}/o/r/releases/download/v0.2.0/prog-macos-arm64\"\n      sha256 \"{}\"",
+        "url \"{}/o/r/releases/download/v0.2.0/prog-v0.2.0-macos-arm64\"\n      sha256 \"{}\"",
         repo.fake.base(),
-        sha_of("prog-macos-arm64")
+        sha_of("prog-v0.2.0-macos-arm64")
     )));
-    assert!(formula.contains(&sha_of("prog-linux-x86_64")));
-    assert!(formula.contains("bin.install Dir[\"prog-*\"].first => \"prog\""));
+    assert!(formula.contains(&sha_of("prog-v0.2.0-linux-x86_64")));
+    assert!(formula.contains("bin.install Dir[\"prog-v0.2.0-*\"].first => \"prog\""));
     let commits = repo.fake.with(|s| s.tap_commits.clone());
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].1, "Update prog to 0.2.0");
@@ -1495,7 +1557,7 @@ fn a_record_that_the_sums_do_not_cover_never_reaches_the_tap() {
         release
             .files
             .iter_mut()
-            .find(|f| f.name == "prog-macos-arm64")
+            .find(|f| f.name == "prog-v0.2.0-macos-arm64")
             .unwrap()
             .bytes = b"macbin".to_vec();
         let sums = release
@@ -1593,23 +1655,23 @@ fn artifacts_must_cover_every_declared_platform_and_name_plain_distinct_files() 
             "names no asset for the platform linux-x86_64",
         ),
         (
-            "artifacts = { linux-x86_64 = \"a\", macos-arm64 = \"b\" }",
+            "artifacts = { linux-x86_64 = \"a-v{version}\", macos-arm64 = \"b-v{version}\" }",
             "not a declared platform",
         ),
         (
-            "artifacts = { linux-x86_64 = \"a-{arch}\" }",
+            "artifacts = { linux-x86_64 = \"a-v{version}-{arch}\" }",
             "no other placeholder",
         ),
         (
-            "artifacts = { linux-x86_64 = \"../a\" }",
+            "artifacts = { linux-x86_64 = \"../a-v{version}\" }",
             "plain asset name",
         ),
         (
-            "artifacts = { linux-x86_64 = \"SHA256SUMS\" }",
+            "artifacts = { linux-x86_64 = { upstream = \"SHA256SUMS\" } }",
             "plain asset name",
         ),
         (
-            "artifacts = { linux-x86_64 = \"release-record.json\" }",
+            "artifacts = { linux-x86_64 = { upstream = \"release-record.json\" } }",
             "plain asset name",
         ),
     ] {
@@ -1617,11 +1679,11 @@ fn artifacts_must_cover_every_declared_platform_and_name_plain_distinct_files() 
         let error = repo.stderr_of_failure(&["release", "version"]);
         assert!(error.contains(message), "{artifacts}: {error}");
     }
-    let repo = repo("0.1.1", &format!("{}[program.homebrew]\ndescription = \"a \\\"b\\\"\"\nhomepage = \"https://x.example\"\nlicense = \"MIT\"\n", program("artifacts = { linux-x86_64 = \"a\" }")));
+    let repo = repo("0.1.1", &format!("{}[program.homebrew]\ndescription = \"a \\\"b\\\"\"\nhomepage = \"https://x.example\"\nlicense = \"MIT\"\n", program("artifacts = { linux-x86_64 = \"a-v{version}\" }")));
     assert!(repo
         .stderr_of_failure(&["release", "version"])
         .contains("homebrew.description"));
-    let repo = self::repo("0.1.1", &format!("{}[program.scoop]\ndescription = \"d\"\nhomepage = \"https://x.example\"\nlicense = \"MIT\"\n", program("artifacts = { linux-x86_64 = \"a\" }")));
+    let repo = self::repo("0.1.1", &format!("{}[program.scoop]\ndescription = \"d\"\nhomepage = \"https://x.example\"\nlicense = \"MIT\"\n", program("artifacts = { linux-x86_64 = \"a-v{version}\" }")));
     assert!(repo
         .stderr_of_failure(&["release", "version"])
         .contains("[scoop] needs a windows platform"));
@@ -1644,8 +1706,8 @@ name = "multi"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
-artifacts = { linux-x86_64 = "multi-linux", macos-arm64 = "multi-macos", windows-x86_64 = "multi-windows.exe" }
-build = ["sh", "-c", "printf l > \"$CIDR_RELEASE_DIR/multi-linux\""]
+artifacts = { linux-x86_64 = "multi-v{version}-linux", macos-arm64 = "multi-v{version}-macos", windows-x86_64 = "multi-v{version}-windows.exe" }
+build = ["sh", "-c", "printf l > \"$CIDR_RELEASE_DIR/multi-v$CIDR_RELEASE_VERSION-linux\""]
 legs = { macos = ["true"], windows = ["true"] }
 
 [program.homebrew]
@@ -1832,7 +1894,7 @@ name = "w"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64", "windows-x86_64"]
-artifacts = { linux-x86_64 = "w-l", windows-x86_64 = "w.exe" }
+artifacts = { linux-x86_64 = "w-v{version}-l", windows-x86_64 = "w-v{version}.exe" }
 build = ["true"]
 legs = { windows = ["true"] }
 [program.scoop]
@@ -1889,18 +1951,22 @@ fn a_record_that_points_at_another_forge_never_reaches_the_tap() {
 #[test]
 fn a_build_that_forgets_the_asset_of_a_platform_no_leg_produces_is_refused_before_the_forge() {
     // Linux has no leg: its asset can only come from the build. The macOS asset may come from its leg.
-    let forgetful = PATCH_PROGRAM.replace("prog-linux-x86_64\\\"", "prog-linux-elsewhere\\\"");
+    let forgetful = PATCH_PROGRAM.replace(
+        "prog-v$CIDR_RELEASE_VERSION-linux-x86_64\\\"",
+        "prog-linux-elsewhere\\\"",
+    );
     assert_ne!(forgetful, PATCH_PROGRAM);
     let repo = repo("0.1.1", &forgetful);
     let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
     assert!(
-        error.contains("prog-linux-x86_64") && error.contains("no leg produces that platform"),
+        error.contains("prog-v0.1.1-linux-x86_64")
+            && error.contains("no leg produces that platform"),
         "{error}"
     );
     assert_eq!(repo.fake.count("GET") + repo.fake.count("POST"), 0);
     // A minor release whose build leaves no macOS asset is fine: the leg may bring it.
     let minor = MINOR_PROGRAM.replace(
-        " && printf 'macbin' > \\\"$CIDR_RELEASE_DIR/prog-macos-arm64\\\"",
+        " && printf 'macbin' > \\\"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-macos-arm64\\\"",
         "",
     );
     assert_ne!(minor, MINOR_PROGRAM);
@@ -2033,4 +2099,42 @@ fn a_status_with_the_right_digest_that_is_not_success_is_made_success_once() {
     );
     repo.ok(&["release", "promote"]);
     assert_eq!(repo.fake.with(|s| s.status_writes.len()), 1);
+}
+
+/// The upload names the public tag in the job's outputs beside the version, so a later job takes it as it is: `v<version>`
+/// for a single program, `<name>-v<version>` for one that declares itself a product (the tag rule lives only here).
+#[test]
+fn the_upload_names_the_public_tag_in_the_job_outputs() {
+    for (declaration, tag) in [("", "v0.1.1"), ("product = true\n", "cbkp-v0.1.1")] {
+        let programs = format!(
+            r#"
+[[program]]
+name = "cbkp"
+kind = "binary"
+{declaration}version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = {{ linux-x86_64 = "cbkp-v{{version}}-linux" }}
+build = ["sh", "-c", "printf b > \"$CIDR_RELEASE_DIR/cbkp-v$CIDR_RELEASE_VERSION-linux\""]
+"#
+        );
+        let repo = repo("0.1.1", &programs);
+        repo.build();
+        let outputs = repo.work("outputs");
+        let args = ["release", "upload", "--from", &repo.out()];
+        let out = repo
+            .command(&args)
+            .env("GITHUB_OUTPUT", &outputs)
+            .output()
+            .unwrap();
+        Repo::succeeded(&args, out);
+        let written = std::fs::read_to_string(&outputs).unwrap();
+        assert!(
+            written.lines().any(|line| line == "version=0.1.1"),
+            "{written}"
+        );
+        assert!(
+            written.lines().any(|line| line == format!("tag={tag}")),
+            "{written}"
+        );
+    }
 }

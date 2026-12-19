@@ -318,7 +318,7 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"             # Cargo.toml, package.json or pyproject.toml (a path inside the repository)
 platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]   # or supported = [...] (catalog ids, tiered)
-artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64", macos-arm64 = "prog-v{version}-macos-arm64", windows-x86_64 = "prog-v{version}-windows-x86_64.exe" }
+artifacts = { linux-x86_64 = ["prog-v{version}-linux-x86_64", "other-v{version}-linux-x86_64", { upstream = "bundle-4.51-linux-amd64.tar.gz" }], macos-arm64 = "prog-v{version}-macos-arm64", windows-x86_64 = "prog-v{version}-windows-x86_64.exe" }
 build = ["sh", ".ci/release-build.sh"]           # argv, no shell; leaves the files in $CIDR_RELEASE_DIR
 legs = { macos = ["sh", ".ci/leg-macos.sh"], windows = ["sh", ".ci/leg-windows.sh"] }
 seal = ["sh", ".ci/seal.sh"]       # optional: derives the manifests from the complete draft
@@ -348,10 +348,11 @@ notes = true                       # the release notes end with "Security and de
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `name`, `kind` | yes | The program; `kind = "binary"`. With several binary programs each is a product (a name of lowercase letters and digits, starting with a letter): its draft is `build-<name>-<commit>` and its tag `<name>-v<version>`; a single program releases as `build-<commit>` and `v<version>`. |
+| `name`, `kind` | yes | The program; `kind = "binary"`. With several binary programs each is a product (a name of lowercase letters and digits, starting with a letter): its draft is `build-<name>-<commit>` and its tag `<name>-v<version>`; a single program releases as `build-<commit>` and `v<version>`, unless it declares `product` (next row). |
+| `product` | no | `product = true` makes even a single binary program a product: draft `build-<name>-<commit>`, tag `<name>-v<version>`; its name must be a product name. With several binary programs every program is a product, so `product = false` there is refused. Absent keeps the old rule. |
 | `version` | yes | The file the version is read from (a literal version; workspace inheritance is followed; dynamic versions are refused). |
 | `platforms` or `supported` | one of them | `platforms` lists every platform of a full release (`linux-x86_64` required): a patch builds `linux-x86_64` alone, a minor or major every platform. `supported` lists catalog ids (`linux-x64`, `macos-arm64`) and the release-platforms catalog decides which a release builds: a patch builds tier `vip`, a minor `vip` and `major`, a major everything. |
-| `artifacts` | yes | The file a user installs on each declared platform: platform to name, `{version}` for the version. A platform with no entry is refused when the program is read; a release whose plan holds a platform without its asset is refused at `stage` and `promote`. |
+| `artifacts` | yes | The files a user installs on each declared platform: platform to one name, or to a list of entries. An own entry is a name with `{version}` for the version and no other placeholder (a forgotten `{version}` is refused); an `{ upstream = "<name>" }` entry pins an upstream bundle under its plain name, with no placeholder at all. A platform with no entry (or an empty list) is refused when the program is read, and a name may appear only once in the whole program; a release whose plan holds a platform without all of its entries is refused at `stage` and `promote`. |
 | `build` | yes | The build command (argv). |
 | `legs` | per OS of `platforms` | The command each platform leg runs on its label (`windows`, `macos`). |
 | `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion and may only replace the declared manifests. |
@@ -411,7 +412,7 @@ download it for the seal, and `upload` keeps one a failed promotion left.
 ### Package managers: Homebrew and Scoop
 
 The formula and the manifest are generated, never edited: pure functions of the release record and the few fields the program
-declares (`src/release/channels/`, golden files in `tests/golden/`). The assets must be bare executables, one file per platform.
+declares (`src/release/channels/`, golden files in `tests/golden/`). The assets must be bare executables, one own file per platform: a platform a channel publishes with several own entries is refused by that channel (the deb channel likewise), and upstream entries are never what such a channel installs.
 
 | | Homebrew | Scoop |
 | --- | --- | --- |
@@ -444,7 +445,7 @@ the same forge with one commit named `Update <program> to <version>`, or none wh
 | --- | --- |
 | `preflight` | refuse a release that must not start: the commit is not the tip of `main`, the tag `v<version>` exists as a release or a tag, the commit's `ccid/verdict` status is red |
 | `build --out DIR` | run the build command; leave `DIR/files` (the release's files), `DIR/files.sums` and `DIR/build.json` (program, version, commit) |
-| `upload --from DIR` | check that `DIR` is what `build` left (the commit, the program, the version, exactly the recorded files and sums), preflight, then make the draft `build-<commit>` (target: the commit) and upload every file, each checked by size on the release (a part the forge kept of a broken upload is removed and the file uploaded again, four attempts); a rerun resumes: held files must have exactly this run's bytes, receipts, leg markers and the `SHA256SUMS` of a promotion that failed are kept; a draft that holds one name twice is refused |
+| `upload --from DIR` | check that `DIR` is what `build` left (the commit, the program, the version, exactly the recorded files and sums), preflight, then make the draft `build-<commit>` (target: the commit) and upload every file, each checked by size on the release (a part the forge kept of a broken upload is removed and the file uploaded again, four attempts); a rerun resumes: held files must have exactly this run's bytes, receipts, leg markers and the `SHA256SUMS` of a promotion that failed are kept; a draft that holds one name twice is refused. When the runner provides `$GITHUB_OUTPUT`, it writes `released`, `legs`, `version`, `tag` (the public tag the release will carry, so a later job takes it as it is and never derives it again) and `class` |
 | `leg fetch <os> --work DIR` | the draft's files into `DIR/in`, an empty `DIR/out` (nothing to do when this version holds no platform of that OS) |
 | `leg run <os> --work DIR` | the leg command, with `$CIDR_RELEASE_IN` (the draft's files) and `$CIDR_RELEASE_DIR` (`DIR/out`, where it leaves what it makes) |
 | `leg put <os> --work DIR` | put `DIR/out` into the draft and then the marker `leg-<os>.done` that names the commit. A leg adds files and replaces its own receipts and the manifests; it never replaces a built file |

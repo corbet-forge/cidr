@@ -35,7 +35,7 @@ pub mod settle;
 pub mod tiers;
 pub mod version;
 
-use crate::decl::BinaryDecl;
+use crate::decl::{ArtifactEntry, BinaryDecl};
 use crate::{Error, Result};
 pub use cidf::draft::{plain_asset_name, SUMS};
 
@@ -64,6 +64,14 @@ pub const RECORD: &str = "release-record.json";
 /// The asset a platform's template names for `version`.
 pub fn artifact_name(template: &str, version: &str) -> String {
     template.replace("{version}", version)
+}
+
+/// The file an `artifacts` entry names for `version` (an upstream bundle keeps its name).
+pub fn entry_name(entry: &ArtifactEntry, version: &str) -> String {
+    match entry {
+        ArtifactEntry::Own(template) => artifact_name(template, version),
+        ArtifactEntry::Upstream(name) => name.clone(),
+    }
 }
 
 /// The product names that would make a leg's name ambiguous.
@@ -334,7 +342,7 @@ fn validate_packages(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Every declared platform has the asset a user installs there, under a name nothing else in the release can have.
+/// Every declared platform has the assets a user installs there, under names nothing else in the release can have.
 fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
     let name = &config.name;
     for platform in platforms {
@@ -345,30 +353,55 @@ fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
         }
     }
     let mut seen: Vec<String> = Vec::new();
-    for (platform, template) in &config.artifacts {
+    for (platform, entries) in &config.artifacts {
         if !platforms.contains(platform) {
             return Err(refused(format!(
                 "program {name}: artifacts names {platform}, which is not a declared platform"
             )));
         }
-        let rest = template.replace("{version}", "");
-        if rest.contains(['{', '}']) {
+        if entries.is_empty() {
             return Err(refused(format!(
-                "program {name}: artifacts.{platform}: {template:?} may hold {{version}} and no other placeholder"
+                "program {name}: artifacts.{platform} is an empty list: every declared platform has at least one entry"
             )));
         }
-        let file = artifact_name(template, "0.0.0");
-        if !plain_asset_name(&file) || file == SUMS || file == RECORD || flow::is_marker(&file) {
-            return Err(refused(format!(
-                "program {name}: artifacts.{platform}: {template:?} is not a plain asset name cidr does not keep for itself"
-            )));
+        for entry in entries {
+            let template = entry.template();
+            match entry {
+                ArtifactEntry::Own(template) => {
+                    if !template.contains("{version}") {
+                        return Err(refused(format!(
+                            "program {name}: artifacts.{platform}: {template:?} must hold {{version}}: an own file name carries the released version (a pinned upstream bundle is {{ upstream = \"<name>\" }})"
+                        )));
+                    }
+                    let rest = template.replace("{version}", "");
+                    if rest.contains(['{', '}']) {
+                        return Err(refused(format!(
+                            "program {name}: artifacts.{platform}: {template:?} may hold {{version}} and no other placeholder"
+                        )));
+                    }
+                }
+                ArtifactEntry::Upstream(template) => {
+                    if template.contains('{') {
+                        return Err(refused(format!(
+                            "program {name}: artifacts.{platform}: the upstream name {template:?} holds no placeholder"
+                        )));
+                    }
+                }
+            }
+            let file = entry_name(entry, "0.0.0");
+            if !plain_asset_name(&file) || file == SUMS || file == RECORD || flow::is_marker(&file)
+            {
+                return Err(refused(format!(
+                    "program {name}: artifacts.{platform}: {template:?} is not a plain asset name cidr does not keep for itself"
+                )));
+            }
+            if seen.contains(&file) {
+                return Err(refused(format!(
+                    "program {name}: artifacts.{platform}: {template:?} names the same asset as another entry"
+                )));
+            }
+            seen.push(file);
         }
-        if seen.contains(&file) {
-            return Err(refused(format!(
-                "program {name}: artifacts.{platform}: {template:?} names the same asset as another platform"
-            )));
-        }
-        seen.push(file);
     }
     let plain = |value: &str| {
         !value.is_empty()
@@ -444,6 +477,45 @@ fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
 }
 
 impl Config {
+    /// The files `platform` holds for `version`, in declaration order (own entries with the version put in, upstream
+    /// entries under their pinned name).
+    pub fn artifact_names(&self, platform: &str, version: &str) -> Option<Vec<String>> {
+        let entries = self.artifacts.get(platform)?;
+        Some(
+            entries
+                .iter()
+                .map(|entry| entry_name(entry, version))
+                .collect(),
+        )
+    }
+
+    /// Whether any entry of `platform` is an upstream bundle.
+    pub fn platform_has_upstream(&self, platform: &str) -> bool {
+        self.artifacts
+            .get(platform)
+            .is_some_and(|entries| entries.iter().any(ArtifactEntry::is_upstream))
+    }
+
+    /// The number of own (non-upstream) entries of `platform`.
+    pub fn own_artifact_count(&self, platform: &str) -> usize {
+        self.artifacts.get(platform).map_or(0, |entries| {
+            entries.iter().filter(|e| !e.is_upstream()).count()
+        })
+    }
+
+    /// The names of the own entries of `platform` for `version` (upstream bundles excluded).
+    pub fn own_artifact_names(&self, platform: &str, version: &str) -> Vec<String> {
+        self.artifacts
+            .get(platform)
+            .map_or_else(Vec::new, |entries| {
+                entries
+                    .iter()
+                    .filter(|e| !e.is_upstream())
+                    .map(|entry| entry_name(entry, version))
+                    .collect()
+            })
+    }
+
     /// The prefix of the draft tag: `build-<commit>` or, for a product, `build-<product>-<commit>`.
     pub fn draft_prefix(&self) -> String {
         match &self.product {
@@ -766,6 +838,31 @@ mod tests {
             "channels = [\"scoop\"]\n",
         ] {
             assert!(validate(&config(&format!("{FULL}{bad}"))).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn several_files_per_platform_and_upstream_entries_are_checked() {
+        let ok = config(
+            "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [\"cimx-v{version}-x86_64-unknown-linux-musl\", \"immich-mount-v{version}-x86_64-unknown-linux-musl\", { upstream = \"seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz\" }] }\n",
+        );
+        validate(&ok).unwrap();
+        assert_eq!(
+            ok.artifact_names("linux-x86_64", "1.2.3"),
+            Some(vec![
+                "cimx-v1.2.3-x86_64-unknown-linux-musl".to_owned(),
+                "immich-mount-v1.2.3-x86_64-unknown-linux-musl".to_owned(),
+                "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned(),
+            ])
+        );
+        for bad in [
+            "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [] }\n",
+            "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = \"prog-linux\" }\n",
+            "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [\"prog-v{version}-linux\", \"prog-v{version}-linux\"] }\n",
+            "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [{ upstream = \"bundle-{version}.tar.gz\" }] }\n",
+            "platforms = [\"linux-x86_64\", \"macos-arm64\"]\nlegs = { macos = [\"m\"] }\nartifacts = { linux-x86_64 = \"same-v{version}\", macos-arm64 = \"same-v{version}\" }\n",
+        ] {
+            assert!(validate(&config(bad)).is_err(), "{bad}");
         }
     }
 

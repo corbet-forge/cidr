@@ -843,7 +843,7 @@ mod tests {
 
     fn table(packages: &str, channels: &str) -> BinaryDecl {
         let text = format!(
-            "schema = 1\n[[program]]\nname = \"prog\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = {{ linux-x86_64 = \"prog-linux\" }}\nbuild = [\"true\"]\nchannels = [{channels}]\npackages = [{packages}]\n"
+            "schema = 1\n[[program]]\nname = \"prog\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = {{ linux-x86_64 = \"prog-v{{version}}-linux\" }}\nbuild = [\"true\"]\nchannels = [{channels}]\npackages = [{packages}]\n"
         );
         crate::decl::parse(&text).unwrap().programs[0]
             .binary

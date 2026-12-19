@@ -59,7 +59,7 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64", "macos-arm64"]
-artifacts = { linux-x86_64 = "prog-linux-x86_64", macos-arm64 = "prog-macos-arm64" }
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64", macos-arm64 = "prog-v{version}-macos-arm64" }
 build = ["true"]
 legs = { macos = ["true"] }
 channels = ["crates", "homebrew", "deb"]
@@ -131,9 +131,17 @@ impl Rig {
             sha256: sha256(bytes),
             url: format!("{base}/o/r/releases/download/{TAG}/{name}"),
         };
-        let mut assets = vec![asset("prog-linux-x86_64", Some("linux-x86_64"), &linux)];
+        let mut assets = vec![asset(
+            &format!("prog-v{version}-linux-x86_64"),
+            Some("linux-x86_64"),
+            &linux,
+        )];
         if both_platforms {
-            assets.push(asset("prog-macos-arm64", Some("macos-arm64"), &mac));
+            assets.push(asset(
+                &format!("prog-v{version}-macos-arm64"),
+                Some("macos-arm64"),
+                &mac,
+            ));
         }
         let record = Record {
             schema: 1,
@@ -155,14 +163,14 @@ impl Rig {
         };
         let record_bytes = record.to_json().unwrap().into_bytes();
         let mut files: Vec<(String, Vec<u8>)> = vec![
-            ("prog-linux-x86_64".into(), linux),
+            (format!("prog-v{version}-linux-x86_64"), linux),
             // A file of the release under the crate's name that is not the build unit's: no channel may take it.
             ("thing-1.2.0.crate".into(), b"a replaced crate".to_vec()),
             (DEB_FILE.into(), DEB_BYTES.to_vec()),
             ("release-record.json".into(), record_bytes),
         ];
         if both_platforms {
-            files.push(("prog-macos-arm64".into(), mac));
+            files.push((format!("prog-v{version}-macos-arm64"), mac));
         }
         files.sort();
         let sums: String = files
@@ -1202,13 +1210,13 @@ name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog-linux-x86_64" }
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
 build = ["sh", "build.sh"]
 channels = ["crates"]
 packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate" }]
 "#;
 
-const BUILD_SH: &str = "printf linux > \"$CIDR_RELEASE_DIR/prog-linux-x86_64\"\ncp crate.bin \"$CIDR_RELEASE_DIR/thing-$CIDR_RELEASE_VERSION.crate\"\n";
+const BUILD_SH: &str = "printf linux > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\"\ncp crate.bin \"$CIDR_RELEASE_DIR/thing-$CIDR_RELEASE_VERSION.crate\"\n";
 
 const PERMIT_CRATES: &str =
     "schema = 1\n\n[[repository]]\nname = \"o/r\"\nchannels = [\"crates\"]\n";
@@ -1402,7 +1410,7 @@ fn the_build_unit_refuses_what_it_must_not_build() {
     // A build that leaves no file of the declared package.
     let (empty, empty_sha) = source_repository(
         SOURCE_TABLE,
-        "printf linux > \"$CIDR_RELEASE_DIR/prog-linux-x86_64\"\n",
+        "printf linux > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\"\n",
     );
     let rig = Rig::at(SOURCE_TABLE, PERMIT_CRATES, false, &empty_sha);
     std::fs::remove_dir_all(rig.spool()).unwrap();
@@ -1830,7 +1838,7 @@ fn a_record_whose_version_is_not_the_signed_tags_is_refused_before_the_spool_is_
     });
     // A table that makes several programs products makes the tag `prog-v1.2.0`, which this record is not.
     let two = format!(
-        "{TABLE}\n[[program]]\nname = \"other\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = {{ linux-x86_64 = \"other-linux-x86_64\" }}\nbuild = [\"true\"]\n"
+        "{TABLE}\n[[program]]\nname = \"other\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = {{ linux-x86_64 = \"other-v{{version}}-linux-x86_64\" }}\nbuild = [\"true\"]\n"
     );
     let rig = Rig::with(&two, PERMIT, true);
     refused_with(&rig, "the table makes the tag of that version prog-v1.2.0");

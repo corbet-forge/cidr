@@ -114,10 +114,13 @@ pub struct BinaryDecl {
     /// A file of the repository whose text is the body of the release (default: one generated line).
     #[serde(default)]
     pub notes: Option<String>,
-    /// The asset a user installs on each platform: platform -> file name, with `{version}` for the released version
-    /// (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`). Every declared platform needs one; promotion
-    /// refuses a release whose plan holds a platform without its asset, and the release record names each platform's asset.
-    pub artifacts: std::collections::BTreeMap<String, String>,
+    /// The assets a user installs on each platform: platform -> one file name or a list of them. An own file name
+    /// holds `{version}` for the released version (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`); a
+    /// `{ upstream = "<name>" }` entry pins an upstream bundle under its own name. Every declared platform needs at
+    /// least one entry; promotion refuses a release whose plan holds a platform without all of its entries, and the
+    /// release record names each file with its platform.
+    #[serde(deserialize_with = "de_artifacts")]
+    pub artifacts: std::collections::BTreeMap<String, Vec<ArtifactEntry>>,
     /// Where the release goes besides the forge: `crates`, `npm`, `pypi`, `jsr`, `aur`, `homebrew`, `scoop`, `typst`, `deb`.
     /// `cidr release publish` publishes these (the permit decides which are allowed).
     #[serde(default)]
@@ -133,9 +136,93 @@ pub struct BinaryDecl {
     /// The Scoop manifest generated from the release record (`cidr release tap scoop`).
     #[serde(default)]
     pub scoop: Option<ScoopDecl>,
-    /// The product name of a repository that declares several binary programs (set by the reader, never declared).
+    /// Whether this single binary program releases as a product (`build-<name>-<commit>`, `<name>-v<version>`); with
+    /// several binary programs every program is a product and `product = false` is refused. Absent keeps the old rule:
+    /// a product only when several binary programs are declared.
+    #[serde(default, rename = "product")]
+    pub declared_product: Option<bool>,
+    /// The product name of a repository that declares several binary programs, or of a single program that declares
+    /// `product = true` (set by the reader, never declared).
     #[serde(skip)]
     pub product: Option<String>,
+}
+
+/// One entry of a platform's `artifacts`: an own file name (with `{version}`) or a pinned upstream bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactEntry {
+    /// An own file name; `{version}` stands for the released version.
+    Own(String),
+    /// A pinned upstream bundle, under its own name (no placeholder).
+    Upstream(String),
+}
+
+impl ArtifactEntry {
+    /// The name template of this entry, or the pinned name itself for an upstream bundle.
+    pub fn template(&self) -> &str {
+        match self {
+            ArtifactEntry::Own(template) | ArtifactEntry::Upstream(template) => template,
+        }
+    }
+
+    /// Whether this entry is an upstream bundle.
+    pub fn is_upstream(&self) -> bool {
+        matches!(self, ArtifactEntry::Upstream(_))
+    }
+}
+
+/// One platform's `artifacts` value: one entry, or a list of entries.
+fn de_artifacts<'de, D>(
+    deserializer: D,
+) -> std::result::Result<std::collections::BTreeMap<String, Vec<ArtifactEntry>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let map = std::collections::BTreeMap::<String, toml::Value>::deserialize(deserializer)?;
+    let mut out = std::collections::BTreeMap::new();
+    for (platform, value) in map {
+        let entries = match value {
+            toml::Value::Array(list) => list
+                .into_iter()
+                .map(ArtifactEntry::from_value)
+                .collect::<std::result::Result<Vec<_>, String>>()
+                .map_err(D::Error::custom)?,
+            other => vec![ArtifactEntry::from_value(other).map_err(D::Error::custom)?],
+        };
+        out.insert(platform, entries);
+    }
+    Ok(out)
+}
+
+impl ArtifactEntry {
+    fn from_value(value: toml::Value) -> std::result::Result<Self, String> {
+        match value {
+            toml::Value::String(name) => Ok(ArtifactEntry::Own(name)),
+            toml::Value::Table(table) => {
+                if table.len() != 1 {
+                    return Err("an artifacts entry table must hold upstream alone".to_owned());
+                }
+                let name = table
+                    .get("upstream")
+                    .and_then(toml::Value::as_str)
+                    .ok_or_else(|| {
+                        "an artifacts entry table must hold upstream alone".to_owned()
+                    })?;
+                Ok(ArtifactEntry::Upstream(name.to_owned()))
+            }
+            _ => Err("an artifacts entry is a file name or { upstream = \"<name>\" }".to_owned()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ArtifactEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        ArtifactEntry::from_value(toml::Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
 }
 
 /// One package a program's build leaves for a package channel.
@@ -343,11 +430,18 @@ fn build(raw: RawFile) -> Result<ReleaseDecl> {
             binary,
         });
     }
-    // Several binary programs are products: each releases under its own name.
+    // Several binary programs are products: each releases under its own name. A single program may declare
+    // `product = true` to release as a product too; `product = false` beside several programs is refused.
     let several = programs.iter().filter(|p| p.binary.is_some()).count() > 1;
-    if several {
-        for program in &mut programs {
-            if let Some(binary) = &mut program.binary {
+    for program in &mut programs {
+        if let Some(binary) = &mut program.binary {
+            if several && binary.declared_product == Some(false) {
+                return Err(Error::Refused(format!(
+                    "binary program {}: product = false cannot be honoured beside several binary programs: each is a product",
+                    binary.name
+                )));
+            }
+            if several || binary.declared_product == Some(true) {
                 if !crate::release::plain_product(&binary.name) {
                     return Err(Error::Refused(format!(
                         "binary program {}: with several binary programs each is a product, and a product name is lowercase letters and digits, starting with a letter (not promote, windows or macos)",
@@ -742,6 +836,61 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
     }
 
     #[test]
+    fn a_single_program_may_declare_itself_a_product() {
+        // The three tags the old flow gave a single product program must not change.
+        for (name, artifact, check, tag) in [
+            (
+                "cbkp",
+                "cbkp-v{version}-x86_64-unknown-linux-musl",
+                "cbkp-release-build",
+                "cbkp-v1.2.3",
+            ),
+            (
+                "cnfr",
+                "infra-v{version}-x86_64-unknown-linux-musl",
+                "cnfr-release-build",
+                "cnfr-v1.2.3",
+            ),
+            (
+                "csec",
+                "vars-v{version}-x86_64-unknown-linux-musl",
+                "csec-release-build",
+                "csec-v1.2.3",
+            ),
+        ] {
+            let body = |product: bool| {
+                let flag = if product { "product = true\n" } else { "" };
+                format!(
+                    "schema = 1\n[[program]]\nname = \"{name}\"\nkind = \"binary\"\nversion = \"{name}/Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"ccid\", \"check\", \"--repo\", \".\", \"--check\", \"{check}\"]\nartifacts = {{ linux-x86_64 = \"{artifact}\" }}\n{flag}"
+                )
+            };
+            let release = parse(&body(true)).unwrap();
+            let binary = release.programs[0].binary.as_ref().unwrap();
+            assert_eq!(binary.product.as_deref(), Some(name), "{name}");
+            assert_eq!(binary.public_tag(&"1.2.3"), tag, "{name}");
+            assert_eq!(binary.draft_prefix(), format!("build-{name}-"), "{name}");
+            let plain = parse(&body(false)).unwrap();
+            let binary = plain.programs[0].binary.as_ref().unwrap();
+            assert_eq!(binary.product, None, "{name}");
+            assert_eq!(binary.public_tag(&"1.2.3"), "v1.2.3", "{name}");
+            assert_eq!(binary.draft_prefix(), "build-", "{name}");
+        }
+        // `product = false` beside several programs cannot be honoured; a bad product name is refused as with several.
+        let both = format!(
+            "schema = 1\n{BINARY}product = false\n[[program]]\nname = \"tui\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = \"tui-v{{version}}-linux\" }}\n"
+        );
+        assert!(parse(&both)
+            .unwrap_err()
+            .to_string()
+            .contains("product = false"));
+        let bad_name = "schema = 1\n[[program]]\nname = \"cdct-tray\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nproduct = true\nartifacts = { linux-x86_64 = \"tray-v{version}-linux\" }\n";
+        assert!(parse(bad_name)
+            .unwrap_err()
+            .to_string()
+            .contains("product name"));
+    }
+
+    #[test]
     fn refuses_an_unknown_binary_key_and_a_binary_without_a_build() {
         let tmp = tempfile::tempdir().unwrap();
         write_release(
@@ -754,7 +903,7 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
             .contains("surprise"));
         write_release(
             tmp.path(),
-            "schema = 1\n[[program]]\nname = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = \"p\" }\n",
+            "schema = 1\n[[program]]\nname = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = \"p-v{version}\" }\n",
         );
         assert!(load(tmp.path()).unwrap_err().to_string().contains("build"));
     }

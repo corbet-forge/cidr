@@ -7,7 +7,7 @@
 use super::binding;
 use super::forge::{require_tokenless, Forge};
 use super::settle::settle_existing;
-use super::{artifact_name, record, security, version, Config, Plan, RECORD, SUMS};
+use super::{entry_name, record, security, version, Config, Plan, RECORD, SUMS};
 use crate::{Error, Result};
 use cidf::draft::{self, snapshot, sums_text, valid_sha};
 use cidf::StatusState;
@@ -496,11 +496,12 @@ fn require_built_assets(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<
         if job.config.legs.contains_key(super::os_of(platform)) {
             continue;
         }
-        let name = artifact_of(job, platform)?;
-        if !files.contains_key(&name) {
-            return Err(refused(format!(
-                "the build left no {name}, the asset of the {platform} platform of this release, and no leg produces that platform"
-            )));
+        for name in artifacts_of(job, platform)? {
+            if !files.contains_key(&name) {
+                return Err(refused(format!(
+                    "the build left no {name}, the asset of the {platform} platform of this release, and no leg produces that platform"
+                )));
+            }
         }
     }
     Ok(())
@@ -627,6 +628,9 @@ pub fn upload(repo: &Path, program: Option<&str>, from: &Path, forge: &Forge) ->
         ("released", "true".into()),
         ("legs", job.plan.legs.join(" ")),
         ("version", job.plan.version.to_string()),
+        // The public tag the release will carry: the one rule (`v<version>`, or `<product>-v<version>`) lives here, and a
+        // later job (the hand-off to the publication unit) takes the tag as it is instead of deriving it again.
+        ("tag", job.public_tag()),
         ("class", job.plan.class.to_string()),
     ]);
     Ok(ExitCode::SUCCESS)
@@ -878,15 +882,18 @@ fn staged(work: &Path, job: &Job) -> Result<Staged> {
     Ok(staged)
 }
 
-/// The asset a user installs on `platform` in this release.
-fn artifact_of(job: &Job, platform: &str) -> Result<String> {
-    let template = job.config.artifacts.get(platform).ok_or_else(|| {
+/// The assets a user installs on `platform` in this release.
+fn artifacts_of(job: &Job, platform: &str) -> Result<Vec<String>> {
+    let entries = job.config.artifacts.get(platform).ok_or_else(|| {
         refused(format!(
             "program {}: artifacts names no asset for the platform {platform}",
             job.config.name
         ))
     })?;
-    Ok(artifact_name(template, &job.plan.version.to_string()))
+    Ok(entries
+        .iter()
+        .map(|entry| entry_name(entry, &job.plan.version.to_string()))
+        .collect())
 }
 
 /// Every declared leg has left its marker in the draft, naming this commit. A marker that is gone is accepted only for a
@@ -1012,11 +1019,12 @@ pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> 
     draft.require_draft()?;
     let legs_verified = require_legs(&draft, &job, &[])?;
     for platform in &job.plan.platforms {
-        let name = artifact_of(&job, platform)?;
-        if draft.release().file(&name).is_none() {
-            return Err(refused(format!(
-                "the draft does not hold {name}, the asset of the {platform} platform of this release: nothing is promoted"
-            )));
+        for name in artifacts_of(&job, platform)? {
+            if draft.release().file(&name).is_none() {
+                return Err(refused(format!(
+                    "the draft does not hold {name}, the asset of the {platform} platform of this release: nothing is promoted"
+                )));
+            }
         }
     }
     let dir = work.join("draft");
@@ -1137,7 +1145,7 @@ pub fn promote(
         }
     }
     for platform in &job.plan.platforms {
-        artifact_of(&job, platform)?;
+        artifacts_of(&job, platform)?;
     }
     let repository = format!("{}/{}", forge.repo.owner, forge.repo.name);
     let release_record = record::build(

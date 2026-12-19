@@ -74,7 +74,7 @@ pub fn generate(
             })?;
             Ok((
                 homebrew::path(decl, &config.name),
-                homebrew::formula(record, decl, &config.name)?,
+                homebrew::formula_own(record, decl, &config.name, Some(config))?,
             ))
         }
         Manager::Scoop => {
@@ -84,7 +84,7 @@ pub fn generate(
                 .ok_or_else(|| refused(format!("program {} declares no [scoop]", config.name)))?;
             Ok((
                 scoop::path(decl, &config.name),
-                scoop::manifest(record, decl, &config.name)?,
+                scoop::manifest_own(record, decl, &config.name, Some(config))?,
             ))
         }
     }
