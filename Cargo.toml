@@ -25,7 +25,7 @@ sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
-toml = "0.8"
+toml = "1.0"
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf.git", rev = "a56350f280e7e4d561acb81427a92a79907cb888" }
 walkdir = "3"
 sha1 = "0.10"
