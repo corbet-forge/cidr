@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# The files of a cidr release, made by the release run (`ccid release build`; the tests ran on the commit):
+# The files of a cidr release, made by the release run (`cidr release build`; the tests ran on the commit):
 #   cidr   one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named
 #          cidr-v<version>-x86_64-unknown-linux-musl. It runs git from PATH.
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
-: "${CCID_RELEASE_DIR:?run by ccid release build}"
-: "${CCID_RELEASE_VERSION:?run by ccid release build}"
+: "${CIDR_RELEASE_DIR:?run by cidr release build}"
+: "${CIDR_RELEASE_VERSION:?run by cidr release build}"
 target=x86_64-unknown-linux-musl
 root=$(git rev-parse --show-toplevel)
 work=$(mktemp -d)
@@ -44,13 +44,13 @@ if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
 fi
 export CC_x86_64_unknown_linux_musl
 
-grep -q "^version = \"$CCID_RELEASE_VERSION\"$" "$work/Cargo.toml" || { echo "Cargo.toml does not say version $CCID_RELEASE_VERSION" >&2; exit 1; }
+grep -q "^version = \"$CIDR_RELEASE_VERSION\"$" "$work/Cargo.toml" || { echo "Cargo.toml does not say version $CIDR_RELEASE_VERSION" >&2; exit 1; }
 # The toolchain is part of what the checksum means: say which one made this file.
 rustc -vV >&2
 "$CC_x86_64_unknown_linux_musl" --version | head -n 1 >&2
 cd "$work"
 cargo build --locked --release --target "$target"
-out="$CCID_RELEASE_DIR/cidr-v${CCID_RELEASE_VERSION}-$target"
+out="$CIDR_RELEASE_DIR/cidr-v${CIDR_RELEASE_VERSION}-$target"
 install -m 0755 "$CARGO_TARGET_DIR/$target/release/cidr" "$out"
 # A release binary must be static and carry no build path.
 file -b "$out" | grep -q 'static' || { echo "$out is not statically linked: $(file -b "$out")" >&2; exit 1; }
