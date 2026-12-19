@@ -27,16 +27,13 @@ done
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot/lib/rustlib/$host/bin/rust-lld"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C strip=symbols ${remap[*]}"
 
-# cidr links aws-lc (C code, through rustls in cidf), so the musl target needs a C compiler for musl besides the toolchain's own linker:
-# the job's environment may name one (CC_x86_64_unknown_linux_musl) or carry one on PATH; else the same compiler is taken from nixpkgs.
+# cidr links aws-lc (C code, through rustls in cidf), so the musl target needs a C compiler for musl besides the toolchain's own linker.
+# The compiler is part of the checksum, so it is fixed: the job's environment may name one (CC_x86_64_unknown_linux_musl, the only
+# override); otherwise it is the one of nixpkgs at the revision infra's flake.lock holds for its `nixpkgs` input (verified by its narHash),
+# never a musl-gcc that happens to be on PATH and never a moving name.
 if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
-  for cc in x86_64-unknown-linux-musl-gcc x86_64-linux-musl-gcc musl-gcc; do
-    if command -v "$cc" >/dev/null 2>&1; then CC_x86_64_unknown_linux_musl=$(command -v "$cc"); break; fi
-  done
-fi
-if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
-  cc_out=$(nix build --no-link --print-out-paths 'nixpkgs#pkgsCross.musl64.stdenv.cc^out') \
-    || { echo "no C compiler for x86_64-unknown-linux-musl: set CC_x86_64_unknown_linux_musl or put musl-gcc on PATH" >&2; exit 1; }
+  cc_out=$(nix build --no-link --print-out-paths 'github:NixOS/nixpkgs/a32edd7654519351e48e80372a928df336394670?narHash=sha256-RjR8AyvGlWuw16XRj7C1YDEw4E27ciuyPeB2nDMzgTU%3D#pkgsCross.musl64.stdenv.cc^out') \
+    || { echo "no C compiler for x86_64-unknown-linux-musl: set CC_x86_64_unknown_linux_musl" >&2; exit 1; }
   CC_x86_64_unknown_linux_musl="$cc_out/bin/x86_64-unknown-linux-musl-gcc"
 fi
 export CC_x86_64_unknown_linux_musl
