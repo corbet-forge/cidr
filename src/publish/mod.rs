@@ -521,6 +521,22 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             ))
         })?
         .clone();
+    // The record is a file of the release, which a job of the repository can write: the version that goes to a registry is
+    // the one in the name of the tag the owner signed (the gate above), by the table's own rule for a tag, and the product is
+    // the table's.
+    let public_tag = config.public_tag(&record.version);
+    if record.tag != public_tag {
+        return Err(refused(format!(
+            "the release record says version {} for the tag {}; the table makes the tag of that version {public_tag}",
+            record.version, record.tag
+        )));
+    }
+    if record.product != config.product {
+        return Err(refused(format!(
+            "the release record names the product {:?}, the table {:?}",
+            record.product, config.product
+        )));
+    }
     let channels = permit::effective(&entry, &config.channels)?;
     // The package channels take their bytes from the build unit's spool and nothing else: a release asset is no source for
     // what goes to a registry under a key. The spool is checked now, before any credential of theirs is read.
@@ -528,16 +544,28 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
         .iter()
         .any(|channel| spool::SPOOL_REGISTRIES.contains(&channel.as_str()))
     {
-        let config = options.from.as_ref().ok_or_else(|| {
+        let from = options.from.as_ref().ok_or_else(|| {
             refused(
                 "the table asks for a package channel (crates, npm, pypi, aur): its bytes come only from the build unit's spool; give --from DIR and --build-owner ACCOUNT",
             )
         })?;
-        let opened = spool::PackageSpool::open(config)?;
+        let opened = spool::PackageSpool::open(from)?;
         opened.for_release(&record, &verified.commit)?;
+        // The manifest is the build account's own file: the packages it names are the table's, read above by this unit, or the
+        // run is refused here, before any credential of a registry is read.
+        let package_channels: Vec<String> = channels
+            .iter()
+            .filter(|c| spool::SPOOL_REGISTRIES.contains(&c.as_str()))
+            .cloned()
+            .collect();
+        opened.matches_table(&spool::declared_files(
+            &config,
+            &package_channels,
+            &record.version,
+        )?)?;
         eprintln!(
             "cidr release publish: gate spool: {} is the build unit's, for {}",
-            config.dir.display(),
+            from.dir.display(),
             record.tag
         );
         Some(opened)

@@ -25,6 +25,13 @@
 //!
 //! The file that was checked is the file that is read (the inode is compared after the open), and a file is read at most to
 //! its own size.
+//!
+//! The manifest is the build account's own file, so what it NAMES is never trusted: [`PackageSpool::matches_table`] requires
+//! the set of `(registry, name, file)` it holds to equal what the release table, which the publish unit itself reads from the
+//! forge at the gated commit, declares ([`declared_files`]). A rewritten name, a package the table does not declare or a
+//! missing one refuses the run before any credential of a registry is read.
+use crate::decl::BinaryDecl;
+use crate::release::package_file;
 use crate::release::record::{Package, Record};
 use crate::worker::pack::sha256_hex;
 use crate::{Error, Result};
@@ -117,6 +124,106 @@ fn plain_path(path: &str) -> bool {
     (1..=3).contains(&parts.len()) && parts.iter().all(|part| plain_component(part))
 }
 
+/// Whether `name` is a plain name of a package on `registry`: only the characters that registry allows, none that is syntax
+/// for a path, a URL or a shell, and a first character that cannot be read as an option.
+pub fn registry_name_ok(registry: &str, name: &str) -> bool {
+    let first = |pred: fn(u8) -> bool| name.bytes().next().is_some_and(pred);
+    let all = |pred: fn(u8) -> bool| name.bytes().all(pred);
+    match registry {
+        "crates" => {
+            name.len() <= 64
+                && first(|b| b.is_ascii_alphabetic())
+                && all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        "pypi" => {
+            name.len() <= 214
+                && first(|b| b.is_ascii_alphanumeric())
+                && all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }
+        "aur" => {
+            name.len() <= 128
+                && first(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"@._+-".contains(&b))
+        }
+        "npm" => {
+            // `name` or `@scope/name`, each part made of the characters npm allows.
+            let part = |part: &str| {
+                !part.is_empty()
+                    && !part.starts_with(['.', '_'])
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+            };
+            name.len() <= 214
+                && match name.strip_prefix('@') {
+                    Some(scoped) => scoped
+                        .split_once('/')
+                        .is_some_and(|(scope, rest)| part(scope) && part(rest)),
+                    None => part(name),
+                }
+        }
+        _ => false,
+    }
+}
+
+/// One file the release table says the spool holds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Declared {
+    pub registry: String,
+    pub name: String,
+    /// The path in the spool: the package file with the version put in; the AUR's `aur/<name>/PKGBUILD` and `.SRCINFO`.
+    pub file: String,
+}
+
+impl std::fmt::Display for Declared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {:?} as {:?}", self.registry, self.name, self.file)
+    }
+}
+
+/// What the table `config` declares the spool holds for the package `channels` of a release at `version`: exactly the files
+/// `cidr release spool` writes for it (one file per package, the AUR's two files under `aur/<name>/`). The names are checked
+/// against the shape their registry allows: a name that is not plain is refused here, whoever wrote it.
+pub fn declared_files(
+    config: &BinaryDecl,
+    channels: &[String],
+    version: &str,
+) -> Result<Vec<Declared>> {
+    let mut out = Vec::new();
+    for package in &config.packages {
+        if !channels.contains(&package.registry)
+            || !SPOOL_REGISTRIES.contains(&package.registry.as_str())
+        {
+            continue;
+        }
+        if !registry_name_ok(&package.registry, &package.name) {
+            return Err(refused(format!(
+                "the release table names the {} package {:?}, which is not a plain name on that registry",
+                package.registry, package.name
+            )));
+        }
+        let declared = |file: String| Declared {
+            registry: package.registry.clone(),
+            name: package.name.clone(),
+            file,
+        };
+        if package.registry == "aur" {
+            out.push(declared(format!("aur/{}/PKGBUILD", package.name)));
+            out.push(declared(format!("aur/{}/.SRCINFO", package.name)));
+        } else {
+            let file = package_file(&package.file, version);
+            if !plain_path(&file) || file.contains('/') {
+                return Err(refused(format!(
+                    "the release table names the package file {file:?}, which is not a plain file name"
+                )));
+            }
+            out.push(declared(file));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 impl PackageSpool {
     /// Check the directory, every directory above it and the manifest, once.
     pub fn open(config: &SpoolConfig) -> Result<Self> {
@@ -150,7 +257,7 @@ impl PackageSpool {
                     package.file
                 )));
             }
-            if package.name.is_empty() || !digest(&package.sha256) {
+            if !registry_name_ok(&package.registry, &package.name) || !digest(&package.sha256) {
                 return Err(refused(format!(
                     "{MANIFEST} names the package {:?} of {} with a name or digest that is not valid",
                     package.name, package.file
@@ -205,6 +312,54 @@ impl PackageSpool {
             }
         }
         Ok(self)
+    }
+
+    /// The manifest names exactly the packages the release table declares (`declared`, from [`declared_files`], made by the
+    /// publish unit from the table it read itself): the same registry, name and file, nothing more and nothing less. The
+    /// manifest is the build account's own file; this is what keeps the names that go to a registry under a key the table's.
+    pub fn matches_table(&self, declared: &[Declared]) -> Result<&Self> {
+        let mut held: Vec<Declared> = self
+            .manifest
+            .packages
+            .iter()
+            .map(|p| Declared {
+                registry: p.registry.clone(),
+                name: p.name.clone(),
+                file: p.file.clone(),
+            })
+            .collect();
+        held.sort();
+        let mut wanted = declared.to_vec();
+        wanted.sort();
+        let list = |items: Vec<&Declared>| {
+            items
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let extra: Vec<&Declared> = held.iter().filter(|d| !wanted.contains(d)).collect();
+        let missing: Vec<&Declared> = wanted.iter().filter(|d| !held.contains(d)).collect();
+        if extra.is_empty() && missing.is_empty() {
+            return Ok(self);
+        }
+        let mut parts = Vec::new();
+        if !extra.is_empty() {
+            parts.push(format!(
+                "it holds what the release table does not declare: {}",
+                list(extra)
+            ));
+        }
+        if !missing.is_empty() {
+            parts.push(format!(
+                "it lacks what the release table declares: {}",
+                list(missing)
+            ));
+        }
+        Err(refused(format!(
+            "{MANIFEST} does not match the release table at the gated commit: {}",
+            parts.join("; ")
+        )))
     }
 
     /// The packages of one registry, in the manifest's order.
@@ -655,6 +810,109 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("twice"));
+    }
+
+    #[test]
+    fn a_registry_name_is_plain_or_it_is_refused() {
+        for (registry, name, ok) in [
+            ("crates", "thing", true),
+            ("crates", "my_thing-2", true),
+            ("crates", "a/b", false),
+            ("crates", "../thing", false),
+            ("crates", "-flag", false),
+            ("crates", "", false),
+            ("npm", "thing", true),
+            ("npm", "@scope/thing", true),
+            ("npm", "@scope/../x", false),
+            ("npm", "@scope", false),
+            ("npm", "a/b", false),
+            ("npm", ".hidden", false),
+            ("pypi", "thing.core-2", true),
+            ("pypi", "-r", false),
+            ("pypi", "a b", false),
+            ("aur", "thing-git", true),
+            ("aur", "a/../b", false),
+            ("aur", "-x", false),
+            ("aur", ".x", false),
+            ("aur", "Upper", false),
+            ("deb", "thing", false),
+        ] {
+            assert_eq!(registry_name_ok(registry, name), ok, "{registry} {name:?}");
+        }
+    }
+
+    fn table(packages: &str, channels: &str) -> BinaryDecl {
+        let text = format!(
+            "schema = 1\n[[program]]\nname = \"prog\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = {{ linux-x86_64 = \"prog-linux\" }}\nbuild = [\"true\"]\nchannels = [{channels}]\npackages = [{packages}]\n"
+        );
+        crate::decl::parse(&text).unwrap().programs[0]
+            .binary
+            .clone()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_table_declares_the_files_the_build_unit_writes() {
+        let config = table(
+            "{ registry = \"crates\", name = \"thing\", file = \"thing-{version}.crate\" }, { registry = \"aur\", name = \"thing-bin\", file = \"PKGBUILD\", srcinfo = \"SRCINFO\" }, { registry = \"npm\", name = \"@s/thing\", file = \"s-thing-{version}.tgz\" }",
+            "\"crates\", \"aur\", \"npm\"",
+        );
+        let all: Vec<String> = ["crates", "aur"].map(str::to_owned).to_vec();
+        let list = declared_files(&config, &all, "1.2.0").unwrap();
+        let shown: Vec<String> = list.iter().map(|d| d.to_string()).collect();
+        // Sorted; the npm package is not among the channels given, so the spool does not hold it.
+        assert_eq!(
+            shown,
+            [
+                r#"aur "thing-bin" as "aur/thing-bin/.SRCINFO""#,
+                r#"aur "thing-bin" as "aur/thing-bin/PKGBUILD""#,
+                r#"crates "thing" as "thing-1.2.0.crate""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_name_that_is_not_plain_for_its_registry_is_refused_here_too() {
+        let config = table(
+            "{ registry = \"aur\", name = \"a/../b\", file = \"PKGBUILD\", srcinfo = \"SRCINFO\" }",
+            "\"aur\"",
+        );
+        let error = declared_files(&config, &["aur".to_owned()], "1.2.0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a plain name"), "{error}");
+    }
+
+    #[test]
+    fn a_manifest_equal_to_the_table_passes_and_any_difference_names_itself() {
+        let (_root, config) = built(&[("crates", "thing-1.2.0.crate", b"x")]);
+        let spool = PackageSpool::open(&config).unwrap();
+        let declared = |name: &str, file: &str| Declared {
+            registry: "crates".into(),
+            name: name.into(),
+            file: file.into(),
+        };
+        spool
+            .matches_table(&[declared("thing", "thing-1.2.0.crate")])
+            .unwrap();
+        for (wanted, text) in [
+            (vec![declared("other", "thing-1.2.0.crate")], "\"other\""),
+            (
+                vec![declared("thing", "thing-1.2.1.crate")],
+                "thing-1.2.1.crate",
+            ),
+            (vec![], "does not declare"),
+            (
+                vec![
+                    declared("thing", "thing-1.2.0.crate"),
+                    declared("more", "more-1.2.0.crate"),
+                ],
+                "more-1.2.0.crate",
+            ),
+        ] {
+            let error = spool.matches_table(&wanted).unwrap_err().to_string();
+            assert!(error.contains(text), "{text}: {error}");
+        }
     }
 
     #[test]

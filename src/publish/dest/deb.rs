@@ -25,6 +25,17 @@ pub struct Deb {
     pub bytes: Vec<u8>,
 }
 
+/// One part of a Debian file name that goes into an address: letters and digits first, then those and `extra`, nothing that is
+/// syntax for a path, a query or a shell.
+fn plain_part(part: &str, extra: &[u8]) -> bool {
+    part.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+}
+
 /// `<name>_<version>_<architecture>.deb`.
 pub fn parse_file_name(file: &str) -> Result<(String, String, String)> {
     let stem = file
@@ -33,7 +44,9 @@ pub fn parse_file_name(file: &str) -> Result<(String, String, String)> {
     let mut parts = stem.split('_');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(name), Some(version), Some(architecture), None)
-            if !name.is_empty() && !version.is_empty() && !architecture.is_empty() =>
+            if plain_part(name, b"+.-")
+                && plain_part(version, b"+.~-")
+                && plain_part(architecture, b"-") =>
         {
             Ok((name.to_owned(), version.to_owned(), architecture.to_owned()))
         }
@@ -139,6 +152,27 @@ mod tests {
             "a_b_c_d.deb",
             "thing_1_amd64.rpm",
             "_1_a.deb",
+        ] {
+            assert!(parse_file_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_file_name_that_is_not_plain_never_reaches_an_address() {
+        assert_eq!(
+            parse_file_name("thing_1.2.0-1_amd64.deb").unwrap(),
+            ("thing".to_owned(), "1.2.0-1".to_owned(), "amd64".to_owned())
+        );
+        assert!(parse_file_name("thing_1.2.0~rc1_amd64.deb").is_ok());
+        for bad in [
+            "../thing_1.2.0_amd64.deb",
+            "th/ing_1.2.0_amd64.deb",
+            "thing_1.2.0/../x_amd64.deb",
+            "thing_1.2.0_amd64?x.deb",
+            "thing_1.2.0_am d64.deb",
+            "-thing_1.2.0_amd64.deb",
+            "thing__amd64.deb",
+            "thing_1.2.0_amd64",
         ] {
             assert!(parse_file_name(bad).is_err(), "{bad}");
         }

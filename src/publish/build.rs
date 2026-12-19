@@ -289,6 +289,26 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
         }
     }
 
+    // What was staged is exactly what the publish unit will require of the spool ([`super::spool::declared_files`]): a table
+    // whose names it would refuse is refused here, before a spool is written that no unit could publish.
+    let asked_list: Vec<String> = asked.iter().map(|c| (*c).to_owned()).collect();
+    let mut declared = super::spool::declared_files(&config, &asked_list, &record.version)?;
+    let mut staged_set: Vec<super::spool::Declared> = packages
+        .iter()
+        .map(|p| super::spool::Declared {
+            registry: p.registry.clone(),
+            name: p.name.clone(),
+            file: p.file.clone(),
+        })
+        .collect();
+    declared.sort();
+    staged_set.sort();
+    if declared != staged_set {
+        return Err(failed(
+            "the files the build staged are not the files the release table declares: the build unit and the publish unit disagree",
+        ));
+    }
+
     // The spool: files first, the manifest last.
     std::fs::create_dir_all(&options.out)?;
     mode(&options.out, 0o755)?;

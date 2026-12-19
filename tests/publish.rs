@@ -20,11 +20,18 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// A `.crate` of the crate `thing` at 1.2.0.
 fn krate() -> Vec<u8> {
-    let manifest = "[package]\nname = \"thing\"\nversion = \"1.2.0\"\ndescription = \"A thing\"\nlicense = \"MIT\"\n";
+    krate_of("thing", "1.2.0")
+}
+
+/// A `.crate` of the crate `name` at `version`.
+fn krate_of(name: &str, version: &str) -> Vec<u8> {
+    let manifest = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\ndescription = \"A thing\"\nlicense = \"MIT\"\n");
     let mut tar = tar::Builder::new(Vec::new());
+    let toml_path = format!("{name}-{version}/Cargo.toml");
+    let lib_path = format!("{name}-{version}/src/lib.rs");
     for (path, bytes) in [
-        ("thing-1.2.0/Cargo.toml", manifest.as_bytes()),
-        ("thing-1.2.0/src/lib.rs", &b"pub fn f() {}\n"[..]),
+        (toml_path.as_str(), manifest.as_bytes()),
+        (lib_path.as_str(), &b"pub fn f() {}\n"[..]),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
@@ -36,6 +43,10 @@ fn krate() -> Vec<u8> {
     gz.write_all(&tar.into_inner().unwrap()).unwrap();
     gz.finish().unwrap()
 }
+
+/// The line of `TABLE` that declares the crate.
+const CRATES_PACKAGE: &str =
+    "packages = [{ registry = \"crates\", name = \"thing\", file = \"thing-{version}.crate\" }]\n";
 
 const DEB_BYTES: &[u8] = b"!<arch>\ndebian-binary placeholder";
 const DEB_FILE: &str = "prog_1.2.0_amd64.deb";
@@ -52,6 +63,7 @@ artifacts = { linux-x86_64 = "prog-linux-x86_64", macos-arm64 = "prog-macos-arm6
 build = ["true"]
 legs = { macos = ["true"] }
 channels = ["crates", "homebrew", "deb"]
+packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate" }]
 
 [program.homebrew]
 description = "A tool for the tests"
@@ -102,8 +114,13 @@ impl Rig {
 
     /// The same, for a release whose tag names `sha` (a commit of a real repository for the build unit's tests).
     fn at(table: &str, permit: &str, both_platforms: bool, sha: &str) -> Rig {
+        Rig::released(table, permit, both_platforms, sha, "1.2.0")
+    }
+
+    /// The same, for a release record (and a spool) of `version` under the tag `v1.2.0`.
+    fn released(table: &str, permit: &str, both_platforms: bool, sha: &str, version: &str) -> Rig {
         let fake = Fake::start();
-        let krate = krate();
+        let krate = krate_of("thing", version);
         let linux = b"linux-binary".to_vec();
         let mac = b"mac-binary".to_vec();
         let base = fake.base();
@@ -123,7 +140,7 @@ impl Rig {
             program: "prog".into(),
             product: None,
             repository: "o/r".into(),
-            version: "1.2.0".into(),
+            version: version.into(),
             class: "minor".into(),
             commit: sha.into(),
             tag: TAG.into(),
@@ -218,13 +235,14 @@ impl Rig {
         ] {
             std::fs::set_permissions(&tight, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        std::fs::write(spool.join("thing-1.2.0.crate"), &krate).unwrap();
+        let crate_file = format!("thing-{version}.crate");
+        std::fs::write(spool.join(&crate_file), &krate).unwrap();
         let manifest = format!(
-            r#"{{"schema":1,"repository":"o/r","program":"prog","version":"1.2.0","tag":"{TAG}","commit":"{sha}","packages":[{{"registry":"crates","name":"thing","file":"thing-1.2.0.crate","sha256":"{}"}}]}}"#,
+            r#"{{"schema":1,"repository":"o/r","program":"prog","version":"{version}","tag":"{TAG}","commit":"{sha}","packages":[{{"registry":"crates","name":"thing","file":"{crate_file}","sha256":"{}"}}]}}"#,
             sha256(&krate)
         );
         std::fs::write(spool.join("packages.json"), manifest).unwrap();
-        for file in ["thing-1.2.0.crate", "packages.json"] {
+        for file in [crate_file.as_str(), "packages.json"] {
             std::fs::set_permissions(spool.join(file), std::fs::Permissions::from_mode(0o644))
                 .unwrap();
         }
@@ -240,6 +258,55 @@ impl Rig {
 
     fn creds(&self) -> PathBuf {
         self.dir.path().join("creds")
+    }
+
+    /// Put what the build account could write in place of the spool: `files` as `(path, bytes)` and a manifest naming
+    /// `packages` as `(registry, name, file)` (the digest is the file's own when it is among `files`).
+    fn rewrite_spool(&self, files: &[(&str, &[u8])], packages: &[(&str, &str, &str)]) {
+        let spool = self.spool();
+        std::fs::remove_dir_all(&spool).unwrap();
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest_of = |file: &str| {
+            files
+                .iter()
+                .find(|(path, _)| *path == file)
+                .map(|(_, bytes)| sha256(bytes))
+                .unwrap_or_else(|| "0".repeat(64))
+        };
+        for (path, bytes) in files {
+            let target = spool.join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            for dir in target
+                .ancestors()
+                .skip(1)
+                .take_while(|d| *d != spool.as_path())
+            {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::write(&target, bytes).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let list: Vec<String> = packages
+            .iter()
+            .map(|(registry, name, file)| {
+                format!(
+                    r#"{{"registry":"{registry}","name":"{name}","file":"{file}","sha256":"{}"}}"#,
+                    digest_of(file)
+                )
+            })
+            .collect();
+        let manifest = format!(
+            r#"{{"schema":1,"repository":"o/r","program":"prog","version":"1.2.0","tag":"{TAG}","commit":"{}","packages":[{}]}}"#,
+            self.sha,
+            list.join(",")
+        );
+        std::fs::write(spool.join("packages.json"), manifest).unwrap();
+        std::fs::set_permissions(
+            spool.join("packages.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
     }
 
     fn command(&self, extra: &[&str]) -> Command {
@@ -903,10 +970,15 @@ fn an_address_that_is_not_https_is_refused_before_any_credential_is_read() {
 
 #[test]
 fn an_aur_channel_over_ssh_needs_the_units_known_hosts() {
-    let table = TABLE.replace(
-        "channels = [\"crates\", \"homebrew\", \"deb\"]",
-        "channels = [\"aur\"]",
-    );
+    let table = TABLE
+        .replace(
+            "channels = [\"crates\", \"homebrew\", \"deb\"]",
+            "channels = [\"aur\"]",
+        )
+        .replace(
+            CRATES_PACKAGE,
+            "packages = [{ registry = \"aur\", name = \"thing\", file = \"PKGBUILD\", srcinfo = \"SRCINFO\" }]\n",
+        );
     let permit = r#"
 schema = 1
 
@@ -921,10 +993,32 @@ author_email = "bot@example.org"
 thing = "https://example.org/o/r.git"
 "#;
     let rig = Rig::with(&table, permit, true);
+    rig.rewrite_spool(
+        &[
+            ("aur/thing/PKGBUILD", b"pkgname=thing\n"),
+            (
+                "aur/thing/.SRCINFO",
+                b"pkgbase = thing\n\tpkgver = 1.2.0\n\tpkgrel = 1\n",
+            ),
+        ],
+        &[
+            ("aur", "thing", "aur/thing/PKGBUILD"),
+            ("aur", "thing", "aur/thing/.SRCINFO"),
+        ],
+    );
     let out = rig.run(&["--dry-run"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "{stdout}");
-    assert!(stdout.contains("--aur-known-hosts"), "{stdout}");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("--aur-known-hosts"),
+        "{stdout}|{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     // A file without a key is no pin either.
     let empty = rig.dir.path().join("known_hosts");
     std::fs::write(&empty, "# no key\n").unwrap();
@@ -932,11 +1026,11 @@ thing = "https://example.org/o/r.git"
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("hold no key"), "{stdout}");
-    // With a key the channel goes on to the record, which here holds no aur package.
+    // With a key the channel goes on to the recipe, whose source is not the permit's canonical one.
     std::fs::write(&empty, "aur.archlinux.org ssh-ed25519 AAAA\n").unwrap();
     let out = rig.run(&["--dry-run", "--aur-known-hosts", empty.to_str().unwrap()]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("holds no aur package"), "{stdout}");
+    assert!(stdout.contains("canonical"), "{stdout}");
 }
 
 #[test]
@@ -1084,10 +1178,12 @@ fn only_a_binary_channel_needs_the_release_sums_status() {
         "{out}"
     );
     // ... and one that asks for a binary channel does not.
-    let table = TABLE.replace(
-        "channels = [\"crates\", \"homebrew\", \"deb\"]",
-        "channels = [\"homebrew\"]",
-    );
+    let table = TABLE
+        .replace(
+            "channels = [\"crates\", \"homebrew\", \"deb\"]",
+            "channels = [\"homebrew\"]",
+        )
+        .replace(CRATES_PACKAGE, "");
     let rig = Rig::with(&table, PERMIT, true);
     rig.fake.with(|s| {
         s.statuses.remove(&format!("release-sums/{TAG}"));
@@ -1611,4 +1707,169 @@ fn the_build_unit_refuses_a_source_directory_that_was_changed_or_is_for_another_
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+// ---- The manifest of the spool is the build account's own file: what it names is the table's, or the run is refused. ----
+
+/// A run that is refused before anything goes to a registry: exit 1, the message on stderr, no upload and no new version.
+fn refused_with(rig: &Rig, message: &str) -> String {
+    let out = rig.run(&[]);
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert!(error.contains(message), "{error}");
+    rig.fake.with(|s| {
+        assert_eq!(s.crate_uploads, 0, "{error}");
+        assert_eq!(
+            s.crates.keys().filter(|(_, v)| v == "1.2.0").count(),
+            0,
+            "{error}"
+        );
+    });
+    error
+}
+
+/// The registry knows the crate `victim` (an earlier version of it): its token could publish a new version, which is no first
+/// publish and so nothing else refuses it.
+fn victim_exists(rig: &Rig) {
+    rig.fake.with(|s| {
+        s.crates
+            .insert(("victim".into(), "1.1.0".into()), "0".repeat(64));
+    });
+}
+
+#[test]
+fn a_spool_that_renames_a_package_cannot_make_the_key_publish_another_crate() {
+    let rig = Rig::new();
+    victim_exists(&rig);
+    // The build rewrote its own spool: a crate of another name that the same token could publish, under the table's version.
+    rig.rewrite_spool(
+        &[("thing-1.2.0.crate", &krate_of("victim", "1.2.0"))],
+        &[("crates", "victim", "thing-1.2.0.crate")],
+    );
+    let error = refused_with(&rig, "does not match the release table");
+    assert!(
+        error.contains("victim")
+            && error.contains("lacks what the release table declares")
+            && error.contains("\"thing\""),
+        "{error}"
+    );
+    // A name that is no crate name at all is refused by its shape.
+    rig.rewrite_spool(
+        &[("thing-1.2.0.crate", &krate())],
+        &[("crates", "../thing", "thing-1.2.0.crate")],
+    );
+    refused_with(&rig, "with a name or digest that is not valid");
+}
+
+#[test]
+fn a_spool_that_adds_a_package_to_the_table_s_is_refused_whole() {
+    let rig = Rig::new();
+    victim_exists(&rig);
+    rig.rewrite_spool(
+        &[
+            ("thing-1.2.0.crate", &krate()),
+            ("victim-1.2.0.crate", &krate_of("victim", "1.2.0")),
+        ],
+        &[
+            ("crates", "thing", "thing-1.2.0.crate"),
+            ("crates", "victim", "victim-1.2.0.crate"),
+        ],
+    );
+    let error = refused_with(&rig, "it holds what the release table does not declare");
+    assert!(error.contains("victim-1.2.0.crate"), "{error}");
+    // Not even the package the table does declare goes out.
+    rig.fake.with(|s| {
+        assert!(!s
+            .crates
+            .contains_key(&("thing".to_owned(), "1.2.0".to_owned())))
+    });
+}
+
+#[test]
+fn a_spool_that_holds_less_than_the_table_declares_is_refused() {
+    let table = TABLE.replace(
+        CRATES_PACKAGE,
+        "packages = [{ registry = \"crates\", name = \"thing\", file = \"thing-{version}.crate\" }, { registry = \"crates\", name = \"other\", file = \"other-{version}.crate\" }]\n",
+    );
+    let rig = Rig::with(&table, PERMIT, true);
+    let error = refused_with(&rig, "it lacks what the release table declares");
+    assert!(error.contains("other-1.2.0.crate"), "{error}");
+}
+
+#[test]
+fn a_spool_that_changes_the_version_or_the_registry_of_a_package_is_refused() {
+    // The file name carries a version the release does not have (the bytes are the release's crate).
+    let rig = Rig::new();
+    rig.rewrite_spool(
+        &[("thing-9.9.9.crate", &krate())],
+        &[("crates", "thing", "thing-9.9.9.crate")],
+    );
+    let error = refused_with(&rig, "does not match the release table");
+    assert!(error.contains("thing-9.9.9.crate"), "{error}");
+    // The same package filed under another registry.
+    let rig = Rig::new();
+    rig.rewrite_spool(
+        &[("thing-1.2.0.crate", &krate())],
+        &[("npm", "thing", "thing-1.2.0.crate")],
+    );
+    let error = refused_with(&rig, "does not match the release table");
+    assert!(error.contains("npm"), "{error}");
+}
+
+#[test]
+fn a_record_whose_version_is_not_the_signed_tags_is_refused_before_the_spool_is_opened() {
+    // The record (a file of the release) says 1.2.1 under the tag v1.2.0, and the build left a matching crate: without the
+    // binding that would publish a version nobody signed.
+    let rig = Rig::released(TABLE, PERMIT, true, SHA, "1.2.1");
+    let error = refused_with(&rig, "the table makes the tag of that version v1.2.1");
+    assert!(error.contains("version 1.2.1"), "{error}");
+    rig.fake.with(|s| {
+        assert!(!s
+            .crates
+            .contains_key(&("thing".to_owned(), "1.2.1".to_owned())))
+    });
+    // A table that makes several programs products makes the tag `prog-v1.2.0`, which this record is not.
+    let two = format!(
+        "{TABLE}\n[[program]]\nname = \"other\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = {{ linux-x86_64 = \"other-linux-x86_64\" }}\nbuild = [\"true\"]\n"
+    );
+    let rig = Rig::with(&two, PERMIT, true);
+    refused_with(&rig, "the table makes the tag of that version prog-v1.2.0");
+}
+
+#[test]
+fn a_symlink_or_a_dot_dot_in_the_spool_is_refused_before_anything_is_read_through_it() {
+    // A file that is a link to another file of the build account.
+    let rig = Rig::new();
+    let elsewhere = rig.dir.path().join("elsewhere.crate");
+    std::fs::write(&elsewhere, rig.krate.clone()).unwrap();
+    std::fs::remove_file(rig.spool().join("thing-1.2.0.crate")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, rig.spool().join("thing-1.2.0.crate")).unwrap();
+    refused_with(&rig, "is a symlink");
+    // A directory of the spool that is a link out of it.
+    let rig = Rig::new();
+    let outside = rig.dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(outside.join("thing-1.2.0.crate"), rig.krate.clone()).unwrap();
+    std::os::unix::fs::symlink(&outside, rig.spool().join("aur")).unwrap();
+    let digest = sha256(&rig.krate);
+    let manifest = format!(
+        r#"{{"schema":1,"repository":"o/r","program":"prog","version":"1.2.0","tag":"{TAG}","commit":"{}","packages":[{{"registry":"crates","name":"thing","file":"aur/thing-1.2.0.crate","sha256":"{digest}"}}]}}"#,
+        rig.sha
+    );
+    std::fs::write(rig.spool().join("packages.json"), manifest).unwrap();
+    refused_with(&rig, "is a symlink");
+    // A path that climbs out of the spool.
+    let rig = Rig::new();
+    rig.rewrite_spool(
+        &[("thing-1.2.0.crate", &krate())],
+        &[("crates", "thing", "../thing-1.2.0.crate")],
+    );
+    refused_with(&rig, "not a plain relative path");
+    // The manifest itself a link.
+    let rig = Rig::new();
+    let real = rig.dir.path().join("manifest.json");
+    std::fs::rename(rig.spool().join("packages.json"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, rig.spool().join("packages.json")).unwrap();
+    refused_with(&rig, "is a symlink");
 }
