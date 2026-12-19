@@ -466,7 +466,8 @@ pause between repeated attempts. The catalog of `supported` comes from `CIDR_REL
 
 A command of the release sees `CIDR_RELEASE_DIR`, `CIDR_RELEASE_VERSION`, `CIDR_RELEASE_CLASS`, `CIDR_RELEASE_COMMIT`,
 `CIDR_RELEASE_PLATFORMS`, `CIDR_RELEASE_LEGS`, `CIDR_RELEASE_MANIFESTS`, `CIDR_RELEASE_PROGRAM` and `CIDR_BIN` (this cidr);
-a leg's command also `CIDR_RELEASE_IN`.
+a leg's command also `CIDR_RELEASE_IN`. For one transition the former names `CCID_RELEASE_DIR`, `_VERSION`, `_CLASS`,
+`_COMMIT`, `_PLATFORMS`, `_LEGS` and `_MANIFESTS` carry the same values, and `CCID_RELEASE_KIND` is `binary`.
 
 Every command of the release also gets the same compile settings, whatever the job exports: `CARGO_INCREMENTAL=0`, and
 `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` and `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` set to the empty string

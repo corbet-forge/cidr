@@ -741,11 +741,13 @@ build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt
     ] {
         assert!(!seen.contains(&never), "{never} leaked in {seen:?}");
     }
-    // Everything seen is allowlisted, one of cidr's own, or set by the shell itself.
+    // Everything seen is allowlisted, one of cidr's own (or the one-transition `CCID_RELEASE_*` aliases of the
+    // `CIDR_RELEASE_*` pairs), or set by the shell itself.
     for name in &seen {
         assert!(
             cidr::release::flow::allowed_name(name)
                 || name.starts_with("CIDR_")
+                || name.starts_with("CCID_RELEASE_")
                 || ["PWD", "OLDPWD", "SHLVL", "_"].contains(name),
             "{name} is not allowlisted"
         );

@@ -53,6 +53,18 @@ fn failed(message: impl Into<String>) -> Error {
 /// The environment variable that names the program of a repository that declares several binary programs.
 pub const PROGRAM_ENV: &str = "CIDR_RELEASE_PROGRAM";
 
+/// Names of ccid's former release flow, exported with the same values for one transition (F14): removed once no
+/// repository uses ccid's `[release]`.
+const TRANSITION_ALIASES: [&str; 7] = [
+    "DIR",
+    "VERSION",
+    "CLASS",
+    "COMMIT",
+    "PLATFORMS",
+    "LEGS",
+    "MANIFESTS",
+];
+
 /// One release of one program of one repository at one commit.
 pub struct Job {
     pub repo: PathBuf,
@@ -202,6 +214,7 @@ impl Job {
             (PROGRAM_ENV.into(), self.config.name.clone()),
             ("CIDR_BIN".into(), exe),
         ];
+        environment.extend(transition_aliases(&environment));
         environment.extend(
             REPRODUCIBLE_BUILD
                 .iter()
@@ -257,6 +270,23 @@ impl Job {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// One transition (F14): every `CIDR_RELEASE_<X>` pair whose `<X>` is in [`TRANSITION_ALIASES`] also as
+/// `CCID_RELEASE_<X>` with the same value, plus `CCID_RELEASE_KIND=binary`. Pairs `environment()` did not build
+/// (its `PROGRAM` and `CIDR_BIN` lines included) get no alias, and no other `CCID_` name is produced.
+fn transition_aliases(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut aliases: Vec<(String, String)> = pairs
+        .iter()
+        .filter_map(|(name, value)| {
+            let suffix = name.strip_prefix("CIDR_RELEASE_")?;
+            TRANSITION_ALIASES
+                .contains(&suffix)
+                .then(|| (format!("CCID_RELEASE_{suffix}"), value.clone()))
+        })
+        .collect();
+    aliases.push(("CCID_RELEASE_KIND".into(), "binary".into()));
+    aliases
 }
 
 /// The command leads a process group of its own (Unix), so that what it starts can be stopped with it.
@@ -1428,6 +1458,65 @@ mod tests {
             marker_text("macos", &"a".repeat(40)),
             format!("{{\"leg\":\"macos\",\"commit\":\"{}\"}}\n", "a".repeat(40))
         );
+    }
+
+    #[test]
+    fn a_release_also_exports_ccids_former_names_with_the_same_values() {
+        let pairs: Vec<(String, String)> = [
+            ("CIDR_RELEASE_DIR", "/out"),
+            ("CIDR_RELEASE_VERSION", "1.2.3"),
+            ("CIDR_RELEASE_CLASS", "minor"),
+            ("CIDR_RELEASE_COMMIT", "abc"),
+            ("CIDR_RELEASE_PLATFORMS", "linux-x86_64 macos-arm64"),
+            ("CIDR_RELEASE_LEGS", "macos"),
+            ("CIDR_RELEASE_MANIFESTS", "manifest.json"),
+            ("CIDR_RELEASE_PROGRAM", "prog"),
+            ("CIDR_BIN", "/usr/bin/cidr"),
+            ("CIDR_RELEASE_IN", "/in"),
+            ("CARGO_INCREMENTAL", "0"),
+        ]
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+        let aliases = transition_aliases(&pairs);
+        let held: BTreeMap<String, String> = pairs.iter().cloned().collect();
+        // Every alias carries its `CIDR_RELEASE_*` value, `KIND` is `binary`, and nothing else appears.
+        for suffix in TRANSITION_ALIASES {
+            let alias = format!("CCID_RELEASE_{suffix}");
+            let expected = held[&format!("CIDR_RELEASE_{suffix}")].clone();
+            assert_eq!(
+                aliases.iter().find(|(name, _)| name == &alias),
+                Some(&(alias.clone(), expected)),
+                "{alias}"
+            );
+        }
+        let mut names: Vec<&str> = aliases.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "CCID_RELEASE_CLASS",
+                "CCID_RELEASE_COMMIT",
+                "CCID_RELEASE_DIR",
+                "CCID_RELEASE_KIND",
+                "CCID_RELEASE_LEGS",
+                "CCID_RELEASE_MANIFESTS",
+                "CCID_RELEASE_PLATFORMS",
+                "CCID_RELEASE_VERSION",
+            ]
+        );
+        assert_eq!(
+            aliases.iter().find(|(name, _)| name == "CCID_RELEASE_KIND"),
+            Some(&("CCID_RELEASE_KIND".to_owned(), "binary".to_owned()))
+        );
+        // No alias is a secret name (the tokenless refusal is unaffected), and none is allowlisted: they reach a
+        // command only through `environment()`, like the `CIDR_RELEASE_*` pairs they mirror.
+        for (name, _) in &aliases {
+            assert!(
+                !crate::release::forge::secret_name(name) && !allowed_name(name),
+                "{name}"
+            );
+        }
     }
 
     #[test]
