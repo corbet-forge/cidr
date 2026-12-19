@@ -2251,3 +2251,117 @@ build = ["sh", "-c", "printf b > \"$CIDR_RELEASE_DIR/cbkp-v$CIDR_RELEASE_VERSION
         );
     }
 }
+
+/// One library release per registry kind through build, upload, stage, seal and promote against the fake forge;
+/// plus the exact-files refusals and the toolchain record.
+#[test]
+fn a_library_of_each_registry_kind_is_built_uploaded_staged_sealed_and_promoted() {
+    for (registry, name, package_file, artifact) in [
+        (
+            "crates",
+            "thing",
+            "thing-{version}.crate",
+            "thing-0.3.0.crate",
+        ),
+        ("npm", "thing", "thing-{version}.tgz", "thing-0.3.0.tgz"),
+        (
+            "pypi",
+            "thing",
+            "thing-{version}.tar.gz",
+            "thing-0.3.0.tar.gz",
+        ),
+    ] {
+        let programs = format!(
+            r#"
+[[program]]
+name = "lib"
+kind = "library"
+version = "Cargo.toml"
+build = ["sh", "-c", "printf pkg > \"$CIDR_RELEASE_DIR/{artifact}\""]
+channels = ["{registry}"]
+packages = [{{ registry = "{registry}", name = "{name}", file = "{package_file}" }}]
+"#
+        );
+        let repo = repo("0.3.0", &programs);
+        assert_eq!(repo.ok(&["release", "version"]).trim(), "0.3.0 minor");
+        assert_eq!(
+            repo.ok(&["release", "platforms"]).trim(),
+            "",
+            "a library prints no platforms"
+        );
+        repo.build();
+        repo.upload();
+        repo.promote();
+        let (draft, files) = repo.fake.release("v0.3.0").unwrap();
+        assert!(!draft);
+        let got: Vec<&str> = names(&files);
+        assert_eq!(
+            got,
+            vec![artifact, "release-record.json", "SHA256SUMS"],
+            "{registry}"
+        );
+        let record_bytes = files
+            .iter()
+            .find(|(n, _)| n == "release-record.json")
+            .unwrap()
+            .1
+            .clone();
+        let record = cidr::release::record::Record::parse(&record_bytes).unwrap();
+        assert_eq!(record.tag, "v0.3.0");
+        assert_eq!(record.packages.len(), 1);
+        assert_eq!(record.packages[0].registry, registry);
+        assert_eq!(record.packages[0].file, artifact);
+        assert_eq!(record.packages[0].sha256, sha256(b"pkg"));
+        // The toolchain is recorded: cargo is on this machine, so it is named.
+        assert!(
+            record.toolchain.cargo.is_some(),
+            "cargo version recorded: {record_bytes:?}"
+        );
+        // A repeat promotion verifies and releases nothing again.
+        repo.ok(&["release", "promote"]);
+        assert_eq!(repo.fake.tags(), vec!["v0.3.0".to_owned()]);
+    }
+    // A missing and an extra package file are refused at the build, before the forge is touched.
+    for (build, needle) in [
+        (
+            r#"printf x > \"$CIDR_RELEASE_DIR/other.txt\""#,
+            "left no thing-0.3.0.crate",
+        ),
+        (
+            r#"printf pkg > \"$CIDR_RELEASE_DIR/thing-0.3.0.crate\"; printf x > \"$CIDR_RELEASE_DIR/extra.txt\""#,
+            "extra.txt",
+        ),
+    ] {
+        let programs = format!(
+            r#"
+[[program]]
+name = "lib"
+kind = "library"
+version = "Cargo.toml"
+build = ["sh", "-c", "{build}"]
+channels = ["crates"]
+packages = [{{ registry = "crates", name = "thing", file = "thing-{{version}}.crate" }}]
+"#
+        );
+        let repo = repo("0.3.0", &programs);
+        let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
+        assert!(error.contains(needle), "{needle}: {error}");
+        assert!(repo.fake.release(&draft_tag()).is_none());
+    }
+    // A library product's tag names the product.
+    let programs = r#"
+[[program]]
+name = "lib"
+kind = "library"
+version = "Cargo.toml"
+product = true
+build = ["sh", "-c", "printf pkg > \"$CIDR_RELEASE_DIR/thing-$CIDR_RELEASE_VERSION.crate\""]
+channels = ["crates"]
+packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate" }]
+"#;
+    let repo = repo("0.3.0", programs);
+    repo.build();
+    repo.upload();
+    repo.promote();
+    assert!(repo.fake.release("lib-v0.3.0").is_some());
+}

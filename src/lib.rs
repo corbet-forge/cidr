@@ -10,8 +10,8 @@ pub mod store;
 pub mod worker;
 
 pub use decl::{
-    load, ArtifactEntry, BinaryDecl, ProgramDecl, ReleaseDecl, SecurityDecl, WorkerDecl,
-    WorkerSource,
+    load, ArtifactEntry, BinaryDecl, LibraryDecl, ProgramDecl, ReleaseDecl, SecurityDecl,
+    WorkerDecl, WorkerSource,
 };
 
 /// Errors produced by the library.

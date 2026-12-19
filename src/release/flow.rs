@@ -7,7 +7,9 @@
 use super::binding;
 use super::forge::{require_tokenless, Forge};
 use super::settle::settle_existing;
-use super::{entry_name, record, security, version, Config, Plan, RECORD, SUMS};
+use super::{
+    entry_name, package_file, record, security, version, Config, Plan, RECORD, SUMS, TOOLCHAIN_FILE,
+};
 use crate::{Error, Result};
 use cidf::draft::{self, snapshot, sums_text, valid_sha};
 use cidf::StatusState;
@@ -214,7 +216,7 @@ impl Job {
             (PROGRAM_ENV.into(), self.config.name.clone()),
             ("CIDR_BIN".into(), exe),
         ];
-        environment.extend(transition_aliases(&environment));
+        environment.extend(transition_aliases(&environment, self.config.library));
         environment.extend(
             REPRODUCIBLE_BUILD
                 .iter()
@@ -301,9 +303,10 @@ impl Job {
 }
 
 /// One transition (F14): every `CIDR_RELEASE_<X>` pair whose `<X>` is in [`TRANSITION_ALIASES`] also as
-/// `CCID_RELEASE_<X>` with the same value, plus `CCID_RELEASE_KIND=binary`. Pairs `environment()` did not build
-/// (its `PROGRAM` and `CIDR_BIN` lines included) get no alias, and no other `CCID_` name is produced.
-fn transition_aliases(pairs: &[(String, String)]) -> Vec<(String, String)> {
+/// `CCID_RELEASE_<X>` with the same value, plus `CCID_RELEASE_KIND` naming the program's kind. Pairs
+/// `environment()` did not build (its `PROGRAM` and `CIDR_BIN` lines included) get no alias, and no other
+/// `CCID_` name is produced.
+fn transition_aliases(pairs: &[(String, String)], library: bool) -> Vec<(String, String)> {
     let mut aliases: Vec<(String, String)> = pairs
         .iter()
         .filter_map(|(name, value)| {
@@ -313,7 +316,10 @@ fn transition_aliases(pairs: &[(String, String)]) -> Vec<(String, String)> {
                 .then(|| (format!("CCID_RELEASE_{suffix}"), value.clone()))
         })
         .collect();
-    aliases.push(("CCID_RELEASE_KIND".into(), "binary".into()));
+    aliases.push((
+        "CCID_RELEASE_KIND".into(),
+        if library { "library" } else { "binary" }.into(),
+    ));
     aliases
 }
 
@@ -533,6 +539,135 @@ fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+/// Run `tool <flag>` with `environment` and return its first line, trimmed; `None` when the tool is absent or fails.
+fn tool_version_in(
+    tool: &str,
+    flag: &str,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<String> {
+    let output = Command::new(tool)
+        .arg(flag)
+        .env_clear()
+        .envs(environment.iter().cloned())
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next()?.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// The toolchain a library build runs with, recorded beside its packages for `promote` (and compared by `release
+/// spool`): each tool only when present, and ccid's version when the build command starts with it. When the build is
+/// wrapped in `ccid runtime-run` ([`wraps_build`]) the tools are probed through the same wrapper, so the record names
+/// the runtime's tools that build the packages, not the host's; ccid itself is the wrapper and is probed directly.
+pub fn toolchain_of(repo: &Path, build: &[String]) -> record::Toolchain {
+    toolchain_with(
+        repo,
+        build,
+        wraps_build(repo, cfg!(unix)),
+        allowed_environment(),
+    )
+}
+
+/// [`toolchain_of`] with the wrap decision and the environment named (tests).
+fn toolchain_with(
+    repo: &Path,
+    build: &[String],
+    wrapped: bool,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> record::Toolchain {
+    let ccid = if build.first().map(String::as_str) == Some("ccid") {
+        tool_version_in("ccid", "source-revision", &environment)
+            .or_else(|| tool_version_in("ccid", "--version", &environment))
+    } else {
+        None
+    };
+    if wrapped {
+        let mut found = versions_in_runtime(repo, &environment);
+        return record::Toolchain {
+            cargo: found.remove("cargo"),
+            npm: found.remove("npm"),
+            python: found.remove("python3"),
+            ccid,
+        };
+    }
+    record::Toolchain {
+        cargo: tool_version_in("cargo", "--version", &environment),
+        npm: tool_version_in("npm", "--version", &environment),
+        python: tool_version_in("python3", "--version", &environment),
+        ccid,
+    }
+}
+
+/// The probe [`versions_in_runtime`] runs inside `ccid runtime-run`: one `<tool>\t<first line>` per tool whose
+/// `--version` succeeds, nothing for one that is absent or fails (as [`tool_version`]).
+const RUNTIME_PROBE: &str = r#"for tool in cargo npm python3; do
+  if version=$("$tool" --version 2>/dev/null); then
+    printf '%s\t%s\n' "$tool" "$(printf '%s\n' "$version" | head -n 1)"
+  fi
+done"#;
+
+/// `cargo`, `npm` and `python3` versions as the wrapped build sees them: one `ccid runtime-run` of
+/// [`RUNTIME_PROBE`] in the repository (a single extra runtime preparation). A failed run names no tool.
+fn versions_in_runtime(
+    repo: &Path,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> std::collections::BTreeMap<String, String> {
+    let argv = runtime_run_argv(&["sh".into(), "-c".into(), RUNTIME_PROBE.into()]);
+    let Some((program, arguments)) = argv.split_first() else {
+        return Default::default();
+    };
+    let Ok(output) = Command::new(program)
+        .args(arguments)
+        .current_dir(repo)
+        .env_clear()
+        .envs(environment.iter().cloned())
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Default::default();
+    };
+    if !output.status.success() {
+        return Default::default();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (tool, version) = line.split_once('\t')?;
+            let version = version.trim();
+            (!version.is_empty()).then(|| (tool.to_owned(), version.to_owned()))
+        })
+        .collect()
+}
+
+/// Write the toolchain file a library build leaves beside its packages (draft-only, like a scratch file).
+fn write_toolchain(dir: &Path, toolchain: &record::Toolchain) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(toolchain)?;
+    text.push('\n');
+    fs::write(dir.join(TOOLCHAIN_FILE), text)?;
+    Ok(())
+}
+
+/// Read the toolchain file a library build left; a missing or malformed one is refused, naming the file.
+pub fn read_toolchain(dir: &Path) -> Result<record::Toolchain> {
+    let path = dir.join(TOOLCHAIN_FILE);
+    let bytes = fs::read(&path).map_err(|error| {
+        refused(format!(
+            "the build left no readable {TOOLCHAIN_FILE} ({}): {error}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        refused(format!(
+            "{TOOLCHAIN_FILE} is not a toolchain record: {error}"
+        ))
+    })
+}
+
 fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let names = snapshot(dir)?;
     if names.is_empty() {
@@ -565,10 +700,51 @@ fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
         .collect())
 }
 
+/// The files a library build must leave and may leave: exactly the declared package files (with the version put
+/// in), plus cidr's own toolchain file beside them. A missing or an extra file is refused.
+pub fn library_files(job: &Job) -> Result<Vec<String>> {
+    let version = job.plan.version.to_string();
+    let mut out: Vec<String> = job
+        .config
+        .packages
+        .iter()
+        .map(|package| package_file(&package.file, &version))
+        .collect();
+    if job.config.packages.iter().any(|p| p.registry == "aur") {
+        // The AUR's recipe sits beside its sources as PKGBUILD and .SRCINFO in the spool; in the release the
+        // declared file names are the assets, so nothing extra is expected here.
+    }
+    out.push(TOOLCHAIN_FILE.to_owned());
+    Ok(out)
+}
+
+/// [`library_files`]' check on what `collect` found: exactly the declared package files and the toolchain file.
+fn require_library_files(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+    let expected = library_files(job)?;
+    for name in &expected {
+        if name != TOOLCHAIN_FILE && !files.contains_key(name) {
+            return Err(refused(format!(
+                "the build left no {name}, a package file this library release holds: a missing package file is refused"
+            )));
+        }
+    }
+    for name in files.keys() {
+        if !expected.contains(name) {
+            return Err(refused(format!(
+                "the build left {name}, which this library release does not hold: the assets are exactly the declared package files, plus {SUMS} and {RECORD}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The platforms of the plan are resolved before anything is built (`Job::load`); what the build must leave is every asset
 /// of a platform that no leg produces: an OS with a leg gets its asset from the leg (or the build), the others only from
 /// the build, so a build that forgets one is refused here, before anything reaches the forge.
 fn require_built_assets(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+    if job.config.library {
+        return require_library_files(job, files);
+    }
     for platform in &job.plan.platforms {
         if job.config.legs.contains_key(super::os_of(platform)) {
             continue;
@@ -609,8 +785,17 @@ pub fn build_files(repo: &Path, program: Option<&str>, out: &Path) -> Result<boo
     let files_dir = out.join("files");
     fs::create_dir_all(&files_dir)?;
     let extra = job.environment(&files_dir);
+    // A library's toolchain is taken before its build runs, as the build sees it (inside the runtime when the build
+    // is wrapped), so the record can name it.
+    let toolchain = job
+        .config
+        .library
+        .then(|| toolchain_of(&job.repo, &job.config.build));
     if !job.run_build_command(&job.config.build, &extra)? {
         return Ok(false);
+    }
+    if let Some(toolchain) = &toolchain {
+        write_toolchain(&files_dir, toolchain)?;
     }
     let files = collect(&files_dir)?;
     require_built_assets(&job, &files)?;
@@ -757,6 +942,12 @@ fn leg_info(work: &Path, job: &Job, os: &str) -> Result<LegInfo> {
 }
 
 fn leg_command(job: &Job, os: &str) -> Result<Vec<String>> {
+    if job.config.library {
+        return Err(refused(format!(
+            "library program {} has no legs: a library is one build with no platform legs",
+            job.config.name
+        )));
+    }
     job.config
         .legs
         .get(os)
@@ -1027,6 +1218,27 @@ fn verify_public(
             "the {SUMS} of {public} does not cover its files"
         )));
     }
+    if job.config.library {
+        // A repeat must still hold exactly the declared package files.
+        let names: Vec<String> = release.files.iter().map(|f| f.name.clone()).collect();
+        for name in library_files(job)? {
+            if name != TOOLCHAIN_FILE && !names.contains(&name) {
+                return Err(refused(format!(
+                    "the public release {public} does not hold {name}, a package file of this library release"
+                )));
+            }
+        }
+        for name in &names {
+            if name != SUMS
+                && name != RECORD
+                && !library_files(job)?.iter().any(|expected| expected == name)
+            {
+                return Err(refused(format!(
+                    "the public release {public} holds {name}, which this library release does not"
+                )));
+            }
+        }
+    }
     Ok(sums)
 }
 
@@ -1104,14 +1316,44 @@ pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> 
             }
         }
     }
+    if job.config.library {
+        // The draft must hold exactly the declared package files and the toolchain file, nothing else.
+        let held: Vec<&str> = draft
+            .release()
+            .files
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        for name in library_files(&job)? {
+            if !held.contains(&name.as_str()) {
+                return Err(refused(format!(
+                    "the draft does not hold {name}, a package file of this library release: nothing is promoted"
+                )));
+            }
+        }
+        for name in &held {
+            if !library_files(&job)?
+                .iter()
+                .any(|expected| expected == *name)
+            {
+                return Err(refused(format!(
+                    "the draft holds {name}, which this library release does not: the assets are exactly the declared package files"
+                )));
+            }
+        }
+    }
     let dir = work.join("draft");
     if dir.exists() && fs::read_dir(&dir)?.next().is_some() {
         return Err(refused(format!("{} is not empty", dir.display())));
     }
     fs::create_dir_all(&dir)?;
     for file in &draft.release().files {
-        // The record is cidr's own and is written again by `promote`; the seal never sees it.
-        if is_marker(&file.name) || job.config.is_scratch(&file.name) || file.name == RECORD {
+        // The record is cidr's own and is written again by `promote`; the seal never sees it. A library's toolchain
+        // file is fetched too (it is scratch, but `promote` reads the toolchain from it).
+        if is_marker(&file.name)
+            || (job.config.is_scratch(&file.name) && file.name != TOOLCHAIN_FILE)
+            || file.name == RECORD
+        {
             continue;
         }
         draft.fetch(&file.name, &dir.join(&file.name))?;
@@ -1211,10 +1453,11 @@ pub fn promote(
             draft.put(&dir.join(name))?;
         }
     }
-    // The record of the release: every file as it is now, and the asset of every platform of the plan.
+    // The record of the release: every file as it is now, and the asset of every platform of the plan. A
+    // library's toolchain file is draft-only: it feeds the record's toolchain and is not an asset.
     let mut files = record::Files::new();
     for (name, sha) in &after {
-        if name != SUMS && name != RECORD {
+        if name != SUMS && name != RECORD && !(job.config.library && name == TOOLCHAIN_FILE) {
             files.insert(
                 name.clone(),
                 (fs::metadata(dir.join(name))?.len(), sha.clone()),
@@ -1225,19 +1468,31 @@ pub fn promote(
         artifacts_of(&job, platform)?;
     }
     let repository = format!("{}/{}", forge.repo.owner, forge.repo.name);
-    let release_record = record::build(
+    let toolchain = if job.config.library {
+        read_toolchain(&dir)?
+    } else {
+        record::Toolchain::default()
+    };
+    let release_record = record::build_with_toolchain(
         &job.config,
         &job.plan,
         &job.sha,
         forge.base(),
         &repository,
         &files,
+        toolchain,
     )?;
     fs::write(dir.join(RECORD), release_record.to_json()?)?;
     draft.put(&dir.join(RECORD))?;
     let after = snapshot(&dir)?;
-    // The checksum file covers every file as it is now, so it comes last.
-    let sums = sums_text(&after);
+    // The checksum file covers every file as it is now, so it comes last. A library's toolchain file is not
+    // covered: it leaves the draft with the scratch files before the release is public.
+    let sums_map: BTreeMap<String, String> = after
+        .iter()
+        .filter(|(name, _)| !(job.config.library && *name == TOOLCHAIN_FILE))
+        .map(|(name, sha)| (name.clone(), sha.clone()))
+        .collect();
+    let sums = sums_text(&sums_map);
     let sums_path = dir.join(SUMS);
     fs::write(&sums_path, &sums)?;
     let current = draft::sha256_file(&sums_path)?;
@@ -1248,6 +1503,10 @@ pub fn promote(
     draft.reload()?;
     let mut expected: BTreeMap<String, u64> = BTreeMap::new();
     for name in after.keys().chain([&SUMS.to_owned()]) {
+        // A library's toolchain file is draft-only: it fed the record and leaves with the scratch files.
+        if job.config.library && name == TOOLCHAIN_FILE {
+            continue;
+        }
         expected.insert(name.clone(), fs::metadata(dir.join(name))?.len());
     }
     // The legs' markers and the scratch files are in the draft, and not in the release.
@@ -1321,11 +1580,15 @@ pub fn preflight_command(
 ) -> Result<ExitCode> {
     let job = Job::load(repo, program, commit)?;
     preflight(&job, forge)?;
-    println!(
-        "{} may proceed. Platforms: {}.",
-        describe(&job),
-        job.plan.platforms.join(" ")
-    );
+    if job.config.library {
+        println!("{} may proceed. It has no platforms.", describe(&job));
+    } else {
+        println!(
+            "{} may proceed. Platforms: {}.",
+            describe(&job),
+            job.plan.platforms.join(" ")
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1403,7 +1666,8 @@ pub fn sums(dir: &Path) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `cidr release version` and `cidr release platforms`.
+/// `cidr release version` and `cidr release platforms`. A library has no platforms: `platforms` prints nothing for
+/// it (the least surprising shape: an empty platform list, not an error).
 pub fn describe_version(repo: &Path, program: Option<&str>, platforms: bool) -> Result<ExitCode> {
     let (config, _) = select_program(repo, program)?;
     let plan = config.plan_here(version::read(repo, &config.version)?)?;
@@ -1542,6 +1806,65 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapped_librarys_toolchain_is_probed_inside_the_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let runtime_tools = dir.path().join("runtime-tools");
+        let repo = dir.path().join("repo");
+        for d in [&bin, &runtime_tools, &repo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let script = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // A stub npm exists only where the fake ccid's runtime puts it; the fake ccid implements
+        // `runtime-run --repo . -- argv` by running argv with that directory first on PATH, and logs the call.
+        script(&runtime_tools.join("npm"), "echo 10.9.9-runtime");
+        let log = dir.path().join("ccid.log");
+        script(
+            &bin.join("ccid"),
+            &format!(
+                "printf '%s\\n' \"$1 $2 $3 $4\" >> {log}\n[ \"$1\" = runtime-run ] || exit 9\nshift 4\nPATH={tools}:$PATH exec \"$@\"",
+                log = log.display(),
+                tools = runtime_tools.display()
+            ),
+        );
+        let environment = vec![(
+            std::ffi::OsString::from("PATH"),
+            std::ffi::OsString::from(format!("{}:/usr/bin:/bin", bin.display())),
+        )];
+        let build = vec!["sh".to_owned(), "build.sh".into()];
+        let wrapped = toolchain_with(&repo, &build, true, environment.clone());
+        assert_eq!(
+            wrapped.npm.as_deref(),
+            Some("10.9.9-runtime"),
+            "the runtime's npm is recorded"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "runtime-run --repo . --\n",
+            "one runtime-run for all probes"
+        );
+        // Unwrapped, the same tools are the host's: the runtime's npm is not seen.
+        let host = toolchain_with(&repo, &build, false, environment.clone());
+        assert_ne!(
+            host.npm.as_deref(),
+            Some("10.9.9-runtime"),
+            "the host's npm, not the runtime's"
+        );
+        // A runtime-run that fails names no tool (the build would fail the same way).
+        script(&bin.join("ccid"), "exit 1");
+        let failed = toolchain_with(&repo, &build, true, environment);
+        assert_eq!(
+            (failed.cargo, failed.npm, failed.python),
+            (None, None, None)
+        );
+    }
+
     #[test]
     fn a_build_is_wrapped_in_runtime_run_exactly_when_ccid_provisions_a_runtime() {
         // The exact argv cidr passes to ccid for a wrapped build.
@@ -1611,7 +1934,13 @@ mod tests {
         .iter()
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
         .collect();
-        let aliases = transition_aliases(&pairs);
+        let aliases = transition_aliases(&pairs, false);
+        assert_eq!(
+            transition_aliases(&pairs, true)
+                .iter()
+                .find(|(name, _)| name == "CCID_RELEASE_KIND"),
+            Some(&("CCID_RELEASE_KIND".to_owned(), "library".to_owned()))
+        );
         let held: BTreeMap<String, String> = pairs.iter().cloned().collect();
         // Every alias carries its `CIDR_RELEASE_*` value, `KIND` is `binary`, and nothing else appears.
         for suffix in TRANSITION_ALIASES {

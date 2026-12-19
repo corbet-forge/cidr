@@ -648,6 +648,7 @@ mod tests {
             release_url: "https://forge.example/o/r/releases/tag/v1.2.0".into(),
             assets: Vec::new(),
             packages: Vec::new(),
+            toolchain: Default::default(),
         }
     }
 

@@ -225,6 +225,7 @@ mod tests {
             release_url: "https://forge.example/team/cv/releases/tag/v0.2.0".into(),
             assets,
             packages: Vec::new(),
+            toolchain: Default::default(),
         }
     }
 

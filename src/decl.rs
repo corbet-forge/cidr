@@ -1,7 +1,7 @@
 //! Reader for the using repository's `.ci/release.toml`.
 //!
-//! The `worker` and `binary` program kinds are understood by this version. Programs of any other kind are skipped and
-//! reported; unknown keys inside a `worker` or `binary` program are refused.
+//! The `worker`, `binary` and `library` program kinds are understood by this version. Programs of any other kind are
+//! skipped and reported; unknown keys inside a `worker`, `binary` or `library` program are refused.
 
 use std::collections::HashSet;
 use std::path::{Component, Path};
@@ -145,6 +145,42 @@ pub struct BinaryDecl {
     /// `product = true` (set by the reader, never declared).
     #[serde(skip)]
     pub product: Option<String>,
+    /// Whether this declaration was written as a `library` program (set by the reader, never declared): it has no
+    /// platforms and its only files are the declared `packages`.
+    #[serde(skip)]
+    pub library: bool,
+}
+
+/// The declaration of one `library` program: one build, and the package files it leaves are the release. The reader
+/// turns it into a [`BinaryDecl`] with [`BinaryDecl::library`] set, empty platforms and no artifacts, so that the
+/// release flow, the spool and publication read one shape.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryDecl {
+    /// The program's name: the product name when the repository declares several library programs.
+    pub name: String,
+    /// Program kind; always `"library"` here.
+    pub kind: String,
+    /// The version file: `Cargo.toml`, `package.json` or `pyproject.toml` (a path inside the repository).
+    pub version: String,
+    /// The command (argv, no shell); it leaves the package files in `$CIDR_RELEASE_DIR`.
+    pub build: Vec<String>,
+    /// Where the release goes besides the forge: `crates`, `npm`, `pypi`, `jsr`, `aur`, `typst` and any other channel
+    /// the channel rules allow for packages. `cidr release publish` publishes these in `packages` order.
+    #[serde(default)]
+    pub channels: Vec<String>,
+    /// The package files of the package channels, in publish order: which file the program's `build` leaves is the
+    /// package of which registry. A channel with no package is refused, except `jsr` (and what already goes without one).
+    #[serde(default)]
+    pub packages: Vec<PackageDecl>,
+    /// A file of the repository whose text is the body of the release (default: one generated line).
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// Whether this single library program releases as a product (`build-<name>-<commit>`, `<name>-v<version>`); with
+    /// several library programs every program is a product and `product = false` is refused. Absent keeps the old rule:
+    /// a product only when several library programs are declared.
+    #[serde(default, rename = "product")]
+    pub declared_product: Option<bool>,
 }
 
 /// One entry of a platform's `artifacts`: an own file name (with `{version}`) or a pinned upstream bundle.
@@ -332,6 +368,8 @@ pub struct ProgramDecl {
     pub worker: Option<WorkerDecl>,
     /// Parsed binary declaration when `kind` is `"binary"`.
     pub binary: Option<BinaryDecl>,
+    /// Parsed library declaration when `kind` is `"library"` (a binary declaration with no platforms).
+    pub library: Option<LibraryDecl>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,28 +461,73 @@ fn build(raw: RawFile) -> Result<ReleaseDecl> {
         } else {
             None
         };
+        let library = if kind == "library" {
+            let library: LibraryDecl = value.clone().try_into().map_err(|err| {
+                // `deny_unknown_fields` names the key: a binary-only key (platforms, artifacts, ...) is refused here.
+                Error::Refused(format!(
+                    "invalid library program {name} in release.toml: {err}"
+                ))
+            })?;
+            validate_library(&library)?;
+            Some(library)
+        } else {
+            None
+        };
+        // A library becomes a binary declaration with no platforms, the only files its packages: the release flow,
+        // the spool and publication then need no second shape. The library text itself is kept for the refusals above.
+        let binary = if let Some(library) = &library {
+            Some(BinaryDecl {
+                name: library.name.clone(),
+                kind: "binary".to_owned(),
+                version: library.version.clone(),
+                platforms: Vec::new(),
+                supported: Vec::new(),
+                build: library.build.clone(),
+                legs: Default::default(),
+                seal: None,
+                manifests: Vec::new(),
+                // The toolchain file is a draft-only asset: it rides from build to promote and leaves before the sums.
+                scratch: vec![crate::release::TOOLCHAIN_FILE.to_owned()],
+                receipts: Vec::new(),
+                receipt_identity: Vec::new(),
+                notes: library.notes.clone(),
+                artifacts: Default::default(),
+                channels: library.channels.clone(),
+                packages: library.packages.clone(),
+                homebrew: None,
+                scoop: None,
+                declared_product: library.declared_product,
+                product: None,
+                library: true,
+            })
+        } else {
+            binary
+        };
         programs.push(ProgramDecl {
             name: name.to_owned(),
             kind: kind.to_owned(),
             worker,
             binary,
+            library,
         });
     }
     // Several binary programs are products: each releases under its own name. A single program may declare
-    // `product = true` to release as a product too; `product = false` beside several programs is refused.
+    // `product = true` to release as a product too; `product = false` beside several programs is refused. A library
+    // counts with the binaries here: both share the tag space `v<version>`.
     let several = programs.iter().filter(|p| p.binary.is_some()).count() > 1;
     for program in &mut programs {
         if let Some(binary) = &mut program.binary {
+            let what = if binary.library { "library" } else { "binary" };
             if several && binary.declared_product == Some(false) {
                 return Err(Error::Refused(format!(
-                    "binary program {}: product = false cannot be honoured beside several binary programs: each is a product",
+                    "{what} program {}: product = false cannot be honoured beside several such programs: each is a product",
                     binary.name
                 )));
             }
             if several || binary.declared_product == Some(true) {
                 if !crate::release::plain_product(&binary.name) {
                     return Err(Error::Refused(format!(
-                        "binary program {}: with several binary programs each is a product, and a product name is lowercase letters and digits, starting with a letter (not promote, windows or macos)",
+                        "{what} program {}: with several such programs each is a product, and a product name is lowercase letters and digits, starting with a letter (not promote, windows or macos)",
                         binary.name
                     )));
                 }
@@ -589,6 +672,51 @@ fn validate(worker: &WorkerDecl) -> Result<()> {
 
 fn validate_binary(binary: &BinaryDecl) -> Result<()> {
     crate::release::validate(binary)
+}
+
+/// The library rules the release flow's own validation cannot see (it reads the synthesized declaration).
+fn validate_library(library: &LibraryDecl) -> Result<()> {
+    let name = &library.name;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || name.starts_with('.')
+    {
+        return Err(Error::Refused(format!(
+            "library program {name:?} is not a program name (letters, digits, `.`, `_` and `-`)"
+        )));
+    }
+    if library.packages.is_empty() {
+        return Err(Error::Refused(format!(
+            "library program {name} declares no packages: packages names the files its build leaves for the registries: an empty packages list is refused"
+        )));
+    }
+    // The synthesized binary declaration is validated by the same channel and package rules as a binary's.
+    let synthesized = BinaryDecl {
+        name: name.clone(),
+        kind: "binary".to_owned(),
+        version: library.version.clone(),
+        platforms: Vec::new(),
+        supported: Vec::new(),
+        build: library.build.clone(),
+        legs: Default::default(),
+        seal: None,
+        manifests: Vec::new(),
+        scratch: vec![crate::release::TOOLCHAIN_FILE.to_owned()],
+        receipts: Vec::new(),
+        receipt_identity: Vec::new(),
+        notes: library.notes.clone(),
+        artifacts: Default::default(),
+        channels: library.channels.clone(),
+        packages: library.packages.clone(),
+        homebrew: None,
+        scoop: None,
+        declared_product: library.declared_product,
+        product: None,
+        library: true,
+    };
+    crate::release::validate_library(&synthesized)
 }
 
 pub(crate) fn check_argv(argv: &[String], key: &str, name: &str) -> Result<()> {
@@ -906,6 +1034,101 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
             "schema = 1\n[[program]]\nname = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = \"p-v{version}\" }\n",
         );
         assert!(load(tmp.path()).unwrap_err().to_string().contains("build"));
+    }
+
+    const LIBRARY: &str = r#"
+[[program]]
+name = "lib"
+kind = "library"
+version = "Cargo.toml"
+build = ["sh", "-c", "true"]
+channels = ["crates", "jsr"]
+packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }]
+"#;
+
+    #[test]
+    fn reads_a_library_program_as_a_binary_without_platforms() {
+        let release = parse(&format!("schema = 1\n{LIBRARY}")).unwrap();
+        let library = release.programs[0].library.as_ref().unwrap();
+        assert_eq!(library.kind, "library");
+        let binary = release.programs[0].binary.as_ref().unwrap();
+        assert!(binary.library);
+        assert!(
+            binary.platforms.is_empty() && binary.artifacts.is_empty() && binary.legs.is_empty()
+        );
+        assert_eq!(binary.public_tag(&"1.2.3"), "v1.2.3");
+        assert_eq!(binary.draft_prefix(), "build-");
+        // A library beside a binary shares the tag space: both are products.
+        let both = format!("schema = 1\n{LIBRARY}{BINARY}");
+        let release = parse(&both).unwrap();
+        assert_eq!(
+            release.programs[0]
+                .binary
+                .as_ref()
+                .unwrap()
+                .product
+                .as_deref(),
+            Some("lib")
+        );
+        assert_eq!(
+            release.programs[1]
+                .binary
+                .as_ref()
+                .unwrap()
+                .product
+                .as_deref(),
+            Some("prog")
+        );
+    }
+
+    #[test]
+    fn refuses_every_library_refusal() {
+        let refused = |extra: &str, needle: &str| {
+            let text = format!("schema = 1\n{LIBRARY}{extra}");
+            let error = parse(&text).unwrap_err().to_string();
+            assert!(error.contains(needle), "{extra}: {error}");
+        };
+        for (extra, needle) in [
+            ("platforms = [\"linux-x86_64\"]\n", "platforms"),
+            ("supported = [\"linux-x64\"]\n", "supported"),
+            ("artifacts = { linux-x86_64 = \"x\" }\n", "artifacts"),
+            ("legs = { macos = [\"m\"] }\n", "legs"),
+            ("seal = [\"s\"]\n", "seal"),
+            ("manifests = [\"m.json\"]\n", "manifests"),
+            ("homebrew = { description = \"D\", homepage = \"https://x.example\", license = \"MIT\" }\n", "homebrew"),
+            ("scoop = { description = \"D\", homepage = \"https://x.example\", license = \"MIT\" }\n", "scoop"),
+            ("surprise = true\n", "surprise"),
+        ] {
+            refused(extra, needle);
+        }
+        // An empty packages list, a channel with no package, and a package for a channel not listed.
+        let empty = LIBRARY.replace(
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n",
+            "",
+        );
+        assert!(parse(&format!("schema = 1\n{empty}"))
+            .unwrap_err()
+            .to_string()
+            .contains("no packages"));
+        let orphan = LIBRARY.replace(
+            "channels = [\"crates\", \"jsr\"]",
+            "channels = [\"crates\", \"npm\"]",
+        );
+        assert!(parse(&format!("schema = 1\n{orphan}"))
+            .unwrap_err()
+            .to_string()
+            .contains("no package"));
+        let stray = LIBRARY.replace("channels = [\"crates\", \"jsr\"]", "channels = [\"jsr\"]");
+        let error = parse(&format!("schema = 1\n{stray}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not name crates"), "{error}");
+        // jsr alone with no package of its own is fine (it publishes the repository's files, as today).
+        let jsr_only = "schema = 1\n[[program]]\nname = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"true\"]\nchannels = [\"jsr\", \"crates\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n";
+        assert!(parse(jsr_only).is_ok());
+        // A library without a build is refused by the same rule as a binary's.
+        let no_build = "schema = 1\n[[program]]\nname = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nchannels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n";
+        assert!(parse(no_build).unwrap_err().to_string().contains("build"));
     }
 
     #[test]
