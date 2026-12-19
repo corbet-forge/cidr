@@ -648,3 +648,12 @@ cargo test --test real_wrangler -- --ignored --nocapture
 
 It creates a temporary repository, installs wrangler there, builds a small
 worker with assets through `cidr`, and checks the release files.
+
+## The first release (0.1.0)
+
+`cidr` releases other repositories, so it could not release its own first binary: the chain that runs `cidr release ...` needs a released
+`cidr` to exist. Version 0.1.0 was therefore cut once by the release flow of ccid (`[release]` in `.ci/ccid.toml`, one static x86_64 Linux
+binary built by `.ci/release-build.sh`), the flow every other binary tool of the organisation used first. Its commit, its date and the
+checksum of the binary are the release's own `SHA256SUMS` and the pin in the infra repository (`lib/cidr-pin.json`); a rebuild of the same
+commit with `.ci/release-build.sh` must give the same checksum (same Rust toolchain and the same musl C compiler as the release run). From
+the next version on `cidr` releases itself through the chain, with `.ci/release.toml` in place of `[release]`.

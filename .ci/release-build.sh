@@ -12,6 +12,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git -C "$root" archive HEAD | tar -x -C "$work"
 export CARGO_TARGET_DIR="$work/target"
+# No compiler cache or wrapper of the job's environment may touch the release's bytes: the same commit must give the same file on any
+# machine (a rebuild by a reviewer compares the checksum).
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=''
 
 sysroot=$(rustc --print sysroot)
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -39,6 +42,9 @@ fi
 export CC_x86_64_unknown_linux_musl
 
 grep -q "^version = \"$CCID_RELEASE_VERSION\"$" "$work/Cargo.toml" || { echo "Cargo.toml does not say version $CCID_RELEASE_VERSION" >&2; exit 1; }
+# The toolchain is part of what the checksum means: say which one made this file.
+rustc -vV >&2
+"$CC_x86_64_unknown_linux_musl" --version | head -n 1 >&2
 cd "$work"
 cargo build --locked --release --target "$target"
 out="$CCID_RELEASE_DIR/cidr-v${CCID_RELEASE_VERSION}-$target"
