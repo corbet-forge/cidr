@@ -651,6 +651,50 @@ build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ > \"$CIDR_RELEASE_DIR
     assert!(repo.fake.release(&draft_tag()).is_some());
 }
 
+/// What a runner slot exports (the infrastructure's cache profile) and a workstation with a compiler cache may export.
+const SLOT: [(&str, &str); 5] = [
+    ("CARGO_INCREMENTAL", "1"),
+    ("RUSTC_WRAPPER", "a-compiler-cache"),
+    ("RUSTC_WORKSPACE_WRAPPER", "a-workspace-wrapper"),
+    ("CARGO_BUILD_RUSTC_WRAPPER", "a-build-wrapper"),
+    (
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "a-build-workspace-wrapper",
+    ),
+];
+
+/// The compile settings a build command sees, one `NAME=[value]` line each; `${NAME-unset}` tells a variable that is set
+/// but empty from one that is not set. `exported` is what the job exports to cidr.
+fn compile_settings(exported: &[(&str, &str)]) -> String {
+    let program = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog" }
+build = ["sh", "-c", "printf '%s=[%s]\\n' CARGO_INCREMENTAL \"${CARGO_INCREMENTAL-unset}\" RUSTC_WRAPPER \"${RUSTC_WRAPPER-unset}\" RUSTC_WORKSPACE_WRAPPER \"${RUSTC_WORKSPACE_WRAPPER-unset}\" CARGO_BUILD_RUSTC_WRAPPER \"${CARGO_BUILD_RUSTC_WRAPPER-unset}\" CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \"${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER-unset}\" > \"$CIDR_RELEASE_DIR/settings.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog\""]
+"#;
+    let repo = repo("0.1.1", program);
+    let mut command = repo.tokenless(&["release", "build", "--out", &repo.out()]);
+    for (name, value) in exported {
+        command.env(name, value);
+    }
+    assert!(command.output().unwrap().status.success());
+    std::fs::read_to_string(PathBuf::from(repo.out()).join("files/settings.txt")).unwrap()
+}
+
+#[test]
+fn a_build_gets_the_same_compile_settings_whatever_the_job_exports() {
+    // Incremental off and the four wrappers set EMPTY (not unset: the two give different bytes).
+    let want = "CARGO_INCREMENTAL=[0]\nRUSTC_WRAPPER=[]\nRUSTC_WORKSPACE_WRAPPER=[]\n\
+                CARGO_BUILD_RUSTC_WRAPPER=[]\nCARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=[]\n";
+    // What a runner slot exports.
+    assert_eq!(compile_settings(&SLOT), want);
+    // The same with nothing exported at all (a workstation without a compiler cache).
+    assert_eq!(compile_settings(&[]), want);
+}
+
 #[test]
 fn a_command_sees_only_the_allowlisted_environment() {
     let program = r#"

@@ -468,6 +468,24 @@ A command of the release sees `CIDR_RELEASE_DIR`, `CIDR_RELEASE_VERSION`, `CIDR_
 `CIDR_RELEASE_PLATFORMS`, `CIDR_RELEASE_LEGS`, `CIDR_RELEASE_MANIFESTS`, `CIDR_RELEASE_PROGRAM` and `CIDR_BIN` (this cidr);
 a leg's command also `CIDR_RELEASE_IN`.
 
+Every command of the release also gets the same compile settings, whatever the job exports: `CARGO_INCREMENTAL=0`, and
+`RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` and `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` set to the empty string
+(empty is not unset: the two give different bytes). A runner slot exports incremental compilation and a compiler cache, a
+workstation does not, and the two build different bytes of the same commit; with these settings a release's bytes do not depend on where
+it was built.
+
+### Where the release flow comes from
+
+The flow above (`src/release`: the version rule, the tiers, the draft and its assets, `build`, `leg`, `promote`, `put`, `fetch`) was cut on
+2026-12-18 (cidr's `41897be`) from `src/release` of ccid at commit `8fffed3c9c1fc748c535c41fcdba6fdb5b65fb97` (2026-12-17 23:48; its
+`flow.rs` last changed at `105bc2bffaddd8e8018cc35173982859cda7694a`, 2026-12-09), and adapted: the `CIDR_*` variables, the program
+declaration `.ci/release.toml`, the tokenless build and the allowlisted environment are cidr's own. Fixes that ccid made to the same code
+afterwards are ported by name, one commit each; every port names its source commit here:
+
+| ccid commit | what it did | ported |
+|---|---|---|
+| `ed60561a780db0670e97a901a44abd19cdda69f7` (2026-12-19) | every command of a release gets `CARGO_INCREMENTAL=0` and the four compiler-wrapper variables set empty, so the bytes do not depend on the runner slot | 2026-12-19 (`REPRODUCIBLE_BUILD` in `src/release/flow.rs`, the test `a_build_gets_the_same_compile_settings_whatever_the_job_exports`) |
+
 ## Publishing: `cidr release publish`
 
 The pipeline builds, tests, packages and makes the release (its assets and `release-record.json`) with the job token only. No
