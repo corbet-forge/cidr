@@ -41,8 +41,9 @@ use std::path::{Path, PathBuf};
 /// The manifest of the spool.
 pub const MANIFEST: &str = "packages.json";
 
-/// The registries whose bytes come from a spool.
-pub const SPOOL_REGISTRIES: [&str; 4] = ["crates", "npm", "pypi", "aur"];
+/// The registries whose bytes come from a spool. `forge` is none of them: a forge package's bytes ride the spool
+/// too (they are part of what was built, so the spool's byte check covers them) but are published nowhere.
+pub const SPOOL_REGISTRIES: [&str; 5] = ["crates", "npm", "pypi", "aur", "forge"];
 
 fn refused(detail: impl Into<String>) -> Error {
     Error::Refused(format!("the package spool is refused: {}", detail.into()))
@@ -162,6 +163,8 @@ pub fn registry_name_ok(registry: &str, name: &str) -> bool {
                     None => part(name),
                 }
         }
+        // A forge package has no registry name: only the empty name is plain for it.
+        "forge" => name.is_empty(),
         _ => false,
     }
 }
@@ -320,7 +323,7 @@ impl PackageSpool {
     /// whichever way the build unit got the source.
     pub fn same_bytes_as_record(&self, record: &Record) -> Result<&Self> {
         for package in &self.manifest.packages {
-            if !["crates", "npm", "pypi"].contains(&package.registry.as_str()) {
+            if !["crates", "npm", "pypi", "forge"].contains(&package.registry.as_str()) {
                 continue;
             }
             let Some(asset) = record.assets.iter().find(|a| a.name == package.file) else {
@@ -617,11 +620,16 @@ mod tests {
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     fn manifest(files: &[(&str, &str, &[u8])]) -> String {
+        manifest_named(files)
+    }
+
+    fn manifest_named(files: &[(&str, &str, &[u8])]) -> String {
         let packages: Vec<String> = files
             .iter()
             .map(|(registry, file, bytes)| {
+                let name = if *registry == "forge" { "" } else { "thing" };
                 format!(
-                    r#"{{"registry":"{registry}","name":"thing","file":"{file}","sha256":"{}"}}"#,
+                    r#"{{"registry":"{registry}","name":"{name}","file":"{file}","sha256":"{}"}}"#,
                     sha256_hex(bytes)
                 )
             })
@@ -721,6 +729,30 @@ mod tests {
             error.contains("is not an asset of the release v1.2.0"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_forge_packages_bytes_are_checked_against_the_record_too() {
+        // A forge-only file is part of what was built: the spool holds it (with no registry name) and its bytes
+        // must be the release's, like every other package's.
+        let (_root, config) = built(&[("forge", "thing-1.2.0-py3-none-any.whl", b"wheel bytes")]);
+        let spool = PackageSpool::open(&config).unwrap();
+        assert_eq!(spool.packages("forge").len(), 1);
+        assert_eq!(spool.packages("forge")[0].name, "");
+        let asset = |sha256: String| crate::release::record::Asset {
+            name: "thing-1.2.0-py3-none-any.whl".into(),
+            platform: None,
+            size: 11,
+            sha256,
+            url: "https://forge.example/o/r/releases/download/v1.2.0/thing-1.2.0-py3-none-any.whl"
+                .into(),
+        };
+        let mut r = record();
+        r.assets = vec![asset(sha256_hex(b"wheel bytes"))];
+        spool.same_bytes_as_record(&r).unwrap();
+        r.assets = vec![asset(sha256_hex(b"other bytes"))];
+        let error = spool.same_bytes_as_record(&r).unwrap_err().to_string();
+        assert!(error.contains("rebuilt with other bytes"), "{error}");
     }
 
     #[test]
@@ -890,6 +922,8 @@ mod tests {
             ("aur", ".x", false),
             ("aur", "Upper", false),
             ("deb", "thing", false),
+            ("forge", "", true),
+            ("forge", "thing", false),
         ] {
             assert_eq!(registry_name_ok(registry, name), ok, "{registry} {name:?}");
         }

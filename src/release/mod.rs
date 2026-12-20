@@ -267,7 +267,7 @@ pub fn validate_library(config: &Config) -> Result<()> {
     }
     if config.packages.is_empty() {
         return Err(refused(format!(
-            "library program {name} declares no packages: packages names the files its build leaves for the registries"
+            "library program {name} declares no packages: packages names the files its build leaves for the registries and the forge release"
         )));
     }
     validate(config)?;
@@ -329,28 +329,45 @@ fn validate_packages(config: &Config) -> Result<()> {
     let mut seen: Vec<(&str, &str, &str)> = Vec::new();
     for package in &config.packages {
         let registry = package.registry.as_str();
-        if !PACKAGE_CHANNELS.contains(&registry) {
-            return Err(refused(format!(
-                "program {name}: packages names the registry {registry:?}, which takes no package file ({})",
-                PACKAGE_CHANNELS.join(", ")
-            )));
-        }
-        if !config.channels.iter().any(|c| c == registry) {
-            return Err(refused(format!(
-                "program {name}: packages names a {registry} package and channels does not name {registry}"
-            )));
-        }
-        let plain_name = !package.name.is_empty()
-            && package.name.len() <= 214
-            && package
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-@/+".contains(&b));
-        if !plain_name {
-            return Err(refused(format!(
-                "program {name}: {:?} is not a package name",
-                package.name
-            )));
+        // `forge` is no registry: a library attaches the file to its forge release and publishes it nowhere. It
+        // needs no `forge` in channels (the forge release always exists), and it has no registry name to name, so
+        // a `name` on it is refused rather than silently ignored.
+        if registry == "forge" {
+            if !config.library {
+                return Err(refused(format!(
+                    "program {name}: packages names a forge package, but only a library program attaches a file to the forge release only"
+                )));
+            }
+            if !package.name.is_empty() {
+                return Err(refused(format!(
+                    "program {name}: the forge package {:?} names a registry name, but a forge package has no registry name: omit name",
+                    package.name
+                )));
+            }
+        } else {
+            if !PACKAGE_CHANNELS.contains(&registry) {
+                return Err(refused(format!(
+                    "program {name}: packages names the registry {registry:?}, which takes no package file ({})",
+                    PACKAGE_CHANNELS.join(", ")
+                )));
+            }
+            if !config.channels.iter().any(|c| c == registry) {
+                return Err(refused(format!(
+                    "program {name}: packages names a {registry} package and channels does not name {registry}"
+                )));
+            }
+            let plain_name = !package.name.is_empty()
+                && package.name.len() <= 214
+                && package
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-@/+".contains(&b));
+            if !plain_name {
+                return Err(refused(format!(
+                    "program {name}: {:?} is not a package name",
+                    package.name
+                )));
+            }
         }
         for file in std::iter::once(&package.file).chain(package.srcinfo.as_ref()) {
             // The version stands for a plain version in a plain name.
@@ -876,6 +893,15 @@ mod tests {
             "channels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"t\", file = \"t.crate\", srcinfo = \"x\" }]\n",
             "channels = [\"aur\"]\npackages = [{ registry = \"aur\", name = \"t\", file = \"PKGBUILD\" }]\n",
             "channels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"t\", file = \"t.crate\" }, { registry = \"crates\", name = \"t\", file = \"t.crate\" }]\n",
+        ] {
+            assert!(validate(&config(&format!("{FULL}{bad}"))).is_err(), "{bad}");
+        }
+        // A forge package is a library's only: a binary naming one is refused, and a forge package that names a
+        // registry name is refused too (it has none to name).
+        for bad in [
+            "packages = [{ registry = \"forge\", file = \"t-{version}.whl\" }]\n",
+            "packages = [{ registry = \"forge\", name = \"t\", file = \"t-{version}.whl\" }]\n",
+            "packages = [{ registry = \"forge\", file = \"t-{version}.whl\", srcinfo = \"x\" }]\n",
         ] {
             assert!(validate(&config(&format!("{FULL}{bad}"))).is_err(), "{bad}");
         }

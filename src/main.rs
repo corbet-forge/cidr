@@ -361,8 +361,9 @@ struct PublishArgs {
     /// The unit's state directory: the pacing ledger and the local journal.
     #[arg(long)]
     state: PathBuf,
-    /// The build unit's spool: where crates, npm, PyPI and the AUR take their bytes (`packages.json` and its files). An
-    /// absolute path without a symlink; only read. Required when the plan holds one of those channels.
+    /// The build unit's spool: where crates, npm, PyPI and the AUR take their bytes, and a library's forge-only files
+    /// theirs (`packages.json` and its files). An absolute path without a symlink; only read. Required when the plan
+    /// holds one of those channels or a forge-only package.
     #[arg(long, requires = "build_owner")]
     from: Option<PathBuf>,
     /// The build unit's account (a name or a numeric uid): the spool must be owned by it or by root.

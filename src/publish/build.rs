@@ -256,12 +256,17 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
 
     // The table of the commit (read here, from the checkout this unit made) names the program, its channels and its packages.
     let (config, _) = flow::select_program(&source, Some(&record.program))?;
-    let asked: BTreeSet<&str> = config
+    // A forge package is staged too, though no registry takes it: it needs no `forge` in channels, so it is
+    // asked for by being declared.
+    let mut asked: BTreeSet<&str> = config
         .channels
         .iter()
         .map(String::as_str)
         .filter(|c| PACKAGE_CHANNELS.contains(c))
         .collect();
+    if config.packages.iter().any(|p| p.registry == "forge") {
+        asked.insert("forge");
+    }
     if asked.is_empty() {
         // The result is explicit, not an absence: a spool whose manifest names no package. A unit that seals the spool (and the
         // publish unit, which opens it only when a package channel is in its plan) reads the fact instead of inferring it from

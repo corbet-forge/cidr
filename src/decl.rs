@@ -292,9 +292,12 @@ impl<'de> Deserialize<'de> for ArtifactEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDecl {
-    /// `crates`, `npm`, `pypi` or `aur`.
+    /// `crates`, `npm`, `pypi`, `aur`, or `forge` (a library only: the file is attached to the forge release and
+    /// published to no registry).
     pub registry: String,
-    /// The package's name on the registry.
+    /// The package's name on the registry. Omitted (empty) for `forge`, which has no registry name; required and
+    /// plain for every other registry.
+    #[serde(default)]
     pub name: String,
     /// The file of the build's output that is the package (the `.crate`, the npm tarball, a wheel or an sdist; the AUR's
     /// `PKGBUILD`), a plain asset name; `{version}` stands for the released version.
@@ -841,7 +844,7 @@ fn validate_library(library: &LibraryDecl) -> Result<()> {
     }
     if library.packages.is_empty() {
         return Err(Error::Refused(format!(
-            "library program {name} declares no packages: packages names the files its build leaves for the registries: an empty packages list is refused"
+            "library program {name} declares no packages: packages names the files its build leaves for the registries and the forge release: an empty packages list is refused"
         )));
     }
     // The synthesized binary declaration is validated by the same channel and package rules as a binary's.
@@ -1275,6 +1278,21 @@ packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }]
             .unwrap_err()
             .to_string();
         assert!(error.contains("does not name crates"), "{error}");
+        // A forge-only package: attached to the forge release, published nowhere. It needs no `forge` in
+        // channels, and it has no registry name: naming one is refused.
+        let forge_wheel = LIBRARY.replace(
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]",
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"forge\", file = \"lib-{version}-py3-none-any.whl\" }]",
+        );
+        assert!(parse(&format!("schema = 1\n{forge_wheel}")).is_ok());
+        let forge_named = LIBRARY.replace(
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]",
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"forge\", name = \"lib\", file = \"lib-{version}-py3-none-any.whl\" }]",
+        );
+        let error = parse(&format!("schema = 1\n{forge_named}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no registry name"), "{error}");
         // jsr alone with no package of its own is fine (it publishes the repository's files, as today).
         let jsr_only = "schema = 1\n[[program]]\nname = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"true\"]\nchannels = [\"jsr\", \"crates\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n";
         assert!(parse(jsr_only).is_ok());

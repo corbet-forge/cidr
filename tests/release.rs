@@ -2404,3 +2404,90 @@ packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate
     repo.promote();
     assert!(repo.fake.release("lib-v0.3.0").is_some());
 }
+
+/// A library with a crates package and a forge-only wheel: both files are required, both are in the sums and the
+/// record, and the wheel is attached to the forge release like any package.
+#[test]
+fn a_library_with_a_forge_only_wheel_builds_both_files_and_lists_both() {
+    let programs = r#"
+[[program]]
+name = "lib"
+kind = "library"
+version = "Cargo.toml"
+build = ["sh", "-c", "printf crate > \"$CIDR_RELEASE_DIR/lib-$CIDR_RELEASE_VERSION.crate\"; printf wheel > \"$CIDR_RELEASE_DIR/lib-$CIDR_RELEASE_VERSION-py3-none-any.whl\""]
+    channels = ["crates"]
+    packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }, { registry = "forge", file = "lib-{version}-py3-none-any.whl" }]
+"#;
+    let built = repo("0.3.0", programs);
+    built.build();
+    built.upload();
+    built.promote();
+    let (draft, files) = built.fake.release("v0.3.0").unwrap();
+    assert!(!draft);
+    let got: Vec<&str> = names(&files);
+    assert_eq!(
+        got,
+        vec![
+            "lib-0.3.0-py3-none-any.whl",
+            "lib-0.3.0.crate",
+            "release-record.json",
+            "SHA256SUMS"
+        ]
+    );
+    let sums = files
+        .iter()
+        .find(|(n, _)| n == "SHA256SUMS")
+        .unwrap()
+        .1
+        .clone();
+    let sums = String::from_utf8(sums).unwrap();
+    assert!(sums.contains("lib-0.3.0-py3-none-any.whl"), "{sums}");
+    assert!(sums.contains("lib-0.3.0.crate"), "{sums}");
+    let record_bytes = files
+        .iter()
+        .find(|(n, _)| n == "release-record.json")
+        .unwrap()
+        .1
+        .clone();
+    let record = cidr::release::record::Record::parse(&record_bytes).unwrap();
+    assert_eq!(record.packages.len(), 2);
+    assert_eq!(record.packages[0].registry, "crates");
+    assert_eq!(record.packages[1].registry, "forge");
+    assert_eq!(record.packages[1].name, "");
+    assert_eq!(record.packages[1].file, "lib-0.3.0-py3-none-any.whl");
+    assert_eq!(record.packages[1].sha256, sha256(b"wheel"));
+    record.check_against_sums(&sums).unwrap();
+    // A missing forge file is refused at the build, naming it.
+    let missing = programs.replace(
+        r#"; printf wheel > \"$CIDR_RELEASE_DIR/lib-$CIDR_RELEASE_VERSION-py3-none-any.whl\""#,
+        "",
+    );
+    assert_ne!(missing, programs);
+    let missing_repo = repo("0.3.0", &missing);
+    let error = missing_repo.stderr_of_tokenless_failure(&[
+        "release",
+        "build",
+        "--out",
+        &missing_repo.out(),
+    ]);
+    assert!(error.contains("lib-0.3.0-py3-none-any.whl"), "{error}");
+    // A forge package that names a registry name is refused when the table is read.
+    let named = programs.replace(
+        "{ registry = \"forge\", file =",
+        "{ registry = \"forge\", name = \"lib\", file =",
+    );
+    let named_repo = repo("0.3.0", &named);
+    let error =
+        named_repo.stderr_of_tokenless_failure(&["release", "build", "--out", &named_repo.out()]);
+    assert!(error.contains("no registry name"), "{error}");
+    // The existing refusal stays: a crates package beside channels that do not name crates.
+    let unlisted = programs.replace("channels = [\"crates\"]", "channels = [\"jsr\"]");
+    let unlisted_repo = repo("0.3.0", &unlisted);
+    let error = unlisted_repo.stderr_of_tokenless_failure(&[
+        "release",
+        "build",
+        "--out",
+        &unlisted_repo.out(),
+    ]);
+    assert!(error.contains("does not name crates"), "{error}");
+}

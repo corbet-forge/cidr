@@ -731,6 +731,7 @@ packages = [
   { registry = "npm", name = "@team/lib", file = "team-lib-{version}.tgz" },
   { registry = "pypi", name = "lib", file = "lib-{version}.tar.gz" },
   { registry = "aur", name = "lib", file = "PKGBUILD", srcinfo = ".SRCINFO" },
+  { registry = "forge", file = "lib-{version}-py3-none-any.whl" },
 ]
 notes = "CHANGELOG.md"             # optional: the body of the release (default: one generated line)
 # product = true                   # optional: release as <name>-v<version> even alone
@@ -742,7 +743,30 @@ notes = "CHANGELOG.md"             # optional: the body of the release (default:
 | `version` | yes | The file the version is read from, as for a binary. |
 | `build` | yes | The build command (argv); it leaves the declared package files in `$CIDR_RELEASE_DIR`, which cidr also exports as `$CCID_RELEASE_DIR`. |
 | `channels` | yes | The registries (`crates`, `npm`, `pypi`, `jsr`, `aur`, `typst` and any other channel the rules allow). |
-| `packages` | yes | The package files, in publish order: registry, name, file with `{version}`, and `srcinfo` for `aur`. |
+| `packages` | yes | The package files, in publish order: registry, name, file with `{version}`, and `srcinfo` for `aur`. A `forge` package names no `name` (it has no registry name): the file is attached to the forge release only. |
+
+#### A file for the forge release only: `registry = "forge"`
+
+A library can build a file that belongs on the forge release but must not go to a registry yet — a native Python wheel that was never published to PyPI, whose first publish is the owner's, for instance. Declaring it with
+`registry = "forge"` attaches it to the release and nowhere else:
+
+```toml
+packages = [
+  { registry = "crates", name = "lib", file = "lib-{version}.crate" },
+  { registry = "forge", file = "lib-{version}-py3-none-any.whl" },   # a wheel attached to the release, not published
+]
+```
+
+The file is built and verified like every package: the build must leave it (a missing forge file is refused by
+name), and it is listed in `SHA256SUMS` and `release-record.json` like any package, with an empty `name`. It
+needs no `forge` entry in `channels` (the forge release always exists); listing `forge` there stays as it was. A
+`forge` package that names a `name` is refused: there is no registry name to name, and one written anyway would only
+mislead. So are `forge` packages on a binary program, which has to release to a registry or not at all.
+
+`cidr release publish` never publishes it and reads no credential for it: its plan lists the file as
+"forge only, not published", and so does the journal. Its bytes ride the spool like every package's, and the
+spool's byte check covers them — a rebuilt forge file with other bytes is refused before anything is published, even
+when no registry channel is in the plan at all.
 
 Refused, with the key named: `platforms`, `supported`, `artifacts`, `legs`, `seal`, `manifests`, `homebrew`, `scoop`, an
 empty `packages`, a channel with no package (except `jsr`, which publishes the repository's files as today, and what

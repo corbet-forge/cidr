@@ -75,8 +75,8 @@ pub struct Options {
     pub permit: PathBuf,
     /// The unit's state directory: the pacing ledger and the journal on the host.
     pub state: PathBuf,
-    /// The build unit's spool, where the package channels (crates, npm, PyPI, the AUR) take their bytes; none when the table
-    /// asks for no package channel.
+    /// The build unit's spool, where the package channels (crates, npm, PyPI, the AUR) take their bytes and a library's
+    /// forge-only files theirs; none when the table asks for neither.
     pub from: Option<spool::SpoolConfig>,
     pub endpoints: Endpoints,
     /// The AUR's host keys as a `known_hosts` file the unit was given: a push over ssh is checked against it and nothing else.
@@ -618,26 +618,37 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
         )));
     }
     let channels = permit::effective(&entry, &config.channels)?;
+    // A forge-only package has no channel in the plan (its registry is none), but its bytes are part of what was
+    // built: the spool's byte check covers them too, so a forge package alone still opens the spool.
+    let has_forge = config.library
+        && config
+            .packages
+            .iter()
+            .any(|package| package.registry == "forge");
     // The package channels take their bytes from the build unit's spool and nothing else: a release asset is no source for
     // what goes to a registry under a key. The spool is checked now, before any credential of theirs is read.
-    let spool = if channels
-        .iter()
-        .any(|channel| spool::SPOOL_REGISTRIES.contains(&channel.as_str()))
+    let spool = if has_forge
+        || channels
+            .iter()
+            .any(|channel| spool::SPOOL_REGISTRIES.contains(&channel.as_str()))
     {
         let from = options.from.as_ref().ok_or_else(|| {
             refused(
-                "the table asks for a package channel (crates, npm, pypi, aur): its bytes come only from the build unit's spool; give --from DIR and --build-owner ACCOUNT",
+                "the table asks for a package channel (crates, npm, pypi, aur) or a forge-only package: its bytes come only from the build unit's spool; give --from DIR and --build-owner ACCOUNT",
             )
         })?;
         let opened = spool::PackageSpool::open(from)?;
         opened.for_release(&record, &verified.commit)?;
         // The manifest is the build account's own file: the packages it names are the table's, read above by this unit, or the
         // run is refused here, before any credential of a registry is read.
-        let package_channels: Vec<String> = channels
+        let mut package_channels: Vec<String> = channels
             .iter()
             .filter(|c| spool::SPOOL_REGISTRIES.contains(&c.as_str()))
             .cloned()
             .collect();
+        if has_forge && !package_channels.iter().any(|c| c == "forge") {
+            package_channels.push("forge".to_owned());
+        }
         opened.matches_table(&spool::declared_files(
             &config,
             &package_channels,
@@ -710,14 +721,32 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             spool.as_ref(),
         ));
     }
+    // A forge-only package is planned like any other, in declaration order, but it is published nowhere: its
+    // bytes are already on the forge release (the spool checked them against the record above). It is journaled
+    // as what it is and no credential is read for it.
+    if config.library {
+        for package in &config.packages {
+            if package.registry != "forge" {
+                continue;
+            }
+            let file = crate::release::package_file(&package.file, &record.version);
+            let detail = format!(
+                "{file} is attached to the forge release {} only, not published to any registry: forge only, not published",
+                record.tag
+            );
+            let outcome = Outcome::Skipped(detail);
+            planned.push(Planned::Done(format!("forge:{file}"), outcome));
+        }
+    }
     if config.library {
         // Within a channel, destinations follow the record's (the table's) declaration order too.
         let rank = |id: &str| -> (usize, String) {
             let name = id.split(':').nth(1).unwrap_or("");
+            // A forge-only destination names its file, not a registry name (it has none).
             let pos = record
                 .packages
                 .iter()
-                .position(|p| p.name == name)
+                .position(|p| p.name == name || p.file == name)
                 .unwrap_or(usize::MAX);
             (pos, id.to_owned())
         };

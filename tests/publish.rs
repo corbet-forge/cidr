@@ -2250,3 +2250,255 @@ fn spool_refusal_for_toolchain(toolchain: cidr::release::record::Toolchain) -> S
     assert!(!rig.spool().join("packages.json").exists());
     error
 }
+
+const FORGE_LIBRARY_TABLE: &str = r#"
+schema = 1
+
+[[program]]
+name = "prog"
+kind = "library"
+version = "Cargo.toml"
+build = ["true"]
+channels = ["crates"]
+packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate" }, { registry = "forge", file = "thing-{version}-py3-none-any.whl" }]
+"#;
+
+const FORGE_LIBRARY_PERMIT: &str = r#"
+schema = 1
+
+[[repository]]
+name = "o/r"
+channels = ["crates"]
+"#;
+
+/// A library rig with one crates package and one forge-only wheel: the gated record names both, the release holds
+/// both, and the spool holds both (the wheel with no registry name).
+fn forge_library_rig() -> Rig {
+    let rig = Rig::with(FORGE_LIBRARY_TABLE, FORGE_LIBRARY_PERMIT, false);
+    let krate = krate_of("thing", "1.2.0");
+    let wheel: &[u8] = b"wheel bytes";
+    let base = rig.fake.base();
+    let asset = |name: &str, bytes: &[u8]| Asset {
+        name: name.into(),
+        platform: None,
+        size: bytes.len() as u64,
+        sha256: sha256(bytes),
+        url: format!("{base}/o/r/releases/download/{TAG}/{name}"),
+    };
+    let record = Record {
+        schema: 1,
+        program: "prog".into(),
+        product: None,
+        repository: "o/r".into(),
+        version: "1.2.0".into(),
+        class: "minor".into(),
+        commit: SHA.into(),
+        tag: TAG.into(),
+        release_url: format!("{base}/o/r/releases/tag/{TAG}"),
+        assets: vec![
+            asset("thing-1.2.0.crate", &krate),
+            asset("thing-1.2.0-py3-none-any.whl", wheel),
+        ],
+        packages: vec![
+            Package {
+                registry: "crates".into(),
+                name: "thing".into(),
+                file: "thing-1.2.0.crate".into(),
+                sha256: sha256(&krate),
+            },
+            Package {
+                registry: "forge".into(),
+                name: String::new(),
+                file: "thing-1.2.0-py3-none-any.whl".into(),
+                sha256: sha256(wheel),
+            },
+        ],
+        toolchain: Default::default(),
+    };
+    let record_bytes = record.to_json().unwrap().into_bytes();
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("thing-1.2.0.crate".into(), krate.clone()),
+        ("thing-1.2.0-py3-none-any.whl".into(), wheel.to_vec()),
+        ("release-record.json".into(), record_bytes),
+    ];
+    files.sort();
+    let sums: String = files
+        .iter()
+        .map(|(n, b)| format!("{}  {n}\n", sha256(b)))
+        .collect();
+    let digest = sha256(sums.as_bytes());
+    files.push(("SHA256SUMS".into(), sums.into_bytes()));
+    rig.fake.with(|s| {
+        s.statuses.insert(
+            format!("release-sums/{TAG}"),
+            vec![("success".into(), format!("sha256:{digest}"))],
+        );
+        s.crates
+            .insert(("thing".into(), "1.1.0".into()), "0".repeat(64));
+        let release = s.releases.iter_mut().find(|r| r.tag == TAG).unwrap();
+        release.files = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, bytes))| support::StoredFile {
+                id: 4000 + i as u64,
+                name,
+                bytes,
+            })
+            .collect();
+    });
+    rig.rewrite_spool(
+        &[
+            ("thing-1.2.0.crate", &krate),
+            ("thing-1.2.0-py3-none-any.whl", wheel),
+        ],
+        &[
+            ("crates", "thing", "thing-1.2.0.crate"),
+            ("forge", "", "thing-1.2.0-py3-none-any.whl"),
+        ],
+    );
+    rig
+}
+
+#[test]
+fn a_forge_only_package_is_planned_as_forge_only_and_no_credential_is_read_for_it() {
+    let rig = forge_library_rig();
+    // The wheel gets no credential file of its own (there is no such file): only crates-io exists. A run that
+    // read one for the wheel would fail by name.
+    std::fs::remove_file(rig.creds().join("forge-write")).unwrap();
+    // forge-write is read for the gates; put it back and drop every other credential the rig made.
+    std::fs::write(
+        rig.creds().join("forge-write"),
+        format!("{}\n", support::WRITE),
+    )
+    .unwrap();
+    for name in ["tap-write", "deb-write"] {
+        let _ = std::fs::remove_file(rig.creds().join(name));
+    }
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "crates:thing").contains("\tcomplete\tpublished"),
+        "{out}"
+    );
+    let forge_line = line_of(&out, "forge:thing-1.2.0-py3-none-any.whl");
+    assert!(
+        forge_line.contains("forge only, not published"),
+        "{forge_line}"
+    );
+    assert!(forge_line.contains("skipped"), "{forge_line}");
+    rig.fake.with(|s| {
+        assert_eq!(s.crate_uploads, 1);
+        assert!(s.crates.contains_key(&("thing".into(), "1.2.0".into())));
+    });
+    // The journal records the wheel as forge-only.
+    let journal = rig
+        .journal_files()
+        .into_iter()
+        .find(|f| f.contains("forge_thing-1.2.0-py3-none-any.whl"))
+        .expect("a forge journal file");
+    let bytes = rig.fake.with(|s| s.packages[&journal].clone());
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("forge only, not published"),
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    // A dry run plans only crates and shows the wheel the same way, without reading a credential for it either.
+    let rig = forge_library_rig();
+    let out = rig.ok(&["--dry-run"]);
+    assert!(
+        line_of(&out, "crates:thing").contains("\tplanned\t"),
+        "{out}"
+    );
+    assert!(
+        line_of(&out, "forge:thing-1.2.0-py3-none-any.whl").contains("forge only, not published"),
+        "{out}"
+    );
+    assert!(rig.journal_files().is_empty());
+}
+
+#[test]
+fn a_forge_only_package_still_opens_the_spool_and_its_bytes_are_checked() {
+    // No registry channel in the plan: the wheel alone still makes the spool part of the run, and a wheel whose
+    // bytes differ from the record's is refused before anything is published.
+    let table = FORGE_LIBRARY_TABLE
+        .replace("channels = [\"crates\"]", "channels = []")
+        .replace(
+            "{ registry = \"crates\", name = \"thing\", file = \"thing-{version}.crate\" }, ",
+            "",
+        );
+    let rig = Rig::with(
+        &table,
+        "schema = 1\n\n[[repository]]\nname = \"o/r\"\nchannels = []\n",
+        false,
+    );
+    let wheel: &[u8] = b"wheel bytes";
+    let base = rig.fake.base();
+    let record = Record {
+        schema: 1,
+        program: "prog".into(),
+        product: None,
+        repository: "o/r".into(),
+        version: "1.2.0".into(),
+        class: "minor".into(),
+        commit: SHA.into(),
+        tag: TAG.into(),
+        release_url: format!("{base}/o/r/releases/tag/{TAG}"),
+        assets: vec![Asset {
+            name: "thing-1.2.0-py3-none-any.whl".into(),
+            platform: None,
+            size: wheel.len() as u64,
+            sha256: sha256(wheel),
+            url: format!("{base}/o/r/releases/download/{TAG}/thing-1.2.0-py3-none-any.whl"),
+        }],
+        packages: vec![Package {
+            registry: "forge".into(),
+            name: String::new(),
+            file: "thing-1.2.0-py3-none-any.whl".into(),
+            sha256: sha256(wheel),
+        }],
+        toolchain: Default::default(),
+    };
+    let record_bytes = record.to_json().unwrap().into_bytes();
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("thing-1.2.0-py3-none-any.whl".into(), wheel.to_vec()),
+        ("release-record.json".into(), record_bytes),
+    ];
+    files.sort();
+    let sums: String = files
+        .iter()
+        .map(|(n, b)| format!("{}  {n}\n", sha256(b)))
+        .collect();
+    let digest = sha256(sums.as_bytes());
+    files.push(("SHA256SUMS".into(), sums.into_bytes()));
+    rig.fake.with(|s| {
+        s.statuses.insert(
+            format!("release-sums/{TAG}"),
+            vec![("success".into(), format!("sha256:{digest}"))],
+        );
+        let release = s.releases.iter_mut().find(|r| r.tag == TAG).unwrap();
+        release.files = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, bytes))| support::StoredFile {
+                id: 5000 + i as u64,
+                name,
+                bytes,
+            })
+            .collect();
+    });
+    rig.rewrite_spool(
+        &[("thing-1.2.0-py3-none-any.whl", wheel)],
+        &[("forge", "", "thing-1.2.0-py3-none-any.whl")],
+    );
+    let out = rig.ok(&[]);
+    let forge_line = line_of(&out, "forge:thing-1.2.0-py3-none-any.whl");
+    assert!(forge_line.contains("forge only, not published"), "{out}");
+    // Other bytes in the spool are refused: the byte check covers the forge file.
+    rig.rewrite_spool(
+        &[("thing-1.2.0-py3-none-any.whl", b"other bytes")],
+        &[("forge", "", "thing-1.2.0-py3-none-any.whl")],
+    );
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("rebuilt with other bytes"), "{stderr}");
+}

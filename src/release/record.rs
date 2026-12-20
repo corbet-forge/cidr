@@ -300,7 +300,11 @@ impl Record {
             }
         }
         for package in &record.packages {
-            if !plain_asset_name(&package.file) || !sha(&package.sha256) || package.name.is_empty()
+            // A forge package has no registry name: its name is empty, every other package names one.
+            if !plain_asset_name(&package.file)
+                || !sha(&package.sha256)
+                || (package.registry != "forge" && package.name.is_empty())
+                || (package.registry == "forge" && !package.name.is_empty())
             {
                 return Err(refused(format!(
                     "{RECORD}: the package {:?} is malformed",
@@ -622,6 +626,29 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("lib-1.2.0.tgz"), "{error}");
+    }
+
+    #[test]
+    fn a_forge_package_has_no_registry_name_in_the_record() {
+        let text = "name = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nchannels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"forge\", file = \"lib-{version}-py3-none-any.whl\" }]\n";
+        let programs = crate::decl::parse(&format!("schema = 1\n[[program]]\n{text}")).unwrap();
+        let config = programs.programs[0].binary.clone().unwrap();
+        let plan = config.plan(Version::parse("1.2.0").unwrap(), None).unwrap();
+        let record = build(
+            &config,
+            &plan,
+            SHA,
+            "https://forge.example",
+            "team/lib",
+            &files(&["lib-1.2.0.crate", "lib-1.2.0-py3-none-any.whl"]),
+        )
+        .unwrap();
+        assert_eq!(record.packages.len(), 2);
+        assert_eq!(record.packages[1].registry, "forge");
+        assert_eq!(record.packages[1].name, "");
+        assert_eq!(record.packages[1].file, "lib-1.2.0-py3-none-any.whl");
+        let json = record.to_json().unwrap();
+        assert_eq!(Record::parse(json.as_bytes()).unwrap(), record);
     }
 
     #[test]
