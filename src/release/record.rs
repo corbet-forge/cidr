@@ -47,6 +47,14 @@ pub struct Toolchain {
     /// Where each recorded tool can be provided from again, by tool name (`rustup:<toolchain>` or
     /// `nix:<store path>`); a tool with no entry is a host program that cannot be provided again. Skipped when
     /// empty, so a record without it (a binary's, or one written before this field) keeps its bytes.
+    ///
+    /// The two probes do not see the same tool the same way. The host probe canonicalizes the tool path, so a
+    /// tool found through a profile or a `/run/current-system` link resolves to its store path and records a
+    /// `nix:<store path>` source. The runtime probe sees only `command -v` (sh builtins only, so it cannot
+    /// follow symlinks) and names a nix source only when PATH holds store paths directly. The same tool can
+    /// therefore record a source on the host and none in the runtime. Provision is informational plus the
+    /// runtime-toolchain capability gate: the gate refuses a provisioned spool whose record names a provision
+    /// when the ccid on PATH cannot provide it; a missing source means nothing to provide, and asks nothing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provision: BTreeMap<String, String>,
 }

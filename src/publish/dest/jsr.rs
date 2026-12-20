@@ -82,6 +82,112 @@ pub fn config_file(bytes: &[u8]) -> Result<String> {
     ))
 }
 
+/// JSONC to JSON: strip `//` and `/* */` comments outside strings and a trailing comma before a `}` or `]`, so a
+/// `jsr.jsonc` or `deno.jsonc` (or a `.json` config with comments, which Deno accepts) parses like the publisher
+/// reads it. Comment text goes, but a block comment leaves a space (and its newlines), so tokens never join and
+/// error positions keep their lines; a `//` or `/*` inside a string is string text, escapes included.
+fn strip_jsonc(text: &[u8]) -> Vec<u8> {
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    let mut no_comments = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'"' => {
+                no_comments.push(b'"');
+                i += 1;
+                while i < text.len() {
+                    let byte = text[i];
+                    no_comments.push(byte);
+                    i += 1;
+                    if byte == b'\\' {
+                        if i < text.len() {
+                            no_comments.push(text[i]);
+                            i += 1;
+                        }
+                    } else if byte == b'"' {
+                        break;
+                    }
+                }
+            }
+            b'/' if text.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < text.len() && text[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if text.get(i + 1) == Some(&b'*') => {
+                no_comments.push(b' ');
+                i += 2;
+                while i < text.len() {
+                    if text[i] == b'*' && text.get(i + 1) == Some(&b'/') {
+                        i += 2;
+                        break;
+                    }
+                    if text[i] == b'\n' {
+                        no_comments.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            byte => {
+                no_comments.push(byte);
+                i += 1;
+            }
+        }
+    }
+    // A trailing comma: a `,` outside a string whose next non-whitespace byte closes the object or array.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut i = 0;
+    while i < no_comments.len() {
+        match no_comments[i] {
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+                while i < no_comments.len() {
+                    let byte = no_comments[i];
+                    out.push(byte);
+                    i += 1;
+                    if byte == b'\\' {
+                        if i < no_comments.len() {
+                            out.push(no_comments[i]);
+                            i += 1;
+                        }
+                    } else if byte == b'"' {
+                        break;
+                    }
+                }
+            }
+            b',' => {
+                let mut next = i + 1;
+                while next < no_comments.len()
+                    && matches!(no_comments[next], b' ' | b'\t' | b'\n' | b'\r')
+                {
+                    next += 1;
+                }
+                if !matches!(no_comments.get(next), Some(b'}' | b']')) {
+                    out.push(b',');
+                }
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The package config as JSON: JSONC (see [`strip_jsonc`]) read by serde_json. A config that still does not
+/// parse is refused, naming the file, so the name and version guard is never skipped silently.
+fn parse_config(text: &[u8], config: &str) -> Result<Value> {
+    serde_json::from_slice(&strip_jsonc(text)).map_err(|error| {
+        Error::Refused(format!(
+            "the tarball's {config} is not JSON, so the package it names cannot be checked: {error}"
+        ))
+    })
+}
+
 /// One file of the tarball: its bytes.
 fn entry(bytes: &[u8], path: &str) -> Result<Option<Vec<u8>>> {
     let found = entries_with_bytes(bytes)?;
@@ -97,9 +203,6 @@ fn entries_with_bytes(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
         .map_err(|e| Error::Refused(format!("the tarball is not a gzipped tar: {e}")))?
     {
         let mut item = item.map_err(|e| Error::Refused(format!("the tarball is damaged: {e}")))?;
-        if item.header().entry_type().is_dir() {
-            continue;
-        }
         let raw = item
             .path()
             .map_err(|e| Error::Refused(format!("the tarball holds a bad path: {e}")))?
@@ -110,6 +213,15 @@ fn entries_with_bytes(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
             .unwrap_or(&raw)
             .trim_start_matches('/')
             .to_owned();
+        let entry_type = item.header().entry_type();
+        if entry_type.is_dir() {
+            continue;
+        }
+        if !entry_type.is_file() {
+            return Err(Error::Refused(format!(
+                "the tarball holds {path:?}, which is not a regular file: JSR would not store it as a file"
+            )));
+        }
         let mut contents = Vec::new();
         item.read_to_end(&mut contents)
             .map_err(|e| Error::Refused(format!("the tarball is damaged: {e}")))?;
@@ -327,25 +439,29 @@ impl Destination for Jsr {
             split_name(&self.name).map_err(|e| UploadError::Refused(e.to_string()))?;
         let config = config_file(&self.bytes).map_err(|e| UploadError::Refused(e.to_string()))?;
         // The config, read as the package's, must name this package (and version, when it says so): a tarball of
-        // another package is refused here, never uploaded under this name.
-        if let Ok(Some(text)) = entry(&self.bytes, &config) {
-            if let Ok(document) = serde_json::from_slice::<Value>(&text) {
-                if let Some(named) = document.get("name").and_then(Value::as_str) {
-                    if named != self.name {
-                        return Err(UploadError::Refused(format!(
-                            "the tarball's {config} names {named}, not {}",
-                            self.name
-                        )));
-                    }
-                }
-                if let Some(named) = document.get("version").and_then(Value::as_str) {
-                    if named != self.version {
-                        return Err(UploadError::Refused(format!(
-                            "the tarball's {config} is version {named}, not {}",
-                            self.version
-                        )));
-                    }
-                }
+        // another package is refused here, never uploaded under this name. The config is the file the lookup
+        // named, so it is in the tarball; one that does not parse (comments stripped) is refused, never skipped.
+        let text = entry(&self.bytes, &config)
+            .map_err(|e| UploadError::Refused(e.to_string()))?
+            .ok_or_else(|| {
+                UploadError::Refused(format!("the tarball's {config} cannot be read"))
+            })?;
+        let document =
+            parse_config(&text, &config).map_err(|e| UploadError::Refused(e.to_string()))?;
+        if let Some(named) = document.get("name").and_then(Value::as_str) {
+            if named != self.name {
+                return Err(UploadError::Refused(format!(
+                    "the tarball's {config} names {named}, not {}",
+                    self.name
+                )));
+            }
+        }
+        if let Some(named) = document.get("version").and_then(Value::as_str) {
+            if named != self.version {
+                return Err(UploadError::Refused(format!(
+                    "the tarball's {config} is version {named}, not {}",
+                    self.version
+                )));
             }
         }
         let authorization = format!("Bearer {}", secret.expose());
@@ -426,6 +542,47 @@ pub mod tests {
         gz.finish().unwrap()
     }
 
+    /// A JSR tarball whose package config is `config_name` with bytes `config`, plus one module.
+    pub fn tarball_with_config(config_name: &str, config: &[u8]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (path, bytes) in [
+            (config_name, config.to_vec()),
+            ("mod.ts", b"export const x = 1;\n".to_vec()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, path, &bytes[..]).unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar.into_inner().unwrap()).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// A JSR tarball holding a symlink entry (`link.ts` -> `mod.ts`) beside its config.
+    pub fn tarball_with_symlink() -> Vec<u8> {
+        let config = b"{\"name\":\"@team/thing\",\"version\":\"1.2.0\",\"exports\":\"./mod.ts\"}";
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(config.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "deno.json", &config[..])
+            .unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_link_name("mod.ts").unwrap();
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_cksum();
+        tar.append_data(&mut header, "link.ts", &[] as &[u8])
+            .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar.into_inner().unwrap()).unwrap();
+        gz.finish().unwrap()
+    }
+
     /// The version metadata the registry serves for a tarball: every file with its sha256 checksum.
     pub fn meta_of(bytes: &[u8]) -> String {
         let manifest: BTreeMap<String, Value> = checksums(bytes)
@@ -492,6 +649,120 @@ pub mod tests {
             Err(UploadError::Refused(_))
         ));
         let routes = Routes::new();
+        assert_eq!(routes.count(Method::Post), 0);
+    }
+
+    #[test]
+    fn comments_are_stripped_outside_strings_and_trailing_commas_go() {
+        let jsonc = br#"{
+            // a line comment with a "quote and a // nested marker
+            "name": "@team/thing", /* a block
+            comment */ "version": "1.2.0",
+            "note": "keeps // and /* */ and a \" quote",
+            "list": [1, 2,],
+        }"#;
+        let document = parse_config(jsonc, "deno.jsonc").unwrap();
+        assert_eq!(document["name"], "@team/thing");
+        assert_eq!(document["version"], "1.2.0");
+        assert_eq!(document["note"], "keeps // and /* */ and a \" quote");
+        assert_eq!(document["list"], serde_json::json!([1, 2]));
+        // A comma inside a string before a closing brace is string text, not a trailing comma.
+        let document = parse_config(br#"{"a":",}"}"#, "deno.json").unwrap();
+        assert_eq!(document["a"], ",}");
+        // No comments at all: plain JSON reads as before.
+        assert_eq!(
+            parse_config(br#"{"name":"@team/thing"}"#, "deno.json").unwrap()["name"],
+            "@team/thing"
+        );
+    }
+
+    #[test]
+    fn a_jsonc_config_with_comments_is_read_and_an_unparsable_one_is_refused() {
+        // A deno.jsonc whose name differs from the record's is refused before anything is posted.
+        let other = tarball_with_config(
+            "deno.jsonc",
+            br#"{
+                // the package
+                "name": "@team/other", /* not this one */
+                "version": "1.2.0",
+                "exports": "./mod.ts",
+            }"#,
+        );
+        assert_eq!(config_file(&other).unwrap(), "deno.jsonc");
+        let routes = Routes::new();
+        routes.on(|_| Some(answer(200, "{}")));
+        assert!(matches!(
+            destination(&routes, other).upload(Some(&Secret::new("t"))),
+            Err(UploadError::Refused(why)) if why.contains("deno.jsonc") && why.contains("@team/other")
+        ));
+        assert_eq!(routes.count(Method::Post), 0);
+
+        // The same comments with the record's name pass the guard and post.
+        let matching = tarball_with_config(
+            "deno.jsonc",
+            br#"{
+                // the package
+                "name": "@team/thing", /* this one */
+                "version": "1.2.0",
+                "exports": "./mod.ts",
+            }"#,
+        );
+        let routes = Routes::new();
+        routes.on(|r| {
+            if r.method == Method::Post {
+                Some(answer(200, r#"{"id":"task-1","status":"pending"}"#))
+            } else if r.url == "https://api.example/publishing_tasks/task-1" {
+                Some(answer(200, r#"{"id":"task-1","status":"success"}"#))
+            } else {
+                None
+            }
+        });
+        destination(&routes, matching)
+            .upload(Some(&Secret::new("tok")))
+            .unwrap();
+        assert_eq!(routes.count(Method::Post), 1);
+
+        // A .json config with comments (which Deno accepts) is read the same way.
+        let commented = tarball_with_config(
+            "deno.json",
+            b"{ /* c */ \"name\": \"@team/other\", \"version\": \"1.2.0\" }",
+        );
+        let routes = Routes::new();
+        routes.on(|_| Some(answer(200, "{}")));
+        assert!(matches!(
+            destination(&routes, commented).upload(Some(&Secret::new("t"))),
+            Err(UploadError::Refused(why)) if why.contains("deno.json") && why.contains("@team/other")
+        ));
+        assert_eq!(routes.count(Method::Post), 0);
+
+        // An unparsable config is refused, naming the file, never skipped.
+        let broken = tarball_with_config("deno.jsonc", b"{ \"name\": \"@team/thing\", ");
+        let error = parse_config(b"{ \"name\": \"@team/thing\", ", "deno.jsonc").unwrap_err();
+        assert!(error.to_string().contains("deno.jsonc"), "{error}");
+        let routes = Routes::new();
+        routes.on(|_| Some(answer(200, "{}")));
+        assert!(matches!(
+            destination(&routes, broken).upload(Some(&Secret::new("t"))),
+            Err(UploadError::Refused(why)) if why.contains("deno.jsonc")
+        ));
+        assert_eq!(routes.count(Method::Post), 0);
+    }
+
+    #[test]
+    fn a_link_entry_is_refused_not_read_as_an_empty_file() {
+        let bytes = tarball_with_symlink();
+        let error = checksums(&bytes).unwrap_err();
+        assert!(
+            error.to_string().contains("link.ts"),
+            "the refusal names the entry: {error}"
+        );
+        // The upload refuses it too, before anything is posted.
+        let routes = Routes::new();
+        routes.on(|_| Some(answer(200, "{}")));
+        assert!(matches!(
+            destination(&routes, bytes).upload(Some(&Secret::new("t"))),
+            Err(UploadError::Refused(why)) if why.contains("link.ts")
+        ));
         assert_eq!(routes.count(Method::Post), 0);
     }
 
