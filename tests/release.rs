@@ -592,6 +592,164 @@ fn preflight_refuses_a_moved_main_a_red_verdict_and_an_existing_tag() {
     assert_eq!(repo.fake.count("POST"), 0);
 }
 
+/// Two binary programs: the good one the build names, and a second whose product name is hyphenated.
+const GOOD_AND_HYPHENATED: &str = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
+build = ["sh", "-c", "printf 'binary-bytes' > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\""]
+[[program]]
+name = "drbd-init"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "other-v{version}-linux-x86_64" }
+build = ["true"]
+"#;
+
+const GOOD_AND_PLAIN: &str = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
+build = ["sh", "-c", "printf 'binary-bytes' > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\""]
+[[program]]
+name = "plain"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "other-v{version}-linux-x86_64" }
+build = ["true"]
+"#;
+
+fn out_is_absent_or_empty(repo: &Repo) -> bool {
+    let out = PathBuf::from(repo.out());
+    !out.exists()
+        || std::fs::read_dir(&out)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false)
+}
+
+#[test]
+fn release_build_refuses_a_hyphenated_product_in_another_program_and_builds_nothing() {
+    let repo = repo("0.1.1", GOOD_AND_HYPHENATED);
+    // Preflight refuses the whole table with the product-name message.
+    let preflight_err = repo.stderr_of_failure(&["release", "preflight", "--program", "prog"]);
+    assert!(preflight_err.contains("product name"), "{preflight_err}");
+    assert!(preflight_err.contains("drbd-init"), "{preflight_err}");
+    // `release build --program prog` refuses with the same message and builds nothing.
+    let build_err = repo.stderr_of_tokenless_failure(&[
+        "release",
+        "build",
+        "--program",
+        "prog",
+        "--out",
+        &repo.out(),
+    ]);
+    assert!(build_err.contains("product name"), "{build_err}");
+    assert!(build_err.contains("drbd-init"), "{build_err}");
+    assert!(out_is_absent_or_empty(&repo), "nothing may reach --out");
+    // `release platforms` refuses the same way.
+    let platforms_err = repo.stderr_of_failure(&["release", "platforms", "--program", "prog"]);
+    assert!(platforms_err.contains("product name"), "{platforms_err}");
+
+    // The same table fixed builds.
+    let repo = self::repo("0.1.1", GOOD_AND_PLAIN);
+    repo.ok_tokenless(&[
+        "release",
+        "build",
+        "--program",
+        "prog",
+        "--out",
+        &repo.out(),
+    ]);
+    assert!(PathBuf::from(repo.out())
+        .join("files/prog-v0.1.1-linux-x86_64")
+        .is_file());
+}
+
+#[test]
+fn preflight_and_release_build_refuse_every_bad_table_the_same_way() {
+    // Every bad table preflight refuses, `release build` refuses with the same message: both read the whole
+    // table through the one shared loader, before anything is built.
+    let bad_tables: [(&str, &str, &str); 3] = [
+        (
+            "a hyphenated product name in another program",
+            GOOD_AND_HYPHENATED,
+            "product name",
+        ),
+        (
+            "a hyphenated product name in the named program itself, beside several programs",
+            r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
+build = ["true"]
+[[program]]
+name = "bad-name"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "other-v{version}-linux-x86_64" }
+build = ["true"]
+"#,
+            "product name",
+        ),
+        (
+            "a reserved product name beside several programs",
+            r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
+build = ["true"]
+[[program]]
+name = "windows"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "other-v{version}-linux-x86_64" }
+build = ["true"]
+"#,
+            "product name",
+        ),
+    ];
+    for (what, programs, needle) in bad_tables {
+        let repo = repo("0.1.1", programs);
+        let preflight_err = repo.stderr_of_failure(&["release", "preflight", "--program", "prog"]);
+        assert!(
+            preflight_err.contains(needle),
+            "{what}: preflight said {preflight_err:?}"
+        );
+        let build_err = repo.stderr_of_tokenless_failure(&[
+            "release",
+            "build",
+            "--program",
+            "prog",
+            "--out",
+            &repo.out(),
+        ]);
+        assert!(
+            build_err.contains(needle),
+            "{what}: build said {build_err:?}"
+        );
+        assert!(
+            out_is_absent_or_empty(&repo),
+            "{what}: the refused release build built something into --out"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- secret isolation
 
 /// Write an executable stub (a child process writes it, so no test process holds its descriptor).

@@ -115,6 +115,65 @@ fn the_command_writes_the_spool_into_the_directory_it_is_given() {
 }
 
 #[test]
+fn worker_build_refuses_the_whole_table_when_a_binary_sibling_is_a_bad_product_name() {
+    // The release table holds the valid worker `ui` this command builds, a valid binary `prog`, and a
+    // second binary `bad-name`: with several binary programs each is a product, and a hyphenated product
+    // name is refused. `worker build` loads the whole table through `decl::load` (via `load_worker`), so
+    // it refuses with the product-name message before anything is built, as preflight does.
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    write_repository(&repo).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"prog\"\nversion = \"0.1.1\"\n",
+    )
+    .unwrap();
+    let binaries = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
+build = ["true"]
+[[program]]
+name = "bad-name"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "bad-v{version}-linux-x86_64" }
+build = ["true"]
+"#;
+    let mut text = fs::read_to_string(repo.join(".ci/release.toml")).unwrap();
+    text.push_str(binaries);
+    fs::write(repo.join(".ci/release.toml"), text).unwrap();
+
+    let out = tmp.path().join("given/spool");
+    fs::create_dir_all(&out).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_cidr"))
+        .args(["worker", "build", "--repo-root"])
+        .arg(&repo)
+        .args(["--program", PROGRAM, "--commit", COMMIT, "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "worker build must refuse: stderr: {stderr} stdout: {stdout}"
+    );
+    assert!(stderr.contains("product name"), "{stderr}");
+    assert!(stderr.contains("bad-name"), "{stderr}");
+    let left: Vec<String> = fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(left.is_empty(), "nothing may reach --out, found {left:?}");
+}
+
+#[test]
 fn a_symlink_for_the_directory_is_refused_and_nothing_is_written_through_it() {
     let tmp = tempfile::tempdir().unwrap();
     let real = tmp.path().join("real");

@@ -271,12 +271,25 @@ fn git_head(repo: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Load and validate the whole release table of `repo`, exactly as preflight does.
+///
+/// The one shared gate every entry that acts as a dry run of a release passes before it builds or
+/// describes anything: [`preflight_command`] (through [`Job::load`]), [`build_files_with`],
+/// [`describe_version`] (`release platforms` and `release version`) and `worker build` (through
+/// [`crate::decl::load_worker`]) all read the table through [`crate::decl::load`], so a bad program
+/// other than the one named — a hyphenated product name in another program of the table, say — refuses
+/// everywhere with preflight's message, not only at preflight. The table is read whole, never only the
+/// named program.
+pub fn load_release_table(repo: &Path) -> Result<crate::decl::ReleaseDecl> {
+    crate::decl::load(repo)
+}
+
 /// The binary program a command works on: the one `program` names, else the only one the declaration holds.
 pub fn select_program(
     repo: &Path,
     program: Option<&str>,
 ) -> Result<(Config, crate::decl::SecurityDecl)> {
-    let release = crate::decl::load(repo)?;
+    let release = load_release_table(repo)?;
     let binaries: Vec<&Config> = release
         .programs
         .iter()
@@ -1356,6 +1369,9 @@ pub fn build_files_with(
     runtime: BuildRuntime,
 ) -> Result<bool> {
     require_tokenless()?;
+    // The dry run validates the whole table as preflight does, before anything is built: a bad program
+    // other than the one named refuses here with preflight's message, and nothing reaches `--out`.
+    load_release_table(repo)?;
     let mut job = Job::load(repo, program, None)?;
     job.runtime = runtime;
     eprintln!("cidr release: {}", describe(&job));

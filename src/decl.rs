@@ -699,59 +699,43 @@ fn build_with_pins(
 
 /// Read `<repo_root>/.ci/release.toml` and return the named `worker` program.
 ///
-/// Other kinds are ignored and reported in [`Loaded::skipped`]. A missing
-/// program or a program of another kind is an error.
+/// The whole table is loaded and validated exactly as [`load`] validates it — the same code path
+/// `release preflight` takes through `select_program` — so a bad program of another kind (a hyphenated
+/// product name beside several binary programs, say) refuses here too, before anything is built, with
+/// the same message preflight gives. Programs of other kinds are otherwise ignored and reported in
+/// [`Loaded::skipped`]. A missing program or a program of another kind is an error.
 pub fn load_worker(repo_root: &Path, requested: &str) -> Result<Loaded> {
-    let raw = read_raw(repo_root)?;
+    let release = load(repo_root)?;
 
     let mut skipped = Vec::new();
-    let mut found: Option<&toml::Value> = None;
-    for (index, value) in raw.program.iter().enumerate() {
-        let table = value.as_table().ok_or_else(|| {
-            Error::Refused(format!("program #{index} in release.toml is not a table"))
-        })?;
-        let name = table
-            .get("name")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| {
-                Error::Refused(format!(
-                    "program #{index} in release.toml has no string name"
-                ))
-            })?;
-        let kind = table
-            .get("kind")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| {
-                Error::Refused(format!("program {name} in release.toml has no string kind"))
-            })?;
-        if name == requested {
-            if found.is_some() {
-                return Err(Error::Refused(format!(
-                    "program {requested} is declared more than once in release.toml"
-                )));
-            }
-            found = Some(value);
-            if kind != "worker" {
-                return Err(Error::Failed(format!(
-                    "program {requested} has kind {kind}, not worker"
-                )));
+    let mut found: Option<&WorkerDecl> = None;
+    for program in &release.programs {
+        if program.name == requested {
+            match &program.worker {
+                Some(worker) => found = Some(worker),
+                None => {
+                    return Err(Error::Failed(format!(
+                        "program {requested} has kind {}, not worker",
+                        program.kind
+                    )))
+                }
             }
             continue;
         }
-        if kind != "worker" {
-            skipped.push(format!("skipped: kind {kind} is not built by this version"));
+        if program.kind != "worker" {
+            skipped.push(format!(
+                "skipped: kind {} is not built by this version",
+                program.kind
+            ));
         }
     }
 
-    let value = found
+    let worker = found
         .ok_or_else(|| Error::Failed(format!("program {requested} not found in release.toml")))?;
-    let worker: WorkerDecl = value.clone().try_into().map_err(|err| {
-        Error::Refused(format!(
-            "invalid worker program {requested} in release.toml: {err}"
-        ))
-    })?;
-    validate(&worker)?;
-    Ok(Loaded { worker, skipped })
+    Ok(Loaded {
+        worker: worker.clone(),
+        skipped,
+    })
 }
 
 fn validate(worker: &WorkerDecl) -> Result<()> {
@@ -1061,6 +1045,42 @@ schema = 1
         );
         let err = load_worker(tmp.path(), "site").unwrap_err();
         assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn load_worker_refuses_a_bad_binary_sibling_as_preflight_does() {
+        // The whole table is validated through the one shared loader: a hyphenated product name in a
+        // binary program beside the worker refuses `load_worker` with preflight's message, before
+        // anything is built, while a plain sibling loads and is reported skipped.
+        let tmp = tempfile::tempdir().unwrap();
+        write_release(
+            tmp.path(),
+            &format!(
+                "schema = 1\n{BINARY}[[program]]\nname = \"bad-name\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = \"x-v{{version}}-linux\" }}\n[[program]]\nname = \"site\"\nkind = \"worker\"\ndir = \"apps/site\"\n"
+            ),
+        );
+        let err = load_worker(tmp.path(), "site").unwrap_err();
+        assert!(err.to_string().contains("product name"), "{err}");
+        assert!(err.to_string().contains("bad-name"), "{err}");
+        // Preflight's loader gives the same refusal for the same text (via `load`).
+        let preflight_path = load(tmp.path()).unwrap_err();
+        assert_eq!(err.to_string(), preflight_path.to_string());
+
+        write_release(
+            tmp.path(),
+            &format!(
+                "schema = 1\n{BINARY}[[program]]\nname = \"plain\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = \"x-v{{version}}-linux\" }}\n[[program]]\nname = \"site\"\nkind = \"worker\"\ndir = \"apps/site\"\n"
+            ),
+        );
+        let loaded = load_worker(tmp.path(), "site").unwrap();
+        assert_eq!(loaded.worker.name, "site");
+        assert_eq!(
+            loaded.skipped,
+            vec![
+                "skipped: kind binary is not built by this version".to_owned(),
+                "skipped: kind binary is not built by this version".to_owned(),
+            ]
+        );
     }
 
     const BINARY: &str = r#"
