@@ -69,11 +69,12 @@ pub fn artifact_name(template: &str, version: &str) -> String {
     template.replace("{version}", version)
 }
 
-/// The file an `artifacts` entry names for `version` (an upstream bundle keeps its name).
+/// The file an `artifacts` entry names for `version` (an upstream bundle keeps its resolved name: the pin file it
+/// named, if any, was read and its placeholders filled when the table was read, see [`crate::decl`]).
 pub fn entry_name(entry: &ArtifactEntry, version: &str) -> String {
     match entry {
         ArtifactEntry::Own(template) => artifact_name(template, version),
-        ArtifactEntry::Upstream(name) => name.clone(),
+        ArtifactEntry::Upstream { name, .. } => name.clone(),
     }
 }
 
@@ -424,10 +425,13 @@ fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
                         )));
                     }
                 }
-                ArtifactEntry::Upstream(template) => {
+                ArtifactEntry::Upstream { name: template, .. } => {
+                    // The reader resolves a pinned name before validation runs, so a `{` still here is a table
+                    // built without the reader (as in tests): today's refusal. A resolved name holds no `{` and
+                    // reaches the plain-name check below as any other file.
                     if template.contains('{') {
                         return Err(refused(format!(
-                            "program {name}: artifacts.{platform}: the upstream name {template:?} holds no placeholder"
+                            "program {name}: artifacts.{platform}: the upstream name {template:?} holds a placeholder but names no pin: an upstream entry without pin holds no placeholder"
                         )));
                     }
                 }
@@ -917,6 +921,43 @@ mod tests {
         ] {
             assert!(validate(&config(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_pinned_upstream_name_is_checked_as_a_plain_name_once_resolved() {
+        // In the real flow the reader resolves the pinned name (see decl.rs) before validate runs; here the
+        // resolved entry is built directly. A pin value that leaves the name unplain is refused, and a plain
+        // resolved name passes and is what every later step names.
+        let resolved = |name: &str| {
+            let mut c = config(
+                "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }] }\n",
+            );
+            for entries in c.artifacts.values_mut() {
+                for entry in entries {
+                    *entry = ArtifactEntry::Upstream {
+                        name: name.to_owned(),
+                        pin: None,
+                    };
+                }
+            }
+            c
+        };
+        assert!(validate(&resolved("seaweedfs-cw-4.51/linux-amd64.tar.gz")).is_err());
+        assert!(validate(&resolved("SHA256SUMS")).is_err());
+        let ok = resolved("seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz");
+        validate(&ok).unwrap();
+        assert_eq!(
+            ok.artifact_names("linux-x86_64", "1.2.3"),
+            Some(vec!["seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()])
+        );
+        // Still carrying its pin (never read): the placeholder refusal names it.
+        let pinned = config(
+            "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }] }\n",
+        );
+        assert!(validate(&pinned)
+            .unwrap_err()
+            .to_string()
+            .contains("no pin"));
     }
 
     #[test]

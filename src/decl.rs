@@ -3,7 +3,7 @@
 //! The `worker`, `binary` and `library` program kinds are understood by this version. Programs of any other kind are
 //! skipped and reported; unknown keys inside a `worker`, `binary` or `library` program are refused.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path};
 
 use serde::Deserialize;
@@ -116,9 +116,11 @@ pub struct BinaryDecl {
     pub notes: Option<String>,
     /// The assets a user installs on each platform: platform -> one file name or a list of them. An own file name
     /// holds `{version}` for the released version (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`); a
-    /// `{ upstream = "<name>" }` entry pins an upstream bundle under its own name. Every declared platform needs at
-    /// least one entry; promotion refuses a release whose plan holds a platform without all of its entries, and the
-    /// release record names each file with its platform.
+    /// `{ upstream = "<name>" }` entry pins an upstream bundle under its own name, and one that also names
+    /// `pin = "<file>"` takes each `{key}` of its name from that shell-style pin file when the table is read, so the
+    /// pin file is the one place the bundle's version lives. Every declared platform needs at least one entry;
+    /// promotion refuses a release whose plan holds a platform without all of its entries, and the release record
+    /// names each file with its platform.
     #[serde(deserialize_with = "de_artifacts")]
     pub artifacts: std::collections::BTreeMap<String, Vec<ArtifactEntry>>,
     /// Where the release goes besides the forge: `crates`, `npm`, `pypi`, `jsr`, `aur`, `homebrew`, `scoop`, `typst`, `deb`.
@@ -188,21 +190,29 @@ pub struct LibraryDecl {
 pub enum ArtifactEntry {
     /// An own file name; `{version}` stands for the released version.
     Own(String),
-    /// A pinned upstream bundle, under its own name (no placeholder).
-    Upstream(String),
+    /// A pinned upstream bundle. `name` holds no placeholder once the table has been read: a `{key}` it held was
+    /// replaced from the pin file `pin` names (relative to the repository root) at read time, and `pin` is then
+    /// spent (`None`). An entry declared without `pin` keeps its plain name throughout.
+    Upstream {
+        /// The bundle's name (before resolution, a template with `{key}` placeholders).
+        name: String,
+        /// The pin file the placeholders come from, until the table is read and they are replaced.
+        pin: Option<String>,
+    },
 }
 
 impl ArtifactEntry {
-    /// The name template of this entry, or the pinned name itself for an upstream bundle.
+    /// The name template of this entry, or the pinned (once read, resolved) name of an upstream bundle.
     pub fn template(&self) -> &str {
         match self {
-            ArtifactEntry::Own(template) | ArtifactEntry::Upstream(template) => template,
+            ArtifactEntry::Own(template) => template,
+            ArtifactEntry::Upstream { name, .. } => name,
         }
     }
 
     /// Whether this entry is an upstream bundle.
     pub fn is_upstream(&self) -> bool {
-        matches!(self, ArtifactEntry::Upstream(_))
+        matches!(self, ArtifactEntry::Upstream { .. })
     }
 }
 
@@ -235,16 +245,33 @@ impl ArtifactEntry {
         match value {
             toml::Value::String(name) => Ok(ArtifactEntry::Own(name)),
             toml::Value::Table(table) => {
-                if table.len() != 1 {
-                    return Err("an artifacts entry table must hold upstream alone".to_owned());
+                // `upstream` alone, or `upstream` with its `pin`: a table of no other keys.
+                if !table.contains_key("upstream")
+                    || table.keys().any(|key| key != "upstream" && key != "pin")
+                {
+                    return Err(
+                        "an artifacts entry table must hold upstream, and pin alone besides it"
+                            .to_owned(),
+                    );
                 }
                 let name = table
                     .get("upstream")
                     .and_then(toml::Value::as_str)
                     .ok_or_else(|| {
-                        "an artifacts entry table must hold upstream alone".to_owned()
+                        "an artifacts entry table must hold upstream alone (and pin beside it)"
+                            .to_owned()
                     })?;
-                Ok(ArtifactEntry::Upstream(name.to_owned()))
+                let pin = match table.get("pin") {
+                    None => None,
+                    Some(toml::Value::String(pin)) => Some(pin.clone()),
+                    Some(_) => {
+                        return Err("an artifacts entry's pin must be a file name".to_owned());
+                    }
+                };
+                Ok(ArtifactEntry::Upstream {
+                    name: name.to_owned(),
+                    pin,
+                })
             }
             _ => Err("an artifacts entry is a file name or { upstream = \"<name>\" }".to_owned()),
         }
@@ -402,17 +429,192 @@ fn parse_raw(text: &str) -> Result<RawFile> {
 /// Read `<repo_root>/.ci/release.toml` and return every declared program.
 ///
 /// Worker programs are validated like [`load_worker`]; programs of other kinds
-/// keep only their name and kind.
+/// keep only their name and kind. An upstream entry that names a `pin` is resolved here, once, against the pin file
+/// relative to `repo_root`, so every later step sees the bundle's resolved name.
 pub fn load(repo_root: &Path) -> Result<ReleaseDecl> {
-    build(read_raw(repo_root)?)
+    build(read_raw(repo_root)?, Some(repo_root))
 }
 
 /// The same from the text of a `.ci/release.toml` read as data (the publisher reads it from the forge at the released commit).
+///
+/// A `pin` entry cannot be resolved from text alone: without a repository (or a reader, see [`parse_with`]) it is
+/// refused, naming the pin file.
 pub fn parse(text: &str) -> Result<ReleaseDecl> {
-    build(parse_raw(text)?)
+    build(parse_raw(text)?, None)
 }
 
-fn build(raw: RawFile) -> Result<ReleaseDecl> {
+/// [`parse`] with the pin files read through `read_pin` (the pin path, relative to the repository root): the publisher
+/// fetches each pin file from the forge at the released commit, so the name it resolves is the one that commit pinned.
+pub fn parse_with(
+    text: &str,
+    read_pin: &dyn Fn(&str) -> Result<Option<String>>,
+) -> Result<ReleaseDecl> {
+    build_with_pins(parse_raw(text)?, read_pin)
+}
+
+/// [`build`] reading its pin files from a checkout at `repo_root`.
+fn build(raw: RawFile, repo_root: Option<&Path>) -> Result<ReleaseDecl> {
+    build_with_pins(raw, &|pin| {
+        let Some(repo_root) = repo_root else {
+            return Err(Error::Refused(format!(
+                "the upstream pin {pin:?} cannot be read: this table was read as data, without a checkout (parse_with reads the pin from the forge at the released commit)"
+            )));
+        };
+        let path = repo_root.join(pin);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::Failed(format!(
+                "cannot read the pin file {}: {error}",
+                path.display()
+            ))),
+        }
+    })
+}
+
+/// Check a `pin` path: relative to the repository root, holding no `..`. Refused naming the pin file.
+fn check_pin(pin: &str, program: &str, platform: &str) -> Result<()> {
+    let refused = |why: &str| {
+        Err(Error::Refused(format!(
+            "program {program}: artifacts.{platform}: the pin {pin:?} {why}"
+        )))
+    };
+    if pin.is_empty() {
+        return refused("is empty");
+    }
+    let path = Path::new(pin);
+    if path.is_absolute() {
+        return refused("is absolute: a pin file is relative to the repository root");
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => {
+                return refused("holds .. or a root component: it must stay inside the repository");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The values of a pin file: `#` comment lines and `key=value` lines, a value optionally in double quotes (the
+/// shell-style file the build script sources). A line of no other form, or a key written twice, is refused naming
+/// the file and the line.
+fn parse_pin_file(
+    text: &str,
+    pin: &str,
+    program: &str,
+    platform: &str,
+) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = |why: &str| {
+            Error::Refused(format!(
+                "program {program}: artifacts.{platform}: the pin file {pin:?} line {}: {line:?} {why}",
+                index + 1
+            ))
+        };
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| bad("is not a key=value line"))?;
+        let key = key.trim();
+        let mut value = value.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(bad("has a key that is not a plain name"));
+        }
+        if let Some(quoted) = value.strip_prefix('"') {
+            value = quoted
+                .strip_suffix('"')
+                .ok_or_else(|| bad("has a value whose double quotes do not close"))?;
+        }
+        if values.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(bad(&format!("sets the key {key:?} twice")));
+        }
+    }
+    Ok(values)
+}
+
+/// Resolve every upstream entry that names a `pin` against its pin file, through `read_pin`: each `{key}` of the
+/// upstream name is replaced by that key's value from the pin file (`{version}` is the pin's `version` key, never
+/// the released version). Refused, naming the file and the key: a pin that is absolute, holds `..` or is missing,
+/// a `{key}` the pin file lacks, and a `{` in an upstream name without `pin`. An entry without `pin` and without
+/// placeholders is unchanged.
+fn resolve_upstreams(
+    binary: &mut BinaryDecl,
+    read_pin: &dyn Fn(&str) -> Result<Option<String>>,
+) -> Result<()> {
+    let program = binary.name.clone();
+    // One read per pin file, however many entries (or platforms) name it.
+    let mut texts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (platform, entries) in &mut binary.artifacts {
+        for entry in entries {
+            let ArtifactEntry::Upstream { name, pin } = entry else {
+                continue;
+            };
+            let Some(pin) = pin.clone() else {
+                if name.contains('{') {
+                    return Err(Error::Refused(format!(
+                        "program {program}: artifacts.{platform}: the upstream name {name:?} holds a placeholder but names no pin: an upstream entry without pin holds no placeholder (name the pin file whose keys fill it, e.g. {{ upstream = \"<name-with-{{key}}>\", pin = \"<file>\" }})"
+                    )));
+                }
+                continue;
+            };
+            check_pin(&pin, &program, platform)?;
+            let text = match texts.entry(pin.clone()) {
+                std::collections::btree_map::Entry::Occupied(held) => held.into_mut(),
+                std::collections::btree_map::Entry::Vacant(slot) => slot.insert(read_pin(&pin)?),
+            };
+            let Some(text) = text.as_deref() else {
+                return Err(Error::Refused(format!(
+                    "program {program}: artifacts.{platform}: the pin file {pin:?} is missing: the upstream name {name:?} takes its placeholders from it"
+                )));
+            };
+            let values = parse_pin_file(text, &pin, &program, platform)?;
+            let mut resolved = String::with_capacity(name.len());
+            let mut rest = name.as_str();
+            loop {
+                let Some(open) = rest.find('{') else {
+                    resolved.push_str(rest);
+                    break;
+                };
+                resolved.push_str(&rest[..open]);
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('}') else {
+                    return Err(Error::Refused(format!(
+                        "program {program}: artifacts.{platform}: the upstream name {name:?} holds a placeholder that does not close, in the pin file {pin:?}"
+                    )));
+                };
+                let key = &after[..close];
+                let Some(value) = values.get(key) else {
+                    return Err(Error::Refused(format!(
+                        "program {program}: artifacts.{platform}: the upstream name {name:?} takes {{{key}}} from the pin file {pin:?}, which has no {key:?} key"
+                    )));
+                };
+                resolved.push_str(value);
+                rest = &after[close + 1..];
+            }
+            *name = resolved;
+        }
+    }
+    // Resolved: the pin is spent, so no later step re-reads (or re-checks) the file.
+    for entries in binary.artifacts.values_mut() {
+        for entry in entries {
+            if let ArtifactEntry::Upstream { pin, .. } = entry {
+                *pin = None;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_with_pins(
+    raw: RawFile,
+    read_pin: &dyn Fn(&str) -> Result<Option<String>>,
+) -> Result<ReleaseDecl> {
     let mut seen = HashSet::new();
     let mut programs = Vec::with_capacity(raw.program.len());
     for (index, value) in raw.program.iter().enumerate() {
@@ -444,6 +646,9 @@ fn build(raw: RawFile) -> Result<ReleaseDecl> {
                     "invalid binary program {name} in release.toml: {err}"
                 ))
             })?;
+            // Resolved once, here, before validation: every step after this one (the build-dir check, upload, the
+            // record assets, `cidr release platforms`) sees the bundle's resolved name.
+            resolve_upstreams(&mut binary, read_pin)?;
             validate_binary(&binary)?;
             binary.product = None;
             Some(binary)
@@ -1220,5 +1425,166 @@ packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }]
             let error = load_worker(tmp.path(), "ui").unwrap_err().to_string();
             assert!(error.contains(message), "{extra}: {error}");
         }
+    }
+
+    const PINNED: &str = r#"
+[[program]]
+name = "cswd"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["true"]
+artifacts = { linux-x86_64 = ["cswd-v{version}-linux-x86_64", { upstream = "seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz", pin = "patches/seaweedfs.pin" }] }
+"#;
+
+    const PIN: &str = "# the bundle this release ships beside its own binary\nversion=4.51\npatch_level=\"cw2\"\n";
+
+    fn write_pin(root: &Path, text: &str) {
+        std::fs::create_dir_all(root.join("patches")).unwrap();
+        std::fs::write(root.join("patches/seaweedfs.pin"), text).unwrap();
+    }
+
+    fn pinned() -> BinaryDecl {
+        let tmp = tempfile::tempdir().unwrap();
+        write_release(tmp.path(), &format!("schema = 1\n{PINNED}"));
+        write_pin(tmp.path(), PIN);
+        load(tmp.path()).unwrap().programs[0]
+            .binary
+            .clone()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_upstream_name_takes_its_version_from_its_pin_file() {
+        // `{version}` is the pin's version key, not the released version.
+        let binary = pinned();
+        assert_eq!(
+            binary.artifact_names("linux-x86_64", "9.9.9"),
+            Some(vec![
+                "cswd-v9.9.9-linux-x86_64".to_owned(),
+                "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned(),
+            ])
+        );
+        // Changing the pin changes the name: the pin file is the one source.
+        let tmp = tempfile::tempdir().unwrap();
+        write_release(tmp.path(), &format!("schema = 1\n{PINNED}"));
+        write_pin(tmp.path(), "version=4.52\npatch_level=cw3\n");
+        let binary = load(tmp.path()).unwrap().programs[0]
+            .binary
+            .clone()
+            .unwrap();
+        assert_eq!(
+            binary.artifact_names("linux-x86_64", "9.9.9").unwrap()[1],
+            "seaweedfs-cw-4.52-cw3-linux-amd64.tar.gz"
+        );
+        // An upstream entry without a pin is unchanged.
+        let plain = "schema = 1\n[[program]]\nname = \"cswd\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = { linux-x86_64 = { upstream = \"seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz\" } }\n";
+        let binary = load_or_parse_plain(plain);
+        assert_eq!(
+            binary.artifact_names("linux-x86_64", "9.9.9"),
+            Some(vec!["seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()])
+        );
+    }
+
+    fn load_or_parse_plain(text: &str) -> BinaryDecl {
+        parse(text).unwrap().programs[0].binary.clone().unwrap()
+    }
+
+    #[test]
+    fn a_pin_entry_read_as_data_is_refused_without_a_reader() {
+        let error = parse(&format!("schema = 1\n{PINNED}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("patches/seaweedfs.pin"), "{error}");
+        // With a reader (the publisher's, at the released commit) the same table resolves.
+        let release = parse_with(&format!("schema = 1\n{PINNED}"), &|pin| {
+            assert_eq!(pin, "patches/seaweedfs.pin");
+            Ok(Some(PIN.to_owned()))
+        })
+        .unwrap();
+        let binary = release.programs[0].binary.as_ref().unwrap();
+        assert_eq!(
+            binary.artifact_names("linux-x86_64", "0.0.1").unwrap()[1],
+            "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn every_pin_refusal_names_the_file_and_the_key() {
+        let load_with = |pin: Option<&str>, body: &str| -> String {
+            let tmp = tempfile::tempdir().unwrap();
+            write_release(tmp.path(), body);
+            if let Some(text) = pin {
+                write_pin(tmp.path(), text);
+            }
+            load(tmp.path()).unwrap_err().to_string()
+        };
+        let table = |artifacts: &str| {
+            format!(
+                "schema = 1\n[[program]]\nname = \"cswd\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = {artifacts} }}\n"
+            )
+        };
+        // A `{key}` the pin file lacks.
+        let error = load_with(
+            Some(PIN),
+            &table("{ upstream = \"seaweedfs-cw-{version}-{tier}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
+        );
+        assert!(
+            error.contains("patches/seaweedfs.pin") && error.contains("tier"),
+            "{error}"
+        );
+        // A pin that is missing.
+        let error = load_with(
+            None,
+            &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
+        );
+        assert!(
+            error.contains("patches/seaweedfs.pin") && error.contains("missing"),
+            "{error}"
+        );
+        // A pin that is absolute, and one that holds `..`.
+        for pin in [
+            "/etc/seaweedfs.pin",
+            "../seaweedfs.pin",
+            "patches/../seaweedfs.pin",
+        ] {
+            let error = load_with(
+                Some(PIN),
+                &table(&format!("{{ upstream = \"seaweedfs-cw-{{version}}-linux-amd64.tar.gz\", pin = \"{pin}\" }}")),
+            );
+            assert!(error.contains(pin), "{pin}: {error}");
+        }
+        // A `{` in an upstream name without `pin` (today's rule).
+        let error = load_with(
+            None,
+            &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\" }"),
+        );
+        assert!(
+            error.contains("no pin") && error.contains("{version}"),
+            "{error}"
+        );
+        // The entry table holds no key besides upstream and pin.
+        for bad in [
+            "{ upstream = \"x.tar.gz\", pin = \"patches/seaweedfs.pin\", extra = 1 }",
+            "{ pin = \"patches/seaweedfs.pin\" }",
+            "{ upstream = 1, pin = \"patches/seaweedfs.pin\" }",
+        ] {
+            let error = load_with(Some(PIN), &table(bad));
+            assert!(error.contains("upstream"), "{bad}: {error}");
+        }
+        // A pin file line that is not key=value, and a key written twice.
+        let error = load_with(
+            Some("version 4.51\n"),
+            &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
+        );
+        assert!(
+            error.contains("patches/seaweedfs.pin") && error.contains("version 4.51"),
+            "{error}"
+        );
+        let error = load_with(
+            Some("version=4.51\nversion=4.52\n"),
+            &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
+        );
+        assert!(error.contains("twice"), "{error}");
     }
 }

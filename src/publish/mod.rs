@@ -529,7 +529,8 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
     )?;
     let record = verified.record;
 
-    // The release table, read as data at the tagged commit.
+    // The release table, read as data at the tagged commit. A pin file it names is read from the same commit, so
+    // the upstream name this unit resolves is the one that commit pinned (this unit holds no checkout).
     let declared = forge
         .api
         .file(&forge.repo, ".ci/release.toml", &verified.commit)?
@@ -539,7 +540,20 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
                 repository, verified.commit
             ))
         })?;
-    let release = decl::parse(&String::from_utf8_lossy(&declared))?;
+    let api = &forge.api;
+    let commit = &verified.commit;
+    let release = decl::parse_with(&String::from_utf8_lossy(&declared), &|pin| match api.file(
+        &forge.repo,
+        pin,
+        commit,
+    )? {
+        Some(bytes) => Ok(Some(String::from_utf8(bytes).map_err(|error| {
+            refused(format!(
+                "the pin file {pin:?} at {commit} is not text: {error}"
+            ))
+        })?)),
+        None => Ok(None),
+    })?;
     let config = release
         .programs
         .iter()
