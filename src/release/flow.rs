@@ -760,9 +760,12 @@ fn toolchain_with(
 
 /// The probe [`versions_in_runtime`] runs inside `ccid runtime-run`: one `<tool>\t<first line>` per tool whose
 /// `--version` succeeds, nothing for one that is absent or fails (as [`tool_version`]).
+/// Only sh builtins: the runtime's PATH may hold no coreutils (a NixOS runner's /usr/bin holds only env), so the first
+/// line is cut by parameter expansion, not `head`.
 const RUNTIME_PROBE: &str = r#"for tool in cargo npm python3; do
   if version=$("$tool" --version 2>/dev/null); then
-    printf '%s\t%s\n' "$tool" "$(printf '%s\n' "$version" | head -n 1)"
+    printf '%s\t%s\n' "$tool" "${version%%
+*}"
   fi
 done"#;
 
@@ -2154,7 +2157,10 @@ mod tests {
         };
         // A stub npm exists only where the fake ccid's runtime puts it; the fake ccid implements
         // `runtime-run --repo . -- argv` by running argv with that directory first on PATH, and logs the call.
-        script(&runtime_tools.join("npm"), "echo 10.9.9-runtime");
+        script(
+            &runtime_tools.join("npm"),
+            "echo 10.9.9-runtime; echo a second line",
+        );
         let log = dir.path().join("ccid.log");
         script(
             &bin.join("ccid"),
@@ -2164,9 +2170,13 @@ mod tests {
                 tools = runtime_tools.display()
             ),
         );
+        // No coreutils on PATH, as on a NixOS runner (/usr/bin holds only env): the probe must need nothing but sh.
+        let sh_only = dir.path().join("sh-only");
+        std::fs::create_dir_all(&sh_only).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", sh_only.join("sh")).unwrap();
         let environment = vec![(
             std::ffi::OsString::from("PATH"),
-            std::ffi::OsString::from(format!("{}:/usr/bin:/bin", bin.display())),
+            std::ffi::OsString::from(format!("{}:{}", bin.display(), sh_only.display())),
         )];
         let build = vec!["sh".to_owned(), "build.sh".into()];
         let wrapped = toolchain_with(&repo, &build, true, environment.clone());
