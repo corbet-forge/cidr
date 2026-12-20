@@ -305,7 +305,7 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
         &format!("{}/{repository}.git", options.forge.trim_end_matches('/')),
         std::env::var(flow::SPOOL_RUNTIME_ENV).ok().as_deref(),
         std::env::var(flow::RUNTIME_PROVISIONED_ENV).ok().as_deref(),
-        flow::on_path("ccid"),
+        || flow::ccid_capabilities(std::env::var_os("PATH").as_deref()),
     )?;
     // toolchain must be the record's, before anything is built.
     if config.library && !record.packages.is_empty() {

@@ -118,16 +118,18 @@ pub const SPOOL_RUNTIME_ENV: &str = "CIDR_SPOOL_RUNTIME";
 pub const RUNTIME_PROVISIONED_ENV: &str = "CCID_RUNTIME_PROVISIONED";
 
 /// The runtime a spool build of `repo` uses, from the publish host's explicit setting (`setting` is
-/// `CIDR_SPOOL_RUNTIME`, `provisioned` is `CCID_RUNTIME_PROVISIONED`, `ccid` whether a `ccid` is on `PATH`). A repository
-/// whose build would not be wrapped builds as it always did. One that declares `[runtime]` needs the setting: `bare`
-/// builds without the runtime, as cidr 0.1.3 did; `provisioned` wraps it and needs the provisioned directory and a
-/// ccid; without the setting, or with another value, the spool refuses and names the variable. The choice is printed.
+/// `CIDR_SPOOL_RUNTIME`, `provisioned` is `CCID_RUNTIME_PROVISIONED`, `ccid` asks the `ccid` on `PATH` what it prints for
+/// `ccid capabilities`, `None` when there is none: [`ccid_capabilities`]; asked only for `provisioned`). A repository whose build would not be wrapped
+/// builds as it always did. One that declares `[runtime]` needs the setting: `bare` builds without the runtime, as cidr
+/// 0.1.3 did; `provisioned` wraps it and needs the provisioned directory and a ccid that reports the offline mode
+/// ([`OFFLINE_CAPABILITY`]), so an older ccid is refused before anything is built; without the setting, or with another
+/// value, the spool refuses and names the variable. The choice is printed.
 pub fn spool_runtime(
     repo: &Path,
     repository_url: &str,
     setting: Option<&str>,
     provisioned: Option<&str>,
-    ccid: bool,
+    ccid: impl FnOnce() -> Option<String>,
 ) -> Result<BuildRuntime> {
     let setting = setting.filter(|value| !value.is_empty());
     let declared = wraps_build(repo, cfg!(unix));
@@ -153,9 +155,22 @@ pub fn spool_runtime(
                     "{SPOOL_RUNTIME_ENV}=provisioned needs {RUNTIME_PROVISIONED_ENV}, the directory the prep step provisioned the runtime into"
                 )));
             };
-            if !ccid {
+            if !Path::new(directory).is_dir() {
                 return Err(refused(format!(
-                    "{SPOOL_RUNTIME_ENV}=provisioned needs a ccid with runtime-run on PATH"
+                    "{SPOOL_RUNTIME_ENV}=provisioned: {RUNTIME_PROVISIONED_ENV}={directory} is not a directory (the prep step provisions into it)"
+                )));
+            }
+            let Some(capabilities) = ccid() else {
+                return Err(refused(format!(
+                    "{SPOOL_RUNTIME_ENV}=provisioned needs a ccid on PATH that reports the offline mode ({OFFLINE_CAPABILITY})"
+                )));
+            };
+            if !capabilities
+                .lines()
+                .any(|line| line.trim() == OFFLINE_CAPABILITY)
+            {
+                return Err(refused(format!(
+                    "{SPOOL_RUNTIME_ENV}=provisioned: the ccid on PATH does not report the offline mode (`ccid capabilities` names no {OFFLINE_CAPABILITY}); it needs a ccid with `ccid runtime-provision` and {RUNTIME_PROVISIONED_ENV}"
                 )));
             }
             eprintln!(
@@ -171,15 +186,18 @@ pub fn spool_runtime(
     }
 }
 
-/// Whether `program` is an executable file in one of `PATH`'s directories.
-pub fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|directory| {
-            let candidate = directory.join(program);
+/// The line `ccid capabilities` prints when ccid can run a provisioned runtime without nix (`CCID_RUNTIME_PROVISIONED`).
+pub const OFFLINE_CAPABILITY: &str = "runtime-provisioned";
+
+/// The first executable file named `program` in the directories of `path` (a `PATH` value).
+fn find_on(path: Option<&std::ffi::OsStr>, program: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path?)
+        .map(|directory| directory.join(program))
+        .find(|candidate| {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::metadata(&candidate)
+                fs::metadata(candidate)
                     .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
             }
             #[cfg(not(unix))]
@@ -187,6 +205,25 @@ pub fn on_path(program: &str) -> bool {
                 candidate.is_file()
             }
         })
+}
+
+/// What the `ccid` found on `path` (a `PATH` value) prints for `ccid capabilities`: `None` when there is no ccid or it
+/// cannot be started, an empty list when it fails (a ccid older than the subcommand), else its output.
+pub fn ccid_capabilities(path: Option<&std::ffi::OsStr>) -> Option<String> {
+    let ccid = find_on(path, "ccid")?;
+    // Started as every other command of cidr: only the allowlisted environment, nothing that carries a secret.
+    let output = Command::new(ccid)
+        .env_clear()
+        .envs(allowed_environment())
+        .arg("capabilities")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(if output.status.success() {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    } else {
+        String::new()
     })
 }
 
@@ -1959,29 +1996,31 @@ mod tests {
             Err(crate::Error::Refused(message)) => message,
             other => panic!("expected a refusal, got {other:?}"),
         };
+        let full = || Some("runtime-run\nruntime-provision\nruntime-provisioned\n".to_owned());
+        let unasked = || -> Option<String> { panic!("ccid is asked only for provisioned") };
         // A repository whose build is never wrapped builds as it always did, whatever the setting.
         assert_eq!(
-            spool_runtime(&plain, url, None, None, false).unwrap(),
+            spool_runtime(&plain, url, None, None, unasked).unwrap(),
             BuildRuntime::Bare
         );
         assert_eq!(
-            spool_runtime(&plain, url, Some("provisioned"), None, false).unwrap(),
+            spool_runtime(&plain, url, Some("provisioned"), None, unasked).unwrap(),
             BuildRuntime::Bare
         );
         // One that declares [runtime] needs the explicit setting: no silent fallback.
-        let message = refusal(spool_runtime(&declared, url, None, None, true));
+        let message = refusal(spool_runtime(&declared, url, None, None, full));
         assert!(
             message.contains("CIDR_SPOOL_RUNTIME is not set"),
             "{message}"
         );
         assert!(message.contains("CIDR_SPOOL_RUNTIME=bare"), "{message}");
-        let message = refusal(spool_runtime(&declared, url, Some(""), None, true));
+        let message = refusal(spool_runtime(&declared, url, Some(""), None, full));
         assert!(
             message.contains("CIDR_SPOOL_RUNTIME is not set"),
             "{message}"
         );
         assert_eq!(
-            spool_runtime(&declared, url, Some("bare"), None, false).unwrap(),
+            spool_runtime(&declared, url, Some("bare"), None, unasked).unwrap(),
             BuildRuntime::Bare
         );
         let message = refusal(spool_runtime(
@@ -1989,32 +2028,95 @@ mod tests {
             url,
             Some("provisioned"),
             None,
-            true,
+            full,
         ));
         assert!(
             message.contains("needs CCID_RUNTIME_PROVISIONED"),
             "{message}"
         );
+        // The provisioned directory must be one.
+        let provisioned_dir = dir.path().join("provisioned");
         let message = refusal(spool_runtime(
             &declared,
             url,
             Some("provisioned"),
-            Some("/p"),
-            false,
+            provisioned_dir.to_str(),
+            full,
+        ));
+        assert!(message.contains("is not a directory"), "{message}");
+        std::fs::create_dir_all(&provisioned_dir).unwrap();
+        let p = provisioned_dir.to_str();
+        // The ccid on PATH, asked through `ccid capabilities`: fakes that stand for no ccid, a ccid older than the
+        // subcommand (it fails), one without the offline mode, and one with it.
+        let fake = |name: &str, script: &str| {
+            let bin = dir.path().join(name);
+            std::fs::create_dir_all(&bin).unwrap();
+            let ccid = bin.join("ccid");
+            std::fs::write(&ccid, format!("#!/bin/sh\n{script}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ccid, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // A test running in parallel may fork while the script is still open for writing here: the start then
+            // fails with ETXTBSY until that child execs, so a fake that cannot start yet is asked again.
+            (0..100).find_map(|_| {
+                let answer = ccid_capabilities(Some(bin.as_os_str()));
+                if answer.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                answer
+            })
+        };
+        let empty = dir.path().join("no-ccid");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(ccid_capabilities(Some(empty.as_os_str())), None);
+        assert_eq!(ccid_capabilities(None), None);
+        let message = refusal(spool_runtime(
+            &declared,
+            url,
+            Some("provisioned"),
+            p,
+            || None,
         ));
         assert!(
-            message.contains("needs a ccid with runtime-run on PATH"),
+            message.contains(
+                "needs a ccid on PATH that reports the offline mode (runtime-provisioned)"
+            ),
             "{message}"
         );
+        let old = fake(
+            "old",
+            "echo \"error: unrecognized subcommand '$1'\" >&2; exit 2",
+        );
+        assert_eq!(old.as_deref(), Some(""));
+        let without = fake(
+            "without",
+            "[ \"$1\" = capabilities ] || exit 9; printf 'runtime-run\\nruntime-provision\\n'",
+        );
+        for capabilities in [old, without] {
+            let message = refusal(spool_runtime(
+                &declared,
+                url,
+                Some("provisioned"),
+                p,
+                || capabilities.clone(),
+            ));
+            assert!(
+                message.contains("does not report the offline mode"),
+                "{message}"
+            );
+        }
+        let with = fake(
+            "with",
+            "[ \"$1\" = capabilities ] || exit 9; printf 'runtime-run\\nruntime-provision\\nruntime-provisioned\\n'",
+        );
         assert_eq!(
-            spool_runtime(&declared, url, Some("provisioned"), Some("/p"), true).unwrap(),
+            spool_runtime(&declared, url, Some("provisioned"), p, || with).unwrap(),
             BuildRuntime::Provisioned {
                 repository_url: url.into()
             }
         );
         // Another value is refused by name, also where nothing would be wrapped.
         for repo in [&plain, &declared] {
-            let message = refusal(spool_runtime(repo, url, Some("wrap"), None, true));
+            let message = refusal(spool_runtime(repo, url, Some("wrap"), None, unasked));
             assert!(
                 message.contains("CIDR_SPOOL_RUNTIME is \"wrap\""),
                 "{message}"
