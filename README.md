@@ -382,10 +382,21 @@ command, a leg's command, the seal command, and every build script and proc macr
 | `cidr release promote --work DIR` | yes | no |
 | `cidr release put`, `fetch`, `discard` | yes | no |
 
+A build command (the release build and a leg's command, which run the same way) is wrapped in
+`ccid runtime-run --repo . -- <build argv>` when the repository's `.ci/ccid.toml` declares a `[runtime]` table
+(the condition on which ccid's `job-run` provisions; a `[toolchain]` is read only with it) and the host is unix
+(`runtime-run`, like the runtime, is unix-only; a leg on another host runs its command unchanged), so the tools a
+repository declares there are provisioned for the release exactly as for verify and are never re-declared in a
+release script. Without `[runtime]`, the build command runs unchanged. The wrapped command therefore needs a `ccid` on `PATH` that carries
+`runtime-run`: the channel's ccid must carry `runtime-run` before a channel cidr that wraps is the
+channel's. `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT`, `CI_TIMEOUT` and `CI_REPOSITORY_URL` are allowlisted for the
+wrapped command, so its runtime state is the one verify uses (keyed by the same URL); the seal command (which edits the staged draft's manifests,
+it does not build) is not wrapped.
+
 Removing a variable from a child's environment is not isolation: a child of the same user reads its parent's initial
 environment (`/proc/<pid>/environ`). So the process that runs repository code never holds the token, and the command it
 runs gets an **allowlisted** environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`,
-`TMPDIR`, `TMP`, `TEMP`, `SOURCE_DATE_EPOCH`, `CI`, `CARGO_*`, `RUSTUP_*`, `RUST_*`, `RUSTC_*`, `RUSTFLAGS`, `NIX_*`, minus any
+`TMPDIR`, `TMP`, `TEMP`, `SOURCE_DATE_EPOCH`, `CI`, `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT`, `CI_TIMEOUT`, `CARGO_*`, `RUSTUP_*`, `RUST_*`, `RUSTC_*`, `RUSTFLAGS`, `NIX_*`, minus any
 name that contains `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY`, plus the `CIDR_RELEASE_*`
 variables and `CIDR_BIN`. The steps that run repository code refuse to start while ANY non-empty variable has a name containing `TOKEN`, `SECRET`,
 `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY` (any case): the forge and runner tokens (`CIDR_FORGE_TOKEN`,

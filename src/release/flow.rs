@@ -226,11 +226,39 @@ impl Job {
     /// Run a declared command (argv, no shell) in the repository root. The command sees the allowlisted environment
     /// ([`allowed_environment`]) and the release variables, never a credential, and runs in its own process group: the
     /// deadline, and the end of the command, stop everything it started. `true` when it passed.
+    ///
+    /// A build command (the release build, and a leg's command, which run the same way) is wrapped in
+    /// `ccid runtime-run --repo . -- <argv...>` when the repository's `.ci/ccid.toml` declares a non-empty
+    /// `[runtime]` (`tools`) or a `[toolchain]`, so the tools the repository declares are provisioned for the
+    /// release exactly as for verify and are never re-declared in a release script (see [`runtime_wrapped`]).
+    /// The seal command is not wrapped: it edits the staged draft's manifests, it does not build.
     fn run_command(&self, argv: &[String], extra: &[(String, String)]) -> Result<bool> {
+        self.run_command_wrapped(argv, extra, false)
+    }
+
+    /// [`Job::run_command`] for the build-shaped commands (the release build and a leg's command): wrapped in
+    /// `ccid runtime-run` when the repository declares `[runtime]` and this host is unix ([`wraps_build`]).
+    fn run_build_command(&self, argv: &[String], extra: &[(String, String)]) -> Result<bool> {
+        self.run_command_wrapped(argv, extra, true)
+    }
+
+    fn run_command_wrapped(
+        &self,
+        argv: &[String],
+        extra: &[(String, String)],
+        build: bool,
+    ) -> Result<bool> {
         let deadline = std::env::var("CIDR_RELEASE_DEADLINE")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(COMMAND_DEADLINE);
+        let wrapped;
+        let argv = if build && wraps_build(&self.repo, cfg!(unix)) {
+            wrapped = runtime_run_argv(argv);
+            &wrapped
+        } else {
+            argv
+        };
         let (program, arguments) = argv
             .split_first()
             .ok_or_else(|| refused("a release command is empty"))?;
@@ -289,6 +317,41 @@ fn transition_aliases(pairs: &[(String, String)]) -> Vec<(String, String)> {
     aliases
 }
 
+/// Whether a build command is wrapped in `ccid runtime-run`: the repository declares `[runtime]` and the host
+/// running the command is unix. `runtime-run`, like the runtime itself, exists on unix only, so a leg on another
+/// host runs its command unchanged; `unix` is `cfg!(unix)` of the cidr that runs it (a parameter for the tests).
+fn wraps_build(repo: &Path, unix: bool) -> bool {
+    unix && declares_runtime(repo)
+}
+
+/// Whether the repository's `.ci/ccid.toml` declares a `[runtime]` table: exactly the condition on which `job-run`
+/// and `runtime-run` provision (a `[runtime]` without `tools` still gets its state, locks and fleet rules; a
+/// `[toolchain]` without `[runtime]` is not read by either), so cidr's decision cannot drift from what ccid does.
+/// A manifest that does not parse as TOML is not wrapped: the build runs as it always did, and ccid (which reads the
+/// same file) reports a malformed manifest when it runs.
+fn declares_runtime(repo: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(repo.join(".ci/ccid.toml")) else {
+        return false;
+    };
+    let Ok(document) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    document.get("runtime").is_some_and(toml::Value::is_table)
+}
+
+/// The argv a wrapped build command runs: `ccid runtime-run --repo . -- <build argv...>`.
+fn runtime_run_argv(argv: &[String]) -> Vec<String> {
+    let mut wrapped = vec![
+        "ccid".to_owned(),
+        "runtime-run".to_owned(),
+        "--repo".to_owned(),
+        ".".to_owned(),
+        "--".to_owned(),
+    ];
+    wrapped.extend(argv.iter().cloned());
+    wrapped
+}
+
 /// The command leads a process group of its own (Unix), so that what it starts can be stopped with it.
 #[cfg(unix)]
 fn own_group(command: &mut Command) {
@@ -325,7 +388,11 @@ fn kill_group(pid: u32) {
 /// secret. Everything else of the process environment is dropped (an allowlist, never a list of names to strip).
 /// The channel copies are paths, no secret: a check the build runs (`ccid check`) reads fleet data from them to float
 /// branch-tracking first-party git dependencies, and fails closed without them (cidr run 46).
-const ALLOWED_NAMES: [&str; 18] = [
+/// `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT` (the runner's state and toolchains, so a wrapped build's
+/// runtime is the one verify uses), `CI_TIMEOUT` (its lock wait, a number) and `CI_REPOSITORY_URL` (the URL
+/// `job-run` keys the repository's state by, so `runtime-run` keys it the same way and not by the checkout's
+/// `origin` text): runner paths, a number and a URL, no credential.
+const ALLOWED_NAMES: [&str; 22] = [
     "PATH",
     "HOME",
     "USER",
@@ -340,6 +407,10 @@ const ALLOWED_NAMES: [&str; 18] = [
     "TEMP",
     "SOURCE_DATE_EPOCH",
     "CI",
+    "CI_CACHE_ROOT",
+    "CI_TOOLCHAIN_ROOT",
+    "CI_TIMEOUT",
+    "CI_REPOSITORY_URL",
     "XDG_CACHE_HOME",
     "CIDR_CHANNEL_FILE",
     "CCID_CHANNEL_FILE",
@@ -538,7 +609,7 @@ pub fn build_files(repo: &Path, program: Option<&str>, out: &Path) -> Result<boo
     let files_dir = out.join("files");
     fs::create_dir_all(&files_dir)?;
     let extra = job.environment(&files_dir);
-    if !job.run_command(&job.config.build, &extra)? {
+    if !job.run_build_command(&job.config.build, &extra)? {
         return Ok(false);
     }
     let files = collect(&files_dir)?;
@@ -763,7 +834,7 @@ pub fn leg_run(repo: &Path, program: Option<&str>, os: &str, work: &Path) -> Res
         "CIDR_RELEASE_IN".into(),
         work.join("in").display().to_string(),
     ));
-    if !job.run_command(&argv, &extra)? {
+    if !job.run_build_command(&argv, &extra)? {
         return Ok(ExitCode::from(1));
     }
     fs::write(work.join("ran.ok"), marker_text(os, &job.sha))?;
@@ -1446,6 +1517,10 @@ mod tests {
             "CIDR_CHANNEL_FILE",
             "CCID_CHANNEL_FILE",
             "CCID_FLEET_FILE",
+            "CI_CACHE_ROOT",
+            "CI_TOOLCHAIN_ROOT",
+            "CI_TIMEOUT",
+            "CI_REPOSITORY_URL",
         ] {
             assert!(allowed_name(name), "{name}");
         }
@@ -1465,6 +1540,46 @@ mod tests {
         ] {
             assert!(!allowed_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_build_is_wrapped_in_runtime_run_exactly_when_ccid_provisions_a_runtime() {
+        // The exact argv cidr passes to ccid for a wrapped build.
+        assert_eq!(
+            runtime_run_argv(&["cargo".into(), "build".into()]),
+            vec!["ccid", "runtime-run", "--repo", ".", "--", "cargo", "build"]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let manifest = |body: &str| {
+            std::fs::write(
+                repo.join(".ci/ccid.toml"),
+                format!("schema = 1\nproject = \"p\"\n{body}"),
+            )
+            .unwrap();
+        };
+        assert!(!wraps_build(repo, true), "no manifest: unwrapped");
+        std::fs::create_dir_all(repo.join(".ci")).unwrap();
+        // (body, wrapped): `[runtime]` is the condition, as for job-run's provisioning.
+        for (body, wrapped) in [
+            ("", false),
+            ("[toolchain]\nnightly = true\n", false),
+            ("[runtime]\n", true),
+            ("[runtime]\ntools = []\n", true),
+            ("[runtime]\ntools = [\"python3\"]\n", true),
+            (
+                "[runtime]\ntools = [\"python3\"]\n[toolchain]\nnightly = true\n",
+                true,
+            ),
+            ("runtime = \"python3\"\n", false),
+        ] {
+            manifest(body);
+            assert_eq!(wraps_build(repo, true), wrapped, "unix, {body:?}");
+            // A host without runtime-run (not unix) never wraps.
+            assert!(!wraps_build(repo, false), "not unix, {body:?}");
+        }
+        std::fs::write(repo.join(".ci/ccid.toml"), "not toml [[[").unwrap();
+        assert!(!wraps_build(repo, true), "unparseable: unwrapped");
     }
 
     #[test]

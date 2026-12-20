@@ -594,6 +594,119 @@ fn preflight_refuses_a_moved_main_a_red_verdict_and_an_existing_tag() {
 
 // ---------------------------------------------------------------- secret isolation
 
+/// Write an executable stub (a child process writes it, so no test process holds its descriptor).
+fn stub(path: &Path, body: &str) {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn a_release_build_that_needs_a_declared_runtime_tool_is_provisioned_and_the_same_build_without_the_wrapping_fails(
+) {
+    // A tool absent from the host PATH, present only where a fake `ccid runtime-run` puts it.
+    // cidr cannot depend on ccid's crates, so the fake ccid implements `runtime-run` by putting
+    // the tool's directory on PATH and exec'ing the wrapped argv, recording the argv it got.
+    let program = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog-v{version}" }
+build = ["sh", "-c", "command -v declaredtool >/dev/null && printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
+"#;
+    let wrapped_repo = repo("0.1.0", program);
+    // The repository declares the tool in [runtime].
+    std::fs::write(
+        wrapped_repo.path().join(".ci/ccid.toml"),
+        "schema = 1\nproject = \"prog\"\n[runtime]\ntools = [\"declaredtool\"]\n",
+    )
+    .unwrap();
+    // The fake ccid and its tool directory, outside the checkout.
+    let scratch = wrapped_repo.scratch.path();
+    let tool_dir = scratch.join("tools");
+    stub(&tool_dir.join("declaredtool"), "exit 0");
+    let log = scratch.join("ccid-argv.log");
+    // The fake ccid: record argv, drop `runtime-run --repo . --`, exec under PATH+tool_dir.
+    stub(
+        &scratch.join("bin/ccid"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> {log}\n[ \"$1\" = runtime-run ] && shift\n[ \"$1\" = --repo ] && shift\n[ \"$1\" = . ] && shift\n[ \"$1\" = -- ] && shift\nPATH={tools}:$PATH exec \"$@\"",
+            log = log.display(),
+            tools = tool_dir.display()
+        ),
+    );
+    let bin_dir = scratch.join("bin").display().to_string();
+    let inherited = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let path = format!("{bin_dir}:{inherited}");
+    // The wrapped build passes, and cidr passed ccid the exact argv.
+    let mut command = wrapped_repo.tokenless(&["release", "build", "--out", &wrapped_repo.out()]);
+    command.env("PATH", &path);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "cidr release build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let argv_seen = std::fs::read_to_string(&log).unwrap();
+    let expected_argv = "runtime-run --repo . -- sh -c command -v declaredtool >/dev/null && printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\"";
+    assert_eq!(
+        argv_seen.trim(),
+        expected_argv,
+        "the exact argv cidr passes to ccid"
+    );
+    // The same repository without the wrapping fails: no [runtime], so cidr runs the build directly
+    // and the tool is absent from PATH.
+    let bare = repo("0.1.0", program);
+    std::fs::write(
+        bare.path().join(".ci/ccid.toml"),
+        "schema = 1\nproject = \"prog\"\n",
+    )
+    .unwrap();
+    let mut command = bare.tokenless(&["release", "build", "--out", &bare.out()]);
+    command.env("PATH", &path);
+    let output = command.output().unwrap();
+    assert!(
+        !output.status.success(),
+        "the unwrapped build must fail without the tool"
+    );
+    // And a repository with no [runtime] was not wrapped at all: a PATH without the fake ccid
+    // (this test's parent PATH has no ccid of its own) still builds a plain build.
+    let plain = repo(
+        "0.1.0",
+        r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = { linux-x86_64 = "prog-v{version}" }
+build = ["sh", "-c", "printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
+"#,
+    );
+    let mut command = plain.tokenless(&["release", "build", "--out", &plain.out()]);
+    command.env("PATH", &inherited);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn the_build_refuses_to_start_while_any_forge_token_is_in_its_environment() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
