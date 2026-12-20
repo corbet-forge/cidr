@@ -397,8 +397,10 @@ fn kill_group(pid: u32) {
 /// `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT` (the runner's state and toolchains, so a wrapped build's
 /// runtime is the one verify uses), `CI_TIMEOUT` (its lock wait, a number) and `CI_REPOSITORY_URL` (the URL
 /// `job-run` keys the repository's state by, so `runtime-run` keys it the same way and not by the checkout's
-/// `origin` text): runner paths, a number and a URL, no credential.
-const ALLOWED_NAMES: [&str; 22] = [
+/// `origin` text): runner paths, a number and a URL, no credential. `CCID_SCRATCH_ROOT` (the owner-only scratch root a
+/// runner slot provides, a path) reaches the checks a build runs, so ccid's job scratch lands there and not under a
+/// world-writable `/tmp`.
+const ALLOWED_NAMES: [&str; 23] = [
     "PATH",
     "HOME",
     "USER",
@@ -417,6 +419,7 @@ const ALLOWED_NAMES: [&str; 22] = [
     "CI_TOOLCHAIN_ROOT",
     "CI_TIMEOUT",
     "CI_REPOSITORY_URL",
+    "CCID_SCRATCH_ROOT",
     "XDG_CACHE_HOME",
     "CIDR_CHANNEL_FILE",
     "CCID_CHANNEL_FILE",
@@ -1785,6 +1788,7 @@ mod tests {
             "CI_TOOLCHAIN_ROOT",
             "CI_TIMEOUT",
             "CI_REPOSITORY_URL",
+            "CCID_SCRATCH_ROOT",
         ] {
             assert!(allowed_name(name), "{name}");
         }

@@ -420,8 +420,10 @@ repository declares there are provisioned for the release exactly as for verify 
 release script. Without `[runtime]`, the build command runs unchanged. The wrapped command therefore needs a `ccid` on `PATH` that carries
 `runtime-run`: the channel's ccid must carry `runtime-run` before a channel cidr that wraps is the
 channel's. `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT`, `CI_TIMEOUT` and `CI_REPOSITORY_URL` are allowlisted for the
-wrapped command, so its runtime state is the one verify uses (keyed by the same URL); the seal command (which edits the staged draft's manifests,
-it does not build) is not wrapped.
+wrapped command, so its runtime state is the one verify uses (keyed by the same URL); the seal command (which edits
+the staged draft's manifests, it does not build) is not wrapped. `CCID_SCRATCH_ROOT`, the owner-only scratch root a
+runner slot provides, is allowlisted too, so the job scratch of a check a build runs lands there and not under a
+world-writable `/tmp`.
 
 Removing a variable from a child's environment is not isolation: a child of the same user reads its parent's initial
 environment (`/proc/<pid>/environ`). So the process that runs repository code never holds the token, and the command it
