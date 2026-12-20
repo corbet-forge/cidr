@@ -38,6 +38,8 @@ fn failed(message: impl Into<String>) -> Error {
 }
 
 /// Refuse a toolchain that differs from the gated record's, naming the tool and both versions, before building.
+/// A version mismatch also names which provision source the record gives the tool (when it gives one), so the
+/// refusal says where the record's tool can be provided from again.
 fn check_toolchain(
     recorded: &crate::release::record::Toolchain,
     source: &Path,
@@ -48,22 +50,35 @@ fn check_toolchain(
     // probed exactly when the build step probed it, and inside the runtime when the build is wrapped); the
     // comparison is against the record's fields.
     let mine = flow::toolchain_of(source, build, runtime);
-    for (tool, wanted, found) in [
-        ("cargo", &recorded.cargo, &mine.cargo),
-        ("rustc", &recorded.rustc, &mine.rustc),
-        ("npm", &recorded.npm, &mine.npm),
-        ("python3", &recorded.python, &mine.python),
-        ("ccid", &recorded.ccid, &mine.ccid),
+    for (tool, recorded_name, wanted, found) in [
+        ("cargo", "cargo", &recorded.cargo, &mine.cargo),
+        ("rustc", "rustc", &recorded.rustc, &mine.rustc),
+        ("npm", "npm", &recorded.npm, &mine.npm),
+        ("python3", "python", &recorded.python, &mine.python),
+        ("ccid", "ccid", &recorded.ccid, &mine.ccid),
     ] {
+        let provision = recorded.provision.get(recorded_name);
         match (wanted, found) {
             (Some(want), Some(got)) if want != got => {
+                let source_text = match provision {
+                    Some(source) => {
+                        format!("; the record names {recorded_name} as provided from {source}")
+                    }
+                    None => String::new(),
+                };
                 return Err(refused(format!(
-                    "the {tool} version on this machine is {got}, the release record says {want}: the toolchain differs, so the bytes would differ; build with {tool} {want}"
+                    "the {tool} version on this machine is {got}, the release record says {want}: the toolchain differs, so the bytes would differ; build with {tool} {want}{source_text}"
                 )));
             }
             (Some(want), None) => {
+                let source_text = match provision {
+                    Some(source) => {
+                        format!("; the record names {recorded_name} as provided from {source}")
+                    }
+                    None => String::new(),
+                };
                 return Err(refused(format!(
-                    "the release record was built with {tool} {want}, and this machine has no {tool}: the toolchain differs, so the bytes would differ"
+                    "the release record was built with {tool} {want}, and this machine has no {tool}: the toolchain differs, so the bytes would differ{source_text}"
                 )));
             }
             _ => {}
@@ -306,13 +321,47 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
     // A library: the gated record's packages and assets must be exactly what the table declares, and this machine's
     // How the build meets a declared [runtime] on this host: the unit's explicit CIDR_SPOOL_RUNTIME (never a silent
     // fallback). The checkout has no origin, so a provisioned runtime keys its state by the repository's forge URL.
+    // In provisioned mode a record that names a toolchain provision needs a ccid that can provide it
+    // (`runtime-toolchain`); the one `ccid capabilities` ask answers both that and the offline mode. The
+    // prep step that ran `ccid runtime-provision --toolchain <record>` into `CCID_RUNTIME_PROVISIONED` is
+    // the host's, not cidr's.
+    let provisioned_mode = std::env::var(flow::SPOOL_RUNTIME_ENV).ok().as_deref()
+        == Some("provisioned")
+        && config.library
+        && !record.packages.is_empty()
+        && !record.toolchain.provision.is_empty();
+    // The one `ccid capabilities` ask for this decision, shared by the offline-mode check in
+    // `spool_runtime` and the toolchain gate below (asked only when the record names a provision).
+    let capabilities = std::cell::Cell::new(
+        provisioned_mode.then(|| flow::ccid_capabilities(std::env::var_os("PATH").as_deref())),
+    );
     let runtime = flow::spool_runtime(
         &source,
         &format!("{}/{repository}.git", options.forge.trim_end_matches('/')),
         std::env::var(flow::SPOOL_RUNTIME_ENV).ok().as_deref(),
         std::env::var(flow::RUNTIME_PROVISIONED_ENV).ok().as_deref(),
-        || flow::ccid_capabilities(std::env::var_os("PATH").as_deref()),
+        || {
+            capabilities
+                .take()
+                .flatten()
+                .or_else(|| flow::ccid_capabilities(std::env::var_os("PATH").as_deref()))
+        },
     )?;
+    if provisioned_mode {
+        if let flow::BuildRuntime::Provisioned { .. } = runtime {
+            // The same capabilities answer that passed the offline-mode check must also name the
+            // toolchain provision; when it was not asked for the decision (the record changed nothing),
+            // ask now.
+            let capabilities = capabilities
+                .take()
+                .flatten()
+                .or_else(|| flow::ccid_capabilities(std::env::var_os("PATH").as_deref()));
+            flow::require_toolchain_capability(
+                &record.toolchain.provision,
+                capabilities.as_deref(),
+            )?;
+        }
+    }
     // toolchain must be the record's, before anything is built.
     if config.library && !record.packages.is_empty() {
         let declared: Vec<(String, String, String)> = config

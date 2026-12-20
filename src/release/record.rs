@@ -44,6 +44,11 @@ pub struct Toolchain {
     pub python: Option<String>,
     /// `ccid source-revision` (else `--version`) of the build that ran `ccid`, when it starts with it.
     pub ccid: Option<String>,
+    /// Where each recorded tool can be provided from again, by tool name (`rustup:<toolchain>` or
+    /// `nix:<store path>`); a tool with no entry is a host program that cannot be provided again. Skipped when
+    /// empty, so a record without it (a binary's, or one written before this field) keeps its bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provision: BTreeMap<String, String>,
 }
 
 impl Toolchain {
@@ -54,6 +59,7 @@ impl Toolchain {
             && self.npm.is_none()
             && self.python.is_none()
             && self.ccid.is_none()
+            && self.provision.is_empty()
     }
 }
 
@@ -602,6 +608,7 @@ mod tests {
                 npm: None,
                 python: Some("Python 3.14".into()),
                 ccid: None,
+                provision: Default::default(),
             },
         )
         .unwrap();
@@ -614,6 +621,36 @@ mod tests {
         assert!(json.contains("\"cargo\": \"cargo 1.0\""), "{json}");
         assert!(json.contains("\"rustc\": \"rustc 1.0\""), "{json}");
         assert_eq!(Record::parse(json.as_bytes()).unwrap(), record);
+        // An empty provision is skipped: a library record without one keeps its bytes.
+        assert!(!json.contains("provision"), "{json}");
+        // A record with a provision names it, and reads back equal.
+        let mut with_provision = record.clone();
+        with_provision
+            .toolchain
+            .provision
+            .insert("cargo".to_owned(), "rustup:1.98.0".to_owned());
+        with_provision.toolchain.provision.insert(
+            "python".to_owned(),
+            "nix:/nix/store/abc-python3-3.14.7".to_owned(),
+        );
+        let provisioned = with_provision.to_json().unwrap();
+        assert!(provisioned.contains("\"provision\""), "{provisioned}");
+        assert!(
+            provisioned.contains("\"cargo\": \"rustup:1.98.0\""),
+            "{provisioned}"
+        );
+        assert!(
+            provisioned.contains("\"python\": \"nix:/nix/store/abc-python3-3.14.7\""),
+            "{provisioned}"
+        );
+        assert_eq!(
+            Record::parse(provisioned.as_bytes()).unwrap(),
+            with_provision
+        );
+        // An old record without the provision key deserializes with an empty provision.
+        let old = json.replace("\"ccid\": null,\n", "");
+        let parsed: Record = Record::parse(old.as_bytes()).unwrap();
+        assert!(parsed.toolchain.provision.is_empty(), "{parsed:?}");
         // A missing package file refuses the record.
         let error = build_with_toolchain(
             &config,

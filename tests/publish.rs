@@ -2151,6 +2151,7 @@ fn the_build_unit_refuses_a_different_toolchain_before_building() {
         npm: None,
         python: None,
         ccid: None,
+        provision: Default::default(),
     });
     assert!(
         error.contains("cargo")
@@ -2168,6 +2169,7 @@ fn the_build_unit_refuses_a_different_rustc_before_building() {
         npm: None,
         python: None,
         ccid: None,
+        provision: Default::default(),
     });
     // The message names rustc and both versions, in the existing form.
     assert!(
@@ -2501,4 +2503,224 @@ fn a_forge_only_package_still_opens_the_spool_and_its_bytes_are_checked() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("rebuilt with other bytes"), "{stderr}");
+}
+
+/// A library source repository that declares `[runtime]`, committed, for the provisioned-spool tests.
+fn library_source_with_runtime() -> (tempfile::TempDir, String) {
+    let build_sh = "cp crate.bin \"$CIDR_RELEASE_DIR/thing-$CIDR_RELEASE_VERSION.crate\"\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::fs::create_dir_all(path.join(".ci")).unwrap();
+    std::fs::write(path.join(".ci/release.toml"), LIBRARY_SOURCE_TABLE).unwrap();
+    std::fs::write(
+        path.join(".ci/ccid.toml"),
+        "schema = 1\nproject = \"p\"\n[runtime]\ntools = [\"python3\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        path.join("Cargo.toml"),
+        "[package]\nname = \"thing\"\nversion = \"1.2.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(path.join("build.sh"), build_sh).unwrap();
+    std::fs::write(path.join("crate.bin"), krate()).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "release 1.2.0",
+    ]);
+    let sha = git(&["rev-parse", "HEAD"]);
+    (dir, sha)
+}
+
+/// A fake `ccid` printing `capabilities` for `ccid capabilities` and delegating `runtime-run` to its
+/// arguments (for the provisioned-spool tests); the directory holding it is returned.
+fn fake_ccid(dir: &std::path::Path, capabilities: &str) -> PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ccid = bin.join("ccid");
+    let quoted = capabilities.replace('\\', "\\\\").replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\ncapabilities) printf '%s\\n' '{quoted}' ;;\nruntime-run) shift 4; exec \"$@\" ;;\n*) exit 9 ;;\nesac\n"
+    );
+    std::fs::write(&ccid, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&ccid, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// The gated library record + rig for one provisioned-spool run; returns the rig and the source.
+fn rig_with_toolchain(
+    toolchain: cidr::release::record::Toolchain,
+) -> (Rig, tempfile::TempDir, String) {
+    let (source, sha) = library_source_with_runtime();
+    let rig = Rig::at(LIBRARY_SOURCE_TABLE, PERMIT_CRATES, false, &sha);
+    let base = rig.fake.base();
+    let record = Record {
+        schema: 1,
+        program: "prog".into(),
+        product: None,
+        repository: "o/r".into(),
+        version: "1.2.0".into(),
+        class: "minor".into(),
+        commit: sha.clone(),
+        tag: TAG.into(),
+        release_url: format!("{base}/o/r/releases/tag/{TAG}"),
+        assets: vec![Asset {
+            name: "thing-1.2.0.crate".into(),
+            platform: None,
+            size: rig.krate.len() as u64,
+            sha256: sha256(&rig.krate),
+            url: format!("{base}/o/r/releases/download/{TAG}/thing-1.2.0.crate"),
+        }],
+        packages: vec![Package {
+            registry: "crates".into(),
+            name: "thing".into(),
+            file: "thing-1.2.0.crate".into(),
+            sha256: sha256(&rig.krate),
+        }],
+        toolchain,
+    };
+    let record_bytes = record.to_json().unwrap().into_bytes();
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("thing-1.2.0.crate".into(), rig.krate.clone()),
+        ("release-record.json".into(), record_bytes),
+    ];
+    files.sort();
+    let sums: String = files
+        .iter()
+        .map(|(n, b)| format!("{}  {n}\n", sha256(b)))
+        .collect();
+    let digest = sha256(sums.as_bytes());
+    files.push(("SHA256SUMS".into(), sums.into_bytes()));
+    rig.fake.with(|s| {
+        s.statuses.insert(
+            format!("release-sums/{TAG}"),
+            vec![("success".into(), format!("sha256:{digest}"))],
+        );
+        s.repo_files.insert(
+            ".ci/release.toml".into(),
+            LIBRARY_SOURCE_TABLE.as_bytes().to_vec(),
+        );
+        let release = s.releases.iter_mut().find(|r| r.tag == TAG).unwrap();
+        release.files = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, bytes))| support::StoredFile {
+                id: 3000 + i as u64,
+                name,
+                bytes,
+            })
+            .collect();
+    });
+    std::fs::remove_dir_all(rig.spool()).unwrap();
+    (rig, source, sha)
+}
+
+#[test]
+fn the_provisioned_spool_refuses_a_ccid_without_runtime_toolchain_when_provision_is_named() {
+    let mut provision = std::collections::BTreeMap::new();
+    provision.insert("cargo".to_owned(), "rustup:1.98.0".to_owned());
+    let toolchain = cidr::release::record::Toolchain {
+        cargo: Some("cargo 1.98.0".into()),
+        rustc: None,
+        npm: None,
+        python: None,
+        ccid: None,
+        provision,
+    };
+    let (rig, source, _sha) = rig_with_toolchain(toolchain);
+    let work = tempfile::tempdir().unwrap();
+    let provisioned_dir = work.path().join("provisioned");
+    std::fs::create_dir_all(&provisioned_dir).unwrap();
+    // A ccid with the offline mode but without the toolchain provision.
+    let bin = fake_ccid(
+        work.path(),
+        "runtime-run\nruntime-provision\nruntime-provisioned\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = rig
+        .spool_command(source.path())
+        .env("PATH", path)
+        .env("CIDR_SPOOL_RUNTIME", "provisioned")
+        .env("CCID_RUNTIME_PROVISIONED", provisioned_dir.as_os_str())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("this ccid cannot provide the record's toolchain"),
+        "{error}"
+    );
+    assert!(error.contains("runtime-toolchain"), "{error}");
+    assert!(!rig.spool().join("packages.json").exists());
+}
+
+#[test]
+fn the_provisioned_spool_does_not_ask_for_runtime_toolchain_when_provision_is_empty() {
+    let toolchain = cidr::release::record::Toolchain {
+        cargo: None,
+        rustc: None,
+        npm: None,
+        python: None,
+        ccid: None,
+        provision: Default::default(),
+    };
+    let (rig, source, _sha) = rig_with_toolchain(toolchain);
+    let work = tempfile::tempdir().unwrap();
+    let provisioned_dir = work.path().join("provisioned");
+    std::fs::create_dir_all(&provisioned_dir).unwrap();
+    // No ccid on PATH at all: with an empty provision the spool must not ask for the toolchain provision,
+    // and the offline-mode check (which does ask) is the only refusal it can reach - named below by the
+    // missing ccid, never by the toolchain gate.
+    let empty_bin = work.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let out = rig
+        .spool_command(source.path())
+        .env("PATH", empty_bin.as_os_str())
+        .env("CIDR_SPOOL_RUNTIME", "provisioned")
+        .env("CCID_RUNTIME_PROVISIONED", provisioned_dir.as_os_str())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !error.contains("cannot provide the record's toolchain"),
+        "an empty provision asks nothing: {error}"
+    );
 }

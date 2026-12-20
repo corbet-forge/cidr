@@ -188,6 +188,35 @@ pub fn spool_runtime(
 
 /// The line `ccid capabilities` prints when ccid can run a provisioned runtime without nix (`CCID_RUNTIME_PROVISIONED`).
 pub const OFFLINE_CAPABILITY: &str = "runtime-provisioned";
+/// The line `ccid capabilities` prints when ccid can provide a release record's toolchain
+/// (`ccid runtime-provision --toolchain`).
+pub const TOOLCHAIN_CAPABILITY: &str = "runtime-toolchain";
+
+/// Whether `capabilities` (what one `ccid capabilities` prints) names `capability`.
+pub fn has_capability(capabilities: &str, capability: &str) -> bool {
+    capabilities.lines().any(|line| line.trim() == capability)
+}
+
+/// Refuse, before building, a provisioned spool whose record names a toolchain provision when this ccid cannot
+/// provide it: `capabilities` is what the `ccid` on `PATH` prints for `ccid capabilities` (`None` when there is
+/// none). An empty provision asks nothing.
+pub fn require_toolchain_capability(
+    provision: &BTreeMap<String, String>,
+    capabilities: Option<&str>,
+) -> Result<()> {
+    if provision.is_empty() {
+        return Ok(());
+    }
+    match capabilities {
+        None => Err(refused(format!(
+            "this ccid cannot provide the record's toolchain: no ccid on PATH reports {TOOLCHAIN_CAPABILITY} (`ccid capabilities` names no {TOOLCHAIN_CAPABILITY})"
+        ))),
+        Some(text) if !has_capability(text, TOOLCHAIN_CAPABILITY) => Err(refused(format!(
+            "this ccid cannot provide the record's toolchain: the ccid on PATH does not report {TOOLCHAIN_CAPABILITY} (`ccid capabilities` names no {TOOLCHAIN_CAPABILITY})"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
 
 /// The first executable file named `program` in the directories of `path` (a `PATH` value).
 fn find_on(path: Option<&std::ffi::OsStr>, program: &str) -> Option<std::path::PathBuf> {
@@ -718,10 +747,198 @@ fn tool_version_in(
     (!line.is_empty()).then(|| line.to_owned())
 }
 
+/// The store directory a resolved program is inside a nix store path of: `NIX_STORE_DIR` when the environment
+/// names one, else `/nix/store`. The test seam is the environment itself, as the build sees it.
+fn nix_store_dir(environment: &[(std::ffi::OsString, std::ffi::OsString)]) -> PathBuf {
+    environment
+        .iter()
+        .find(|(name, _)| name == "NIX_STORE_DIR")
+        .and_then(|(_, value)| {
+            let value = value.to_str()?;
+            (!value.is_empty()).then(|| PathBuf::from(value))
+        })
+        .unwrap_or_else(|| PathBuf::from("/nix/store"))
+}
+
+/// The `nix:<store path>` source of a resolved program path, when it is inside the nix store (symlinks
+/// followed by the caller): the store path is the first component below the store directory, the
+/// `<hash>-<name>` a program sits in (`/nix/store/<hash>-<name>/bin/<tool>` gives
+/// `nix:/nix/store/<hash>-<name>`).
+fn nix_source(
+    resolved: &Path,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<String> {
+    let store = nix_store_dir(environment);
+    let rest = resolved.strip_prefix(&store).ok()?;
+    let first = rest.components().next()?;
+    if first.as_os_str().is_empty() {
+        return None;
+    }
+    Some(format!("nix:{}", store.join(first).display()))
+}
+
+/// Find `rustup` beside the program found on PATH (or on PATH itself), as the probes run them.
+fn find_rustup(
+    found: &Path,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<PathBuf> {
+    if let Some(dir) = found.parent() {
+        let candidate = dir.join("rustup");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        let candidate = dir.join("rustup.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let path = environment
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone());
+    find_on(path.as_deref(), "rustup")
+}
+
+/// Run `rustup <args>` in `environment` and return its stdout on success.
+fn rustup_output(
+    rustup: &Path,
+    args: &[&str],
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<Vec<u8>> {
+    let output = Command::new(rustup)
+        .args(args)
+        .env_clear()
+        .envs(environment.iter().cloned())
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// The exact toolchain name a `rustc -vV` release line names, when it names one installable exactly:
+/// `X.Y.Z` for a stable compiler. A beta's release is `X.Y.Z-beta.N`, not installable as such, and a
+/// nightly's is `X.Y.Z-nightly` with no date: both record nothing here (a dated beta or nightly is
+/// named by the active toolchain, above).
+fn rustup_name_from_release(release: &str) -> Option<String> {
+    let release = release.trim();
+    if release.is_empty() || release.contains("-nightly") || release.contains("-beta") {
+        return None;
+    }
+    Some(release.to_owned())
+}
+
+/// The `rustup:<toolchain>` source for cargo/rustc in the host environment, when it can be named exactly:
+/// the program as found on PATH is the rustup proxy itself (a file named `cargo`/`rustc` that is rustup, or
+/// a symlink to it - checked on the path as found, before canonicalization), or `rustup which <tool>` works
+/// in this environment. The toolchain is named from the active toolchain when that is a dated nightly, else
+/// from `rustc -vV`'s release line for a stable compiler; a bare `nightly` (or any nightly the active
+/// toolchain does not date) records nothing. Rustup is asked with the same allowlisted environment.
+fn host_rustup_source(
+    tool: &str,
+    found: &Path,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<String> {
+    let is_proxy = found
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "rustup" || name == "rustup.exe")
+        || std::fs::canonicalize(found)
+            .ok()
+            .and_then(|resolved| {
+                resolved
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+            })
+            .is_some_and(|name| name == "rustup" || name == "rustup.exe");
+    let rustup = find_rustup(found, environment)?;
+    if !is_proxy && rustup_output(&rustup, &["which", tool], environment).is_none() {
+        return None;
+    }
+    // A dated nightly or beta is named by the active toolchain; a bare `nightly`/`beta` names nothing, and
+    // never falls through to a release name a ccid would refuse (`rustup:nightly`).
+    if let Some(out) = rustup_output(&rustup, &["show", "active-toolchain"], environment) {
+        let text = String::from_utf8_lossy(&out);
+        if let Some(name) = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().next())
+        {
+            if name == "nightly" || name == "nightly-" || name == "beta" || name == "beta-" {
+                return None;
+            }
+            if name.starts_with("nightly-") || name.starts_with("beta-") {
+                if exact_rustup_toolchain(name) {
+                    return Some(format!("rustup:{name}"));
+                }
+                return None;
+            }
+        }
+    }
+    // Stable: the release version of `rustc -vV`.
+    let rustc = if tool == "rustc" {
+        found.to_path_buf()
+    } else {
+        let path = environment
+            .iter()
+            .find(|(name, _)| name == "PATH")
+            .map(|(_, value)| value.clone());
+        find_on(path.as_deref(), "rustc")?
+    };
+    let output = Command::new(&rustc)
+        .args(["-vV"])
+        .env_clear()
+        .envs(environment.iter().cloned())
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if let Some(release) = line.trim().strip_prefix("release:") {
+            if let Some(name) = rustup_name_from_release(release) {
+                if exact_rustup_toolchain(&name) {
+                    return Some(format!("rustup:{name}"));
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Where a host tool can be provided from again: a rustup proxy (cargo/rustc only) or a program inside the
+/// nix store (symlinks followed), else nothing. `rustup` is not a recorded tool, so only cargo and rustc are
+/// ever rustup sources; a nix program is named before any rustup question (a rustup inside the store is
+/// provided from the store).
+fn host_provision_source(
+    tool: &str,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<String> {
+    let path = environment
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone());
+    let found = find_on(path.as_deref(), tool)?;
+    let resolved = std::fs::canonicalize(&found).ok()?;
+    if let Some(source) = nix_source(&resolved, environment) {
+        return Some(source);
+    }
+    if tool == "cargo" || tool == "rustc" {
+        // The unresolved path names the proxy; the resolved one is the toolchain binary.
+        return host_rustup_source(tool, &found, environment);
+    }
+    None
+}
+
 /// The toolchain a library build runs with, recorded beside its packages for `promote` (and compared by `release
 /// spool`): each tool only when present, and ccid's version when the build command starts with it. When the build is
 /// wrapped in `ccid runtime-run` ([`wraps_build`]) the tools are probed through the same wrapper, so the record names
 /// the runtime's tools that build the packages, not the host's; ccid itself is the wrapper and is probed directly.
+/// Each tool's provision source is probed the same way (the contract): the host probe resolves symlinks in
+/// Rust; the runtime probe reports paths with sh builtins only and the same derivation runs on them here.
 pub fn toolchain_of(repo: &Path, build: &[String], runtime: &BuildRuntime) -> record::Toolchain {
     let mut environment = allowed_environment();
     environment.extend(runtime.extra_environment());
@@ -742,41 +959,222 @@ fn toolchain_with(
         None
     };
     if wrapped {
-        let mut found = versions_in_runtime(repo, &environment);
+        let (mut found, provision) = versions_and_provision_in_runtime(repo, &environment);
         return record::Toolchain {
             cargo: found.remove("cargo"),
             rustc: found.remove("rustc"),
             npm: found.remove("npm"),
             python: found.remove("python3"),
             ccid,
+            provision,
         };
     }
+    let cargo = tool_version_in("cargo", "--version", &environment);
+    let rustc = tool_version_in("rustc", "--version", &environment);
+    let npm = tool_version_in("npm", "--version", &environment);
+    let python = tool_version_in("python3", "--version", &environment);
+    let mut provision = BTreeMap::new();
+    for (tool, version) in [
+        ("cargo", &cargo),
+        ("rustc", &rustc),
+        ("npm", &npm),
+        ("python3", &python),
+    ] {
+        if version.is_some() {
+            if let Some(source) = host_provision_source(tool, &environment) {
+                provision.insert(tool.to_owned(), source);
+            }
+        }
+    }
+    // The record names `python`, the probe names the program `python3`.
+    if let Some(source) = provision.remove("python3") {
+        provision.insert("python".to_owned(), source);
+    }
     record::Toolchain {
-        cargo: tool_version_in("cargo", "--version", &environment),
-        rustc: tool_version_in("rustc", "--version", &environment),
-        npm: tool_version_in("npm", "--version", &environment),
-        python: tool_version_in("python3", "--version", &environment),
+        cargo,
+        rustc,
+        npm,
+        python,
         ccid,
+        provision,
     }
 }
 
-/// The probe [`versions_in_runtime`] runs inside `ccid runtime-run`: one `<tool>\t<first line>` per tool whose
-/// `--version` succeeds, nothing for one that is absent or fails (as [`tool_version`]).
-/// Only sh builtins: the runtime's PATH may hold no coreutils (a NixOS runner's /usr/bin holds only env), so the first
-/// line is cut by parameter expansion, not `head`.
+/// The probe [`versions_and_provision_in_runtime`] runs inside `ccid runtime-run`: one
+/// `<tool>\t<first line>` per tool whose `--version` succeeds, nothing for one that is absent or fails (as
+/// [`tool_version_in`]), and one `provision\t<tool>\t<source>` per provision source. Only sh builtins: the
+/// runtime's PATH may hold no coreutils (a NixOS runner's /usr/bin holds only env), so the first line is cut
+/// by parameter expansion, not `head`.
+///
+/// The provision half, still with sh builtins only: `command -v` names each tool's path as found, a `case`
+/// on that path names a nix store path (the first component below the store), `rustup which` and
+/// `rustup show active-toolchain` run only when rustup is on PATH, and a `rustc -vV` release line names a
+/// stable compiler. A dated `nightly-YYYY-MM-DD` or `beta-YYYY-MM-DD` active toolchain is named as it
+/// stands; a bare `nightly`/`beta` names nothing. The name as reported is validated here, against the same
+/// exact forms a ccid accepts, before it is recorded.
 const RUNTIME_PROBE: &str = r#"for tool in cargo rustc npm python3; do
   if version=$("$tool" --version 2>/dev/null); then
     printf '%s\t%s\n' "$tool" "${version%%
 *}"
   fi
-done"#;
+done
+store=${NIX_STORE_DIR:-/nix/store}
+for tool in cargo rustc npm python3; do
+  found=$(command -v "$tool" 2>/dev/null) || continue
+  case "$found" in
+    "$store"/*)
+      rest=${found#"$store"/}
+      first=${rest%%/*}
+      if [ -n "$first" ]; then
+        printf 'provision\t%s\t%s\n' "$tool" "nix:$store/$first"
+      fi
+      ;;
+  esac
+done
+if command -v rustup >/dev/null 2>&1; then
+  active=$(rustup show active-toolchain 2>/dev/null) || active=
+  active=${active%%[[:space:]]*}
+  rel=
+  case "$active" in
+    nightly-*|beta-*) rel=$active ;;
+    nightly|beta) ;;
+    *)
+      vv=$(rustc -vV 2>/dev/null) || vv=
+      while IFS= read -r line; do
+        case "$line" in
+          "release: "*)
+            cand=${line#"release: "}
+            case "$cand" in
+              *-nightly*|*-beta*) ;;
+              *) rel=$cand ;;
+            esac
+            break
+            ;;
+        esac
+      done <<EOF
+$vv
+EOF
+      ;;
+  esac
+  if [ -n "$rel" ]; then
+    for tool in cargo rustc; do
+      if rustup which "$tool" >/dev/null 2>&1; then
+        printf 'provision\t%s\t%s\n' "$tool" "rustup:$rel"
+      fi
+    done
+  fi
+fi"#;
 
-/// `cargo`, `rustc`, `npm` and `python3` versions as the wrapped build sees them: one `ccid runtime-run` of
-/// [`RUNTIME_PROBE`] in the repository (a single extra runtime preparation). A failed run names no tool.
-fn versions_in_runtime(
+/// Whether `name` is an exact installable rustup toolchain, as a ccid accepts it: `X.Y.Z`, or
+/// `nightly-YYYY-MM-DD` / `beta-YYYY-MM-DD` with a real calendar date. Channel names do not pin a build.
+fn exact_rustup_toolchain(name: &str) -> bool {
+    let plain_number = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    };
+    if let Some((channel, date)) = name.split_once('-') {
+        if channel != "nightly" && channel != "beta" {
+            return false;
+        }
+        let mut fields = date.split('-');
+        let (Some(year), Some(month), Some(day), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+            return false;
+        }
+        let (Ok(year), Ok(month), Ok(day)) = (
+            year.parse::<u32>(),
+            month.parse::<u32>(),
+            day.parse::<u32>(),
+        ) else {
+            return false;
+        };
+        if !(1..=12).contains(&month) {
+            return false;
+        }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = [
+            31,
+            if leap { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        return (1..=days[(month - 1) as usize]).contains(&day);
+    }
+    let mut fields = name.split('.');
+    matches!(
+        (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next()
+        ),
+        (Some(major), Some(minor), Some(patch), None)
+            if plain_number(major) && plain_number(minor) && plain_number(patch)
+    )
+}
+
+/// The provision sources the wrapped build sees, parsed from the one probe run. A nix path is reported as
+/// found by `command -v` (sh cannot follow symlinks) and the store path derivation runs on it here; a
+/// rustup name is recorded only when it is an exact installable toolchain.
+fn parse_runtime_provision(
+    text: &str,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        if fields.next() != Some("provision") {
+            continue;
+        }
+        let Some(tool) = fields.next() else { continue };
+        let Some(source) = fields.next() else {
+            continue;
+        };
+        let source = source.trim();
+        if tool.is_empty() || source.is_empty() {
+            continue;
+        }
+        let name = if tool == "python3" { "python" } else { tool };
+        if let Some(path) = source.strip_prefix("nix:") {
+            let derived =
+                nix_source(Path::new(path), environment).unwrap_or_else(|| source.to_owned());
+            out.insert(name.to_owned(), derived);
+            continue;
+        }
+        if let Some(toolchain) = source.strip_prefix("rustup:") {
+            if exact_rustup_toolchain(toolchain) {
+                out.insert(name.to_owned(), source.to_owned());
+            }
+            continue;
+        }
+        out.insert(name.to_owned(), source.to_owned());
+    }
+    out
+}
+
+/// `cargo`, `rustc`, `npm` and `python3` versions and their provision sources as the wrapped build sees
+/// them: one `ccid runtime-run` of [`RUNTIME_PROBE`] in the repository (a single extra runtime
+/// preparation). A failed run names no tool and no source.
+fn versions_and_provision_in_runtime(
     repo: &Path,
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> std::collections::BTreeMap<String, String> {
+) -> (
+    std::collections::BTreeMap<String, String>,
+    BTreeMap<String, String>,
+) {
     let argv = runtime_run_argv(&["sh".into(), "-c".into(), RUNTIME_PROBE.into()]);
     let Some((program, arguments)) = argv.split_first() else {
         return Default::default();
@@ -794,14 +1192,28 @@ fn versions_in_runtime(
     if !output.status.success() {
         return Default::default();
     }
-    String::from_utf8_lossy(&output.stdout)
+    let text = String::from_utf8_lossy(&output.stdout);
+    let versions: BTreeMap<String, String> = text
         .lines()
         .filter_map(|line| {
+            if line.starts_with("provision\t") {
+                return None;
+            }
             let (tool, version) = line.split_once('\t')?;
             let version = version.trim();
             (!version.is_empty()).then(|| (tool.to_owned(), version.to_owned()))
         })
-        .collect()
+        .collect();
+    let provision = parse_runtime_provision(&text, environment);
+    // A provision is recorded only for a tool whose version was recorded.
+    let provision: BTreeMap<String, String> = provision
+        .into_iter()
+        .filter(|(tool, _)| {
+            versions.contains_key(tool.as_str())
+                || ((*tool == "python") && versions.contains_key("python3"))
+        })
+        .collect();
+    (versions, provision)
 }
 
 /// Write the toolchain file a library build leaves beside its packages (draft-only, like a scratch file).
@@ -2219,6 +2631,189 @@ mod tests {
         assert_eq!(
             (failed.cargo, failed.rustc, failed.npm, failed.python),
             (None, None, None, None)
+        );
+        assert!(failed.provision.is_empty(), "a failed run names no source");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_toolchain_probes_where_each_tool_can_be_provided_from() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let store = dir.path().join("store");
+        let node_bin = store.join("abc-nodejs-24.20.0/bin");
+        let python_bin = store.join("def-python3-3.14.7/bin");
+        let repo = dir.path().join("repo");
+        for d in [&bin, &node_bin, &python_bin, &repo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let script = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // A fake rustup proxy: cargo and rustc reach it, it dispatches on argv[0] for --version/-vV and
+        // answers `which` and `show active-toolchain`; the active toolchain is a stable release.
+        let rustup_body = "case \"$1\" in\n  which) echo \"$HOME/toolchains/1.98.0/bin/$2\" ;;\n  show) echo \"1.98.0-x86_64-unknown-linux-gnu\" ;;\n  -vV) printf 'rustc 1.98.0 (abc 2026-01-01)\\nbinary: rustc\\nhost: x86_64-unknown-linux-gnu\\nrelease: 1.98.0\\n' ;;\n  --version) echo \"rustc 1.98.0 (abc 2026-01-01)\" ;;\n  *) echo \"cargo 1.98.0 (abc 2026-01-01)\" ;;\nesac";
+        script(&bin.join("rustup"), rustup_body);
+        script(
+            &bin.join("cargo"),
+            "case \"$1\" in --version) echo \"cargo 1.98.0 (abc 2026-01-01)\" ;; -vV) printf 'rustc 1.98.0 (abc 2026-01-01)\\nrelease: 1.98.0\\n' ;; *) echo \"cargo 1.98.0 (abc 2026-01-01)\" ;; esac",
+        );
+        script(
+            &bin.join("rustc"),
+            "case \"$1\" in --version) echo \"rustc 1.98.0 (abc 2026-01-01)\" ;; -vV) printf 'rustc 1.98.0 (abc 2026-01-01)\\nrelease: 1.98.0\\n' ;; *) echo \"rustc 1.98.0 (abc 2026-01-01)\" ;; esac",
+        );
+        // A nix-store-like npm and python3, reached through a symlink on PATH (followed by the probe).
+        script(&node_bin.join("npm"), "echo 11.0.0");
+        script(&python_bin.join("python3"), "echo \"Python 3.14.7\"");
+        let profile = dir.path().join("profile-bin");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(node_bin.join("npm"), profile.join("npm")).unwrap();
+        std::os::unix::fs::symlink(python_bin.join("python3"), profile.join("python3")).unwrap();
+        let environment = vec![
+            (
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from(format!("{}:{}", bin.display(), profile.display())),
+            ),
+            (
+                std::ffi::OsString::from("NIX_STORE_DIR"),
+                std::ffi::OsString::from(store.as_os_str()),
+            ),
+            (
+                std::ffi::OsString::from("HOME"),
+                std::ffi::OsString::from(dir.path().as_os_str()),
+            ),
+        ];
+        let build = vec!["sh".to_owned(), "build.sh".into()];
+        let host = toolchain_with(&repo, &build, false, environment);
+        assert_eq!(host.cargo.as_deref(), Some("cargo 1.98.0 (abc 2026-01-01)"));
+        assert_eq!(
+            host.provision.get("cargo").map(String::as_str),
+            Some("rustup:1.98.0"),
+            "cargo from the rustup proxy"
+        );
+        assert_eq!(
+            host.provision.get("rustc").map(String::as_str),
+            Some("rustup:1.98.0"),
+            "rustc from the rustup proxy"
+        );
+        assert_eq!(
+            host.provision.get("npm").map(String::as_str),
+            Some(format!("nix:{}/abc-nodejs-24.20.0", store.display()).as_str()),
+            "npm inside the store"
+        );
+        assert_eq!(
+            host.provision.get("python").map(String::as_str),
+            Some(format!("nix:{}/def-python3-3.14.7", store.display()).as_str()),
+            "python inside the store"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_program_records_no_provision_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let repo = dir.path().join("repo");
+        for d in [&bin, &repo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let script = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(&bin.join("cargo"), "echo \"cargo 1.0.0 (host)\"");
+        script(&bin.join("rustc"), "echo \"rustc 1.0.0 (host)\"");
+        script(&bin.join("npm"), "echo \"1.0.0\"");
+        script(&bin.join("python3"), "echo \"Python 3.14.7\"");
+        let environment = vec![(
+            std::ffi::OsString::from("PATH"),
+            std::ffi::OsString::from(bin.as_os_str()),
+        )];
+        let build = vec!["sh".to_owned(), "build.sh".into()];
+        let host = toolchain_with(&repo, &build, false, environment);
+        assert!(host.cargo.is_some() && host.rustc.is_some());
+        assert!(
+            host.provision.is_empty(),
+            "a host program cannot be provided again: {:?}",
+            host.provision
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapped_toolchain_probes_provision_inside_the_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let runtime_tools = dir.path().join("runtime-tools");
+        let store = dir.path().join("store");
+        let node_bin = store.join("abc-nodejs-24.20.0/bin");
+        let repo = dir.path().join("repo");
+        for d in [&bin, &runtime_tools, &node_bin, &repo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let script = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // The runtime's rustup (a stable toolchain) and a store npm; the fake ccid puts both on PATH.
+        let rustup_body = "case \"$1\" in\n  which) echo \"/toolchains/stable/bin/$2\" ;;\n  show) echo \"1.98.0-x86_64-unknown-linux-gnu\" ;;\n  -vV) printf 'rustc 1.98.0 (abc 2026-01-01)\\nrelease: 1.98.0\\n' ;;\n  --version) echo \"rustc 1.98.0\" ;;\n  *) echo \"cargo 1.98.0\" ;;\nesac";
+        script(&runtime_tools.join("rustup"), rustup_body);
+        script(
+            &runtime_tools.join("cargo"),
+            "case \"$1\" in --version) echo \"cargo 1.98.0\" ;; -vV) printf 'rustc 1.98.0\\nrelease: 1.98.0\\n' ;; *) echo \"cargo 1.98.0\" ;; esac",
+        );
+        script(
+            &runtime_tools.join("rustc"),
+            "case \"$1\" in --version) echo \"rustc 1.98.0\" ;; -vV) printf 'rustc 1.98.0\\nrelease: 1.98.0\\n' ;; *) echo \"rustc 1.98.0\" ;; esac",
+        );
+        script(&node_bin.join("npm"), "echo 11.0.0-store");
+        let log = dir.path().join("ccid.log");
+        script(
+            &bin.join("ccid"),
+            &format!(
+                "printf '%s\\n' \"$1 $2 $3 $4\" >> {log}\n[ \"$1\" = runtime-run ] || exit 9\nshift 4\nPATH={tools}:{store_bin}:$PATH exec \"$@\"",
+                log = log.display(),
+                tools = runtime_tools.display(),
+                store_bin = node_bin.display()
+            ),
+        );
+        let sh_only = dir.path().join("sh-only");
+        std::fs::create_dir_all(&sh_only).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", sh_only.join("sh")).unwrap();
+        let environment = vec![
+            (
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from(format!("{}:{}", bin.display(), sh_only.display())),
+            ),
+            (
+                std::ffi::OsString::from("NIX_STORE_DIR"),
+                std::ffi::OsString::from(store.as_os_str()),
+            ),
+        ];
+        let build = vec!["sh".to_owned(), "build.sh".into()];
+        let wrapped = toolchain_with(&repo, &build, true, environment);
+        assert_eq!(
+            wrapped.provision.get("cargo").map(String::as_str),
+            Some("rustup:1.98.0"),
+            "the runtime's cargo provision"
+        );
+        assert_eq!(
+            wrapped.provision.get("rustc").map(String::as_str),
+            Some("rustup:1.98.0")
+        );
+        assert_eq!(
+            wrapped.provision.get("npm").map(String::as_str),
+            Some(format!("nix:{}/abc-nodejs-24.20.0", store.display()).as_str()),
+            "the runtime's store npm"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "runtime-run --repo . --\n",
+            "one runtime-run for versions and provision"
         );
     }
 

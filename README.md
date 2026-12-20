@@ -782,10 +782,41 @@ so a library's `release-record.json` carries a `toolchain` object: `cargo`, `rus
 on the machine that built it (`cargo --version`, `rustc --version`, `npm --version`, `python3 --version`, probed in the build step; when the
 build is wrapped in `ccid runtime-run`, they are probed through one `runtime-run` as well, so the record names the
 runtime's tools that built the packages), and `ccid` when the build command starts with `ccid` (`ccid source-revision`, else `ccid --version`). A binary record has
-no `toolchain` key and its bytes are unchanged. `cidr release spool` for a library compares the same versions (probed the same way) on its own
-machine with the record's and refuses a difference before building, naming the tool and both versions. It also refuses a
-record whose packages or assets are not exactly the table's, and rebuilt bytes that differ from the record's digests. The
-build unit that reads the fetch unit's bundle (`--source`) has no record to compare with; for every library
+no `toolchain` key and its bytes are unchanged.
+
+The object also carries `provision`: where each recorded tool can be provided from again, one entry per tool
+that can, named by the same tool names (`cargo`, `rustc`, `npm`, `python`). The key is skipped when empty, so a
+binary record and a record written before it keep their bytes. Two sources are recorded:
+
+- `rustup:<toolchain>` for `cargo` and `rustc` when the build's tools are rustup proxies (the resolved program
+  is rustup, or `rustup which` works in the build's environment). `<toolchain>` is an exact installable name:
+  the release version `X.Y.Z` (from `rustc -vV`, line `release: X.Y.Z`) for a stable compiler, and
+  `nightly-YYYY-MM-DD` (or `beta-YYYY-MM-DD`) for a dated nightly or beta, taken from the active toolchain's
+  name (`rustup show active-toolchain`). When that name is a bare `nightly`/`beta`, no source is recorded,
+  since the date cannot be derived reliably.
+- `nix:<store path>` for a tool whose resolved program (PATH lookup, symlinks followed) is inside the nix
+  store: the store path is the first component below the store directory (`/nix/store/<hash>-<name>`; the
+  store directory is `NIX_STORE_DIR` when the environment names one, else `/nix/store`).
+
+A tool with no entry is a host program: it cannot be provided again. The host probe resolves symlinks in Rust;
+the probe inside `ccid runtime-run` uses sh builtins only (`command -v`, a `case` on the path, `rustup which` /
+`rustup show active-toolchain` only when rustup is on PATH), and the same derivation runs on its report here,
+so the record names the same sources either way. The version lines are unchanged.
+
+`cidr release spool` for a library compares the same versions (probed the same way) on its own machine with the
+record's and refuses a difference before building, naming the tool and both versions and, when the record gives
+the tool a provision source, which source it names. It also refuses a record whose packages or assets are not
+exactly the table's, and rebuilt bytes that differ from the record's digests. In `provisioned` mode
+(`CIDR_SPOOL_RUNTIME=provisioned`) with a record that names a non-empty `provision`, the spool additionally
+refuses before building when the `ccid` on PATH does not print `runtime-toolchain` for `ccid capabilities`
+("this ccid cannot provide the record's toolchain"); with an empty provision it asks nothing. The prep step
+that provides the record's toolchain is the host's, not cidr's:
+
+```sh
+ccid runtime-provision --repo DIR --into DIR --toolchain <release-record.json>
+```
+
+The build unit that reads the fetch unit's bundle (`--source`) has no record to compare with; for every library
 `cidr release publish` refuses a spool file whose SHA-256 is not that of the release asset of the same name, so a
 rebuild with other bytes never reaches a registry, whichever way the build unit got the source.
 
