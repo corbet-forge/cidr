@@ -39,6 +39,7 @@ pub struct Package {
 #[serde(default)]
 pub struct Toolchain {
     pub cargo: Option<String>,
+    pub rustc: Option<String>,
     pub npm: Option<String>,
     pub python: Option<String>,
     /// `ccid source-revision` (else `--version`) of the build that ran `ccid`, when it starts with it.
@@ -48,7 +49,11 @@ pub struct Toolchain {
 impl Toolchain {
     /// Whether no tool was recorded.
     pub fn is_empty(&self) -> bool {
-        self.cargo.is_none() && self.npm.is_none() && self.python.is_none() && self.ccid.is_none()
+        self.cargo.is_none()
+            && self.rustc.is_none()
+            && self.npm.is_none()
+            && self.python.is_none()
+            && self.ccid.is_none()
     }
 }
 
@@ -589,6 +594,7 @@ mod tests {
             &files(&["lib-1.2.0.crate", "lib-1.2.0.tgz"]),
             Toolchain {
                 cargo: Some("cargo 1.0".into()),
+                rustc: Some("rustc 1.0".into()),
                 npm: None,
                 python: Some("Python 3.14".into()),
                 ccid: None,
@@ -598,9 +604,11 @@ mod tests {
         assert_eq!(record.packages.len(), 2);
         assert_eq!(record.packages[0].file, "lib-1.2.0.crate");
         assert_eq!(record.toolchain.cargo.as_deref(), Some("cargo 1.0"));
+        assert_eq!(record.toolchain.rustc.as_deref(), Some("rustc 1.0"));
         let json = record.to_json().unwrap();
         assert!(json.contains("\"toolchain\""), "{json}");
         assert!(json.contains("\"cargo\": \"cargo 1.0\""), "{json}");
+        assert!(json.contains("\"rustc\": \"rustc 1.0\""), "{json}");
         assert_eq!(Record::parse(json.as_bytes()).unwrap(), record);
         // A missing package file refuses the record.
         let error = build_with_toolchain(

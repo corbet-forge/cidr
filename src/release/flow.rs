@@ -745,6 +745,7 @@ fn toolchain_with(
         let mut found = versions_in_runtime(repo, &environment);
         return record::Toolchain {
             cargo: found.remove("cargo"),
+            rustc: found.remove("rustc"),
             npm: found.remove("npm"),
             python: found.remove("python3"),
             ccid,
@@ -752,6 +753,7 @@ fn toolchain_with(
     }
     record::Toolchain {
         cargo: tool_version_in("cargo", "--version", &environment),
+        rustc: tool_version_in("rustc", "--version", &environment),
         npm: tool_version_in("npm", "--version", &environment),
         python: tool_version_in("python3", "--version", &environment),
         ccid,
@@ -762,14 +764,14 @@ fn toolchain_with(
 /// `--version` succeeds, nothing for one that is absent or fails (as [`tool_version`]).
 /// Only sh builtins: the runtime's PATH may hold no coreutils (a NixOS runner's /usr/bin holds only env), so the first
 /// line is cut by parameter expansion, not `head`.
-const RUNTIME_PROBE: &str = r#"for tool in cargo npm python3; do
+const RUNTIME_PROBE: &str = r#"for tool in cargo rustc npm python3; do
   if version=$("$tool" --version 2>/dev/null); then
     printf '%s\t%s\n' "$tool" "${version%%
 *}"
   fi
 done"#;
 
-/// `cargo`, `npm` and `python3` versions as the wrapped build sees them: one `ccid runtime-run` of
+/// `cargo`, `rustc`, `npm` and `python3` versions as the wrapped build sees them: one `ccid runtime-run` of
 /// [`RUNTIME_PROBE`] in the repository (a single extra runtime preparation). A failed run names no tool.
 fn versions_in_runtime(
     repo: &Path,
@@ -2155,11 +2157,15 @@ mod tests {
             std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        // A stub npm exists only where the fake ccid's runtime puts it; the fake ccid implements
+        // Stub npm and rustc exist only where the fake ccid's runtime puts it; the fake ccid implements
         // `runtime-run --repo . -- argv` by running argv with that directory first on PATH, and logs the call.
         script(
             &runtime_tools.join("npm"),
             "echo 10.9.9-runtime; echo a second line",
+        );
+        script(
+            &runtime_tools.join("rustc"),
+            "echo rustc 9.9.9-runtime; echo a second line",
         );
         let log = dir.path().join("ccid.log");
         script(
@@ -2186,6 +2192,11 @@ mod tests {
             "the runtime's npm is recorded"
         );
         assert_eq!(
+            wrapped.rustc.as_deref(),
+            Some("rustc 9.9.9-runtime"),
+            "the runtime's rustc is recorded"
+        );
+        assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             "runtime-run --repo . --\n",
             "one runtime-run for all probes"
@@ -2197,12 +2208,17 @@ mod tests {
             Some("10.9.9-runtime"),
             "the host's npm, not the runtime's"
         );
+        assert_ne!(
+            host.rustc.as_deref(),
+            Some("rustc 9.9.9-runtime"),
+            "the host's rustc, not the runtime's"
+        );
         // A runtime-run that fails names no tool (the build would fail the same way).
         script(&bin.join("ccid"), "exit 1");
         let failed = toolchain_with(&repo, &build, true, environment);
         assert_eq!(
-            (failed.cargo, failed.npm, failed.python),
-            (None, None, None)
+            (failed.cargo, failed.rustc, failed.npm, failed.python),
+            (None, None, None, None)
         );
     }
 

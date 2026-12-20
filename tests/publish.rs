@@ -2145,10 +2145,46 @@ packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate
 /// before it builds anything.
 #[test]
 fn the_build_unit_refuses_a_different_toolchain_before_building() {
+    let error = spool_refusal_for_toolchain(cidr::release::record::Toolchain {
+        cargo: Some("cargo 0.0.0-nonexistent".into()),
+        rustc: None,
+        npm: None,
+        python: None,
+        ccid: None,
+    });
+    assert!(
+        error.contains("cargo")
+            && error.contains("0.0.0-nonexistent")
+            && error.contains("toolchain differs"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_build_unit_refuses_a_different_rustc_before_building() {
+    let error = spool_refusal_for_toolchain(cidr::release::record::Toolchain {
+        cargo: None,
+        rustc: Some("rustc 0.0.0-nonexistent".into()),
+        npm: None,
+        python: None,
+        ccid: None,
+    });
+    // The message names rustc and both versions, in the existing form.
+    assert!(
+        error.contains("the rustc version on this machine is")
+            && error.contains("the release record says rustc 0.0.0-nonexistent")
+            && error.contains("toolchain differs"),
+        "{error}"
+    );
+}
+
+/// Run the build unit against a gated library record carrying `toolchain`; it must refuse before building.
+/// Returns the unit's stderr.
+fn spool_refusal_for_toolchain(toolchain: cidr::release::record::Toolchain) -> String {
     let build_sh = "cp crate.bin \"$CIDR_RELEASE_DIR/thing-$CIDR_RELEASE_VERSION.crate\"\n";
     let (source, sha) = source_repository(LIBRARY_SOURCE_TABLE, build_sh);
     let rig = Rig::at(LIBRARY_SOURCE_TABLE, PERMIT_CRATES, false, &sha);
-    // Make the rig's gated record a library record with a cargo version this machine does not have.
+    // Make the rig's gated record a library record with the given toolchain.
     let base = rig.fake.base();
     let record = Record {
         schema: 1,
@@ -2173,12 +2209,7 @@ fn the_build_unit_refuses_a_different_toolchain_before_building() {
             file: "thing-1.2.0.crate".into(),
             sha256: sha256(&rig.krate),
         }],
-        toolchain: cidr::release::record::Toolchain {
-            cargo: Some("cargo 0.0.0-nonexistent".into()),
-            npm: None,
-            python: None,
-            ccid: None,
-        },
+        toolchain,
     };
     let record_bytes = record.to_json().unwrap().into_bytes();
     let mut files: Vec<(String, Vec<u8>)> = vec![
@@ -2215,12 +2246,7 @@ fn the_build_unit_refuses_a_different_toolchain_before_building() {
     std::fs::remove_dir_all(rig.spool()).unwrap();
     let out = rig.spool_command(source.path()).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        error.contains("cargo")
-            && error.contains("0.0.0-nonexistent")
-            && error.contains("toolchain differs"),
-        "{error}"
-    );
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(!rig.spool().join("packages.json").exists());
+    error
 }

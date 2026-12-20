@@ -754,9 +754,9 @@ the `release-sums/<tag>` status work as for a binary.
 ### The toolchain in the record, and the spool check
 
 A `.crate`'s normalized `Cargo.toml` depends on the cargo version, and the tarballs on npm and the Python build backend,
-so a library's `release-record.json` carries a `toolchain` object: `cargo`, `npm` and `python`, each only when present
-on the machine that built it (`cargo --version`, `npm --version`, `python3 --version`, probed in the build step; when the
-build is wrapped in `ccid runtime-run`, the three are probed through one `runtime-run` as well, so the record names the
+so a library's `release-record.json` carries a `toolchain` object: `cargo`, `rustc`, `npm` and `python`, each only when present
+on the machine that built it (`cargo --version`, `rustc --version`, `npm --version`, `python3 --version`, probed in the build step; when the
+build is wrapped in `ccid runtime-run`, they are probed through one `runtime-run` as well, so the record names the
 runtime's tools that built the packages), and `ccid` when the build command starts with `ccid` (`ccid source-revision`, else `ccid --version`). A binary record has
 no `toolchain` key and its bytes are unchanged. `cidr release spool` for a library compares the same versions (probed the same way) on its own
 machine with the record's and refuses a difference before building, naming the tool and both versions. It also refuses a

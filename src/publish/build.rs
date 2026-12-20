@@ -50,6 +50,7 @@ fn check_toolchain(
     let mine = flow::toolchain_of(source, build, runtime);
     for (tool, wanted, found) in [
         ("cargo", &recorded.cargo, &mine.cargo),
+        ("rustc", &recorded.rustc, &mine.rustc),
         ("npm", &recorded.npm, &mine.npm),
         ("python3", &recorded.python, &mine.python),
         ("ccid", &recorded.ccid, &mine.ccid),

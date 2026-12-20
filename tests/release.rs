@@ -2347,10 +2347,14 @@ packages = [{{ registry = "{registry}", name = "{name}", file = "{package_file}"
         assert_eq!(record.packages[0].registry, registry);
         assert_eq!(record.packages[0].file, artifact);
         assert_eq!(record.packages[0].sha256, sha256(b"pkg"));
-        // The toolchain is recorded: cargo is on this machine, so it is named.
+        // The toolchain is recorded: cargo and rustc are on this machine, so they are named.
         assert!(
             record.toolchain.cargo.is_some(),
             "cargo version recorded: {record_bytes:?}"
+        );
+        assert!(
+            record.toolchain.rustc.is_some(),
+            "rustc version recorded: {record_bytes:?}"
         );
         // A repeat promotion verifies and releases nothing again.
         repo.ok(&["release", "promote"]);
