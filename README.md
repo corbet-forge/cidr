@@ -565,7 +565,22 @@ cidr release publish --forge https://forge.example --repo owner/name --tag v1.2.
 secret is in its environment, because it runs the repository's own code. It re-checks the gates itself (the same ones, with the forge
 read anonymously), fetches exactly the tagged commit with `git` (`--source-url`, default the forge's address of the repository; a
 clean checkout, nothing of the host's git configuration), runs the program's own `build` command on it in a scratch directory, and
-writes the packages the table declares into `--out`, which must not exist or be empty (a build starts from nothing):
+writes the packages the table declares into `--out`, which must not exist or be empty (a build starts from nothing).
+
+A repository whose `.ci/ccid.toml` declares `[runtime]` would have its build wrapped in `ccid runtime-run` (as on a
+runner); the build unit has no nix daemon, so it does that only by the unit's explicit setting `CIDR_SPOOL_RUNTIME`, which
+the spool prints:
+
+| `CIDR_SPOOL_RUNTIME` | the build of a `[runtime]` repository |
+|---|---|
+| unset or empty | refused, naming the variable (never a silent fallback) |
+| `bare` | runs without the runtime, as cidr 0.1.3 built |
+| `provisioned` | runs in `ccid runtime-run` with `CCID_RUNTIME_PROVISIONED` (the directory a prep unit provisioned the runtime into; refused when unset) and `CI_REPOSITORY_URL` (the repository's forge URL); a `ccid` with `runtime-run` must be on `PATH` (refused otherwise) |
+| anything else | refused, naming the value |
+
+A repository without `[runtime]` builds as it always did, whatever the setting. The toolchain probe of a library follows the
+same choice.
+
 
 ```toml
 channels = ["crates", "aur"]
