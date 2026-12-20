@@ -629,6 +629,9 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             &package_channels,
             &record.version,
         )?)?;
+        if config.library {
+            opened.same_bytes_as_record(&record)?;
+        }
         eprintln!(
             "cidr release publish: gate spool: {} is the build unit's, for {}",
             from.dir.display(),

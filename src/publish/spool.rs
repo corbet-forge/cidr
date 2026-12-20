@@ -314,6 +314,31 @@ impl PackageSpool {
         Ok(self)
     }
 
+    /// A library's package files are the bytes its release holds: each file the manifest names for a package registry is an
+    /// asset of the record with the same SHA-256. The record's assets were built by the release run and gated with it; a
+    /// spool rebuilt from the tag with other bytes (another toolchain, a build that is not reproducible) is refused here,
+    /// whichever way the build unit got the source.
+    pub fn same_bytes_as_record(&self, record: &Record) -> Result<&Self> {
+        for package in &self.manifest.packages {
+            if !["crates", "npm", "pypi"].contains(&package.registry.as_str()) {
+                continue;
+            }
+            let Some(asset) = record.assets.iter().find(|a| a.name == package.file) else {
+                return Err(refused(format!(
+                    "{} is not an asset of the release {}",
+                    package.file, record.tag
+                )));
+            };
+            if asset.sha256 != package.sha256 {
+                return Err(refused(format!(
+                    "{} was rebuilt with other bytes than the release {} holds (sha256 {} in the spool, {} in the release)",
+                    package.file, record.tag, package.sha256, asset.sha256
+                )));
+            }
+        }
+        Ok(self)
+    }
+
     /// The manifest names exactly the packages the release table declares (`declared`, from [`declared_files`], made by the
     /// publish unit from the table it read itself): the same registry, name and file, nothing more and nothing less. The
     /// manifest is the build account's own file; this is what keeps the names that go to a registry under a key the table's.
@@ -668,6 +693,34 @@ mod tests {
         assert_eq!(aur.len(), 2);
         assert_eq!(spool.bytes(aur[1]).unwrap(), b"srcinfo");
         assert!(spool.packages("npm").is_empty());
+    }
+
+    #[test]
+    fn a_library_spool_must_hold_the_bytes_of_the_release() {
+        let (_root, config) = built(&[
+            ("crates", "thing-1.2.0.crate", b"crate bytes"),
+            ("aur", "aur/thing/PKGBUILD", b"pkgbuild"),
+        ]);
+        let spool = PackageSpool::open(&config).unwrap();
+        let asset = |sha256: String| crate::release::record::Asset {
+            name: "thing-1.2.0.crate".into(),
+            platform: None,
+            size: 11,
+            sha256,
+            url: "https://forge.example/o/r/releases/download/v1.2.0/thing-1.2.0.crate".into(),
+        };
+        let mut r = record();
+        r.assets = vec![asset(sha256_hex(b"crate bytes"))];
+        spool.same_bytes_as_record(&r).unwrap();
+        r.assets = vec![asset(sha256_hex(b"other bytes"))];
+        let error = spool.same_bytes_as_record(&r).unwrap_err().to_string();
+        assert!(error.contains("rebuilt with other bytes"), "{error}");
+        r.assets = Vec::new();
+        let error = spool.same_bytes_as_record(&r).unwrap_err().to_string();
+        assert!(
+            error.contains("is not an asset of the release v1.2.0"),
+            "{error}"
+        );
     }
 
     #[test]

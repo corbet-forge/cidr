@@ -710,7 +710,10 @@ build is wrapped in `ccid runtime-run`, the three are probed through one `runtim
 runtime's tools that built the packages), and `ccid` when the build command starts with `ccid` (`ccid source-revision`, else `ccid --version`). A binary record has
 no `toolchain` key and its bytes are unchanged. `cidr release spool` for a library compares the same versions (probed the same way) on its own
 machine with the record's and refuses a difference before building, naming the tool and both versions. It also refuses a
-record whose packages or assets are not exactly the table's, and rebuilt bytes that differ from the record's digests.
+record whose packages or assets are not exactly the table's, and rebuilt bytes that differ from the record's digests. The
+build unit that reads the fetch unit's bundle (`--source`) has no record to compare with; for every library
+`cidr release publish` refuses a spool file whose SHA-256 is not that of the release asset of the same name, so a
+rebuild with other bytes never reaches a registry, whichever way the build unit got the source.
 
 ### Publish order
 
