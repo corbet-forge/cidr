@@ -444,8 +444,17 @@ mod tests {
 
     #[test]
     fn several_files_of_a_platform_are_each_named_with_their_platform() {
-        let text = "name = \"cdct\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nplatforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [\"cdct-v{version}-linux-x86_64\", \"other-v{version}-linux-x86_64\", { upstream = \"seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz\" }] }\n";
-        let config: Config = toml::from_str(text).unwrap();
+        // Through the reader, the pinned upstream name arrives resolved: the record names the bundle's own name.
+        let text = "name = \"cdct\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = [\"b\"]\nplatforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [\"cdct-v{version}-linux-x86_64\", \"other-v{version}-linux-x86_64\", { upstream = \"seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }] }\n";
+        let config = crate::decl::parse_with(&format!("schema = 1\n[[program]]\n{text}"), &|pin| {
+            assert_eq!(pin, "patches/seaweedfs.pin");
+            Ok(Some("version=4.51\npatch_level=cw2\n".to_owned()))
+        })
+        .unwrap()
+        .programs[0]
+            .binary
+            .clone()
+            .unwrap();
         let plan = config.plan(Version::parse("1.2.1").unwrap(), None).unwrap();
         let record = build(
             &config,

@@ -353,7 +353,7 @@ notes = true                       # the release notes end with "Security and de
 | `product` | no | `product = true` makes even a single binary program a product: draft `build-<name>-<commit>`, tag `<name>-v<version>`; its name must be a product name. With several binary programs every program is a product, so `product = false` there is refused. Absent keeps the old rule. |
 | `version` | yes | The file the version is read from (a literal version; workspace inheritance is followed; dynamic versions are refused). |
 | `platforms` or `supported` | one of them | `platforms` lists every platform of a full release (`linux-x86_64` required): a patch builds `linux-x86_64` alone, a minor or major every platform. `supported` lists catalog ids (`linux-x64`, `macos-arm64`) and the release-platforms catalog decides which a release builds: a patch builds tier `vip`, a minor `vip` and `major`, a major everything. |
-| `artifacts` | yes | The files a user installs on each declared platform: platform to one name, or to a list of entries. An own entry is a name with `{version}` for the version and no other placeholder (a forgotten `{version}` is refused); an `{ upstream = "<name>" }` entry pins an upstream bundle under its plain name, with no placeholder at all. A platform with no entry (or an empty list) is refused when the program is read, and a name may appear only once in the whole program; a release whose plan holds a platform without all of its entries is refused at `stage` and `promote`. |
+| `artifacts` | yes | The files a user installs on each declared platform: platform to one name, or to a list of entries. An own entry is a name with `{version}` for the version and no other placeholder (a forgotten `{version}` is refused); an `{ upstream = "<name>" }` entry pins an upstream bundle under its plain name, with no placeholder at all, and one that also names `pin = "<file>"` takes each `{key}` of its name from that pin file when the table is read (see "An upstream bundle from its pin file" below), so the pin file is the one place the bundle's version lives. A platform with no entry (or an empty list) is refused when the program is read, and a name may appear only once in the whole program; a release whose plan holds a platform without all of its entries is refused at `stage` and `promote`. |
 | `build` | yes | The build command (argv). |
 | `legs` | per OS of `platforms` | The command each platform leg runs on its label (`windows`, `macos`). |
 | `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion and may only replace the declared manifests. |
@@ -361,6 +361,37 @@ notes = true                       # the release notes end with "Security and de
 
 A version is the file's `MAJOR.MINOR.PATCH` (no suffix, not `0.0.0`); its class (patch, minor, major) decides the
 platforms.
+
+#### An upstream bundle from its pin file
+
+A program that ships a pinned upstream bundle beside its own binary (`cswd` and `chqf` ship seaweedfs; `ck8s` and
+`chqs` ship drbd-reactor) names the bundle in `artifacts` with a `{key}` for each part of its name that a pin file
+already carries, and `pin` for the file:
+
+```toml
+artifacts = { linux-x86_64 = [{ upstream = "seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz", pin = "patches/seaweedfs.pin" }] }
+```
+
+```sh
+# patches/seaweedfs.pin — the file the build script sources
+version=4.51
+patch_level=cw2
+```
+
+The pin file is the shell-style file the build script already sources: `#` comment lines and `key=value` lines, a
+value optionally in double quotes. When the table is read, each `{key}` of the upstream name is replaced by that
+key's value from the pin file (read relative to the repository root; the publication unit reads it from the forge at
+the tagged commit), and every later step — the build-directory check, `upload`, the record's assets, `cidr release
+platforms` — sees the resolved name. `{version}` here is the pin's `version` key, not the released version (an
+upstream name never carried the release version). A pin bump changes one file and the asset name follows; there is
+no second copy in `release.toml` to miss, which used to fail only at release time ("the build left no ...").
+
+Refused, naming the pin file and the key: a `{key}` the pin file lacks; a `pin` that is absolute, holds `..` or is
+missing; a `{` in an upstream name without `pin` (an upstream name without `pin` holds no placeholder, as before);
+and a pin file line that is not `key=value`, or a key written twice. An `{ upstream = "<name>" }` entry without
+`pin` and without placeholders keeps working unchanged. The resolved name is checked like any other asset name (a
+plain name cidr does not keep for itself, and no two entries name the same file), so a pin value that would make
+the bundle's name unplain is refused when the table is read.
 
 ### Where the token lives
 

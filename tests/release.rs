@@ -1423,16 +1423,24 @@ fn promotion_is_refused_when_a_platform_of_the_plan_has_no_asset() {
 
 #[test]
 fn several_files_per_platform_are_all_required_in_the_sums_and_the_record() {
+    // The upstream bundle's name comes from its pin file, written beside the table; the build ships the bundle
+    // under the name the pin resolves to, as a build that sources the pin does.
     let program = r#"
 [[program]]
 name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = ["cimx-v{version}-linux", "immich-v{version}-linux", { upstream = "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz" }] }
-build = ["sh", "-c", "printf a > \"$CIDR_RELEASE_DIR/cimx-v$CIDR_RELEASE_VERSION-linux\"; printf b > \"$CIDR_RELEASE_DIR/immich-v$CIDR_RELEASE_VERSION-linux\"; printf u > \"$CIDR_RELEASE_DIR/seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz\""]
+artifacts = { linux-x86_64 = ["cimx-v{version}-linux", "immich-v{version}-linux", { upstream = "seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz", pin = "patches/seaweedfs.pin" }] }
+build = ["sh", "-c", "printf a > \"$CIDR_RELEASE_DIR/cimx-v$CIDR_RELEASE_VERSION-linux\"; printf b > \"$CIDR_RELEASE_DIR/immich-v$CIDR_RELEASE_VERSION-linux\"; . patches/seaweedfs.pin; printf u > \"$CIDR_RELEASE_DIR/seaweedfs-cw-$version-$patch_level-linux-amd64.tar.gz\""]
 "#;
     let repo = repo("0.1.1", program);
+    std::fs::create_dir_all(repo.path().join("patches")).unwrap();
+    std::fs::write(
+        repo.path().join("patches/seaweedfs.pin"),
+        "# pinned bundle\nversion=4.51\npatch_level=\"cw2\"\n",
+    )
+    .unwrap();
     repo.built_and_uploaded();
     repo.promote();
     let (_, files) = repo.fake.release("v0.1.1").unwrap();
@@ -1464,15 +1472,42 @@ build = ["sh", "-c", "printf a > \"$CIDR_RELEASE_DIR/cimx-v$CIDR_RELEASE_VERSION
         .map(|a| a.name.as_str())
         .collect();
     assert_eq!(tagged.len(), 3, "{tagged:?}");
-    // A build that forgets the second own file (or the upstream bundle) is refused before the forge.
+    assert_eq!(tagged[2], "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz");
+    // A build that forgets the second own file (or the upstream bundle) is refused before the forge. The
+    // forgetful repo needs its pin file too: without it the table itself is refused at load.
     let forgetful = program.replace(
         "immich-v$CIDR_RELEASE_VERSION-linux",
         "immich-elsewhere-linux",
     );
     assert_ne!(forgetful, program);
     let repo = self::repo("0.1.1", &forgetful);
+    std::fs::create_dir_all(repo.path().join("patches")).unwrap();
+    std::fs::write(
+        repo.path().join("patches/seaweedfs.pin"),
+        "version=4.51\npatch_level=cw2\n",
+    )
+    .unwrap();
     let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
     assert!(error.contains("immich-v0.1.1-linux"), "{error}");
+    // And a build that ships the bundle under a name the pin does not resolve to is refused by that name, before
+    // the forge: bump the pin and the shipped name no longer matches, with no second file to bump.
+    let stale = program.replace(
+        "seaweedfs-cw-$version-$patch_level-linux-amd64.tar.gz",
+        "seaweedfs-cw-4.50-cw1-linux-amd64.tar.gz",
+    );
+    assert_ne!(stale, program);
+    let repo = self::repo("0.1.1", &stale);
+    std::fs::create_dir_all(repo.path().join("patches")).unwrap();
+    std::fs::write(
+        repo.path().join("patches/seaweedfs.pin"),
+        "version=4.51\npatch_level=cw2\n",
+    )
+    .unwrap();
+    let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
+    assert!(
+        error.contains("seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz"),
+        "{error}"
+    );
 }
 
 #[test]
