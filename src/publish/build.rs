@@ -7,7 +7,7 @@
 //! the tag, the commit on `main`, the CI, the public release and its record) and fetches exactly the tagged commit. For a
 //! private repository it takes the gated commit and the facts of the release from the fetch unit's directory (`--source`,
 //! [`super::source`]) and asks the forge nothing. Either way it runs the program's own `build` command on the commit and writes
-//! what the program declares as the package of each package channel (`crates`, `npm`, `pypi`, `aur`) into a spool directory
+//! what the program declares as the package of each package channel (`crates`, `npm`, `pypi`, `jsr`, `aur`) into a spool directory
 //! that only its own account can write. The publish unit, `cidr release publish --from <spool>`, takes the bytes of those
 //! channels from nowhere else ([`super::spool`]).
 //!

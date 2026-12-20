@@ -3,7 +3,7 @@
 //! The pipeline builds, tests, packages and makes the release with its assets and `release-record.json` using the job token
 //! only. Its last step starts a host unit, and the unit runs this. It holds the publication credentials as files of its
 //! credentials directory and runs no repository code: the release table is read as data from the forge at the tagged commit,
-//! and every file that goes to a registry goes byte for byte: the package channels (crates, npm, PyPI, the AUR) from the
+//! and every file that goes to a registry goes byte for byte: the package channels (crates, npm, PyPI, JSR, the AUR) from the
 //! build unit's spool ([`spool`]), the binary channels (Homebrew, Scoop, Debian) from the release's assets bound by the
 //! commit status `release-sums/<tag>`.
 //!
@@ -38,7 +38,7 @@ use crate::release::record::Record;
 use crate::{Error, Result};
 use cidf::http::Http;
 use cidf::{RepoId, StatusState};
-use dest::{aur, crates, deb, npm, pypi, tap, Endpoints};
+use dest::{aur, crates, deb, jsr, npm, pypi, tap, Endpoints};
 use engine::{Context, Destination, Env, Outcome};
 use journal::{Brain, ForgeJournal, Sink};
 use secret::{Credentials, FORGE_WRITE};
@@ -75,7 +75,7 @@ pub struct Options {
     pub permit: PathBuf,
     /// The unit's state directory: the pacing ledger and the journal on the host.
     pub state: PathBuf,
-    /// The build unit's spool, where the package channels (crates, npm, PyPI, the AUR) take their bytes and a library's
+    /// The build unit's spool, where the package channels (crates, npm, PyPI, JSR, the AUR) take their bytes and a library's
     /// forge-only files theirs; none when the table asks for neither.
     pub from: Option<spool::SpoolConfig>,
     pub endpoints: Endpoints,
@@ -200,6 +200,8 @@ impl Options {
             ("--endpoint crates-index", &e.crates_index),
             ("--endpoint crates-api", &e.crates_api),
             ("--endpoint npm", &e.npm),
+            ("--endpoint jsr", &e.jsr),
+            ("--endpoint jsr-registry", &e.jsr_registry),
             ("--endpoint pypi", &e.pypi),
             ("--endpoint pypi-upload", &e.pypi_upload),
             ("--endpoint aur-rpc", &e.aur_rpc),
@@ -242,7 +244,7 @@ fn plan_channel<'a>(
     let endpoints = options.endpoints.clone();
     let fetch = |file: &str| gates::fetch_verified(forge, &record.tag, record, file);
     match channel {
-        "crates" | "npm" | "pypi" | "deb" => {
+        "crates" | "npm" | "pypi" | "jsr" | "deb" => {
             // The package channels take their bytes from the build unit's spool and from nothing else; the Debian registry
             // takes the release's own file (a binary channel: the binding above vouches for the sums it was checked against).
             let package_channel = channel != "deb";
@@ -305,6 +307,13 @@ fn plan_channel<'a>(
                         bytes,
                     }),
                     "npm" => Box::new(npm::Npm {
+                        http: http.clone(),
+                        endpoints: endpoints.clone(),
+                        name: package.name.clone(),
+                        version: record.version.clone(),
+                        bytes,
+                    }),
+                    "jsr" => Box::new(jsr::Jsr {
                         http: http.clone(),
                         endpoints: endpoints.clone(),
                         name: package.name.clone(),
@@ -470,12 +479,6 @@ fn plan_channel<'a>(
                 adopt: spec.adopt,
             }))]
         }
-        "jsr" => vec![Planned::Done(
-            format!("jsr:{}", config.name),
-            Outcome::Unsupported(
-                "dry run, not published: the jsr channel has no publisher in this cidr yet (a repair item), nothing is published to it".to_owned(),
-            ),
-        )],
         other => vec![Planned::Done(
             format!("{other}:{}", config.name),
             Outcome::Unsupported(format!(
@@ -634,7 +637,7 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
     {
         let from = options.from.as_ref().ok_or_else(|| {
             refused(
-                "the table asks for a package channel (crates, npm, pypi, aur) or a forge-only package: its bytes come only from the build unit's spool; give --from DIR and --build-owner ACCOUNT",
+                "the table asks for a package channel (crates, npm, pypi, jsr, aur) or a forge-only package: its bytes come only from the build unit's spool; give --from DIR and --build-owner ACCOUNT",
             )
         })?;
         let opened = spool::PackageSpool::open(from)?;

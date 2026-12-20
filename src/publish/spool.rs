@@ -43,7 +43,7 @@ pub const MANIFEST: &str = "packages.json";
 
 /// The registries whose bytes come from a spool. `forge` is none of them: a forge package's bytes ride the spool
 /// too (they are part of what was built, so the spool's byte check covers them) but are published nowhere.
-pub const SPOOL_REGISTRIES: [&str; 5] = ["crates", "npm", "pypi", "aur", "forge"];
+pub const SPOOL_REGISTRIES: [&str; 6] = ["crates", "npm", "pypi", "jsr", "aur", "forge"];
 
 fn refused(detail: impl Into<String>) -> Error {
     Error::Refused(format!("the package spool is refused: {}", detail.into()))
@@ -145,6 +145,26 @@ pub fn registry_name_ok(registry: &str, name: &str) -> bool {
             name.len() <= 128
                 && first(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                 && all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"@._+-".contains(&b))
+        }
+        "jsr" => {
+            // `@scope/name`, scope and package of lowercase letters, digits and single hyphens (JSR's own rule).
+            name.len() <= 214
+                && match name.strip_prefix('@') {
+                    Some(rest) => rest.split_once('/').is_some_and(|(scope, package)| {
+                        let part = |part: &str| {
+                            !part.is_empty()
+                                && part.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+                                && part.bytes().all(|b| {
+                                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+                                })
+                                && !part.starts_with('-')
+                                && !part.ends_with('-')
+                                && !part.contains("--")
+                        };
+                        !package.contains('/') && part(scope) && part(package)
+                    }),
+                    None => false,
+                }
         }
         "npm" => {
             // `name` or `@scope/name`, each part made of the characters npm allows.
@@ -323,7 +343,7 @@ impl PackageSpool {
     /// whichever way the build unit got the source.
     pub fn same_bytes_as_record(&self, record: &Record) -> Result<&Self> {
         for package in &self.manifest.packages {
-            if !["crates", "npm", "pypi", "forge"].contains(&package.registry.as_str()) {
+            if !["crates", "npm", "pypi", "jsr", "forge"].contains(&package.registry.as_str()) {
                 continue;
             }
             let Some(asset) = record.assets.iter().find(|a| a.name == package.file) else {
@@ -908,6 +928,12 @@ mod tests {
             ("crates", "-flag", false),
             ("crates", "", false),
             ("npm", "thing", true),
+            ("jsr", "@team/thing", true),
+            ("jsr", "thing", false),
+            ("jsr", "@Team/thing", false),
+            ("jsr", "@team/thing-gt", true),
+            ("jsr", "@team/-thing", false),
+            ("deb", "thing", false),
             ("npm", "@scope/thing", true),
             ("npm", "@scope/../x", false),
             ("npm", "@scope", false),

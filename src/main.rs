@@ -130,8 +130,7 @@ enum ReleaseCommands {
     /// allows. The credentials are the files of `$CREDENTIALS_DIRECTORY`; nothing secret is an argument or a variable.
     Publish(Box<PublishArgs>),
     /// The command of the build unit, the first of the publication pair: with no credential at all, check the gates, fetch
-    /// the tagged commit, run the program's own build and write the program's declared package files (crates, npm, pypi,
-    /// aur) into a spool directory that `release publish --from` reads.
+    /// the tagged commit, run the program's own build and write the program's declared package files (crates, npm, pypi, jsr, aur) into a spool directory that `release publish --from` reads.
     Spool(Box<SpoolArgs>),
     /// The command of the fetch unit, for a private repository: with a read-only forge credential (the file `forge-read`; none
     /// for a public repository) and no repository code, check the gates that need the forge, fetch the gated commit and write
@@ -404,7 +403,7 @@ struct PublishArgs {
     /// A `known_hosts` file with the AUR's host keys: the push over ssh is checked against it and nothing else (never learned).
     #[arg(long)]
     aur_known_hosts: Option<PathBuf>,
-    /// A registry's address, `NAME=URL` (crates-index, crates-api, npm, pypi, pypi-upload, aur-rpc, aur-read, aur-push).
+    /// A registry's address, `NAME=URL` (crates-index, crates-api, npm, jsr, jsr-registry, pypi, pypi-upload, aur-rpc, aur-read, aur-push).
     #[arg(long = "endpoint")]
     endpoints: Vec<String>,
 }
@@ -433,6 +432,8 @@ fn publish_release(args: PublishArgs) -> cidr::Result<std::process::ExitCode> {
             "crates-index" => &mut endpoints.crates_index,
             "crates-api" => &mut endpoints.crates_api,
             "npm" => &mut endpoints.npm,
+            "jsr" => &mut endpoints.jsr,
+            "jsr-registry" => &mut endpoints.jsr_registry,
             "pypi" => &mut endpoints.pypi,
             "pypi-upload" => &mut endpoints.pypi_upload,
             "aur-rpc" => &mut endpoints.aur_rpc,

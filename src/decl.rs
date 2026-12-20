@@ -127,7 +127,7 @@ pub struct BinaryDecl {
     /// `cidr release publish` publishes these (the permit decides which are allowed).
     #[serde(default)]
     pub channels: Vec<String>,
-    /// The package files of the package channels (`crates`, `npm`, `pypi`, `aur`): which file the program's `build` leaves
+    /// The package files of the package channels (`crates`, `npm`, `pypi`, `jsr`, `aur`): which file the program's `build` leaves
     /// is the package of which registry. `cidr release spool` (the build unit, no credential) copies them, with a manifest,
     /// into the spool the publication unit reads; they are never taken from the forge release.
     #[serde(default)]
@@ -172,7 +172,7 @@ pub struct LibraryDecl {
     #[serde(default)]
     pub channels: Vec<String>,
     /// The package files of the package channels, in publish order: which file the program's `build` leaves is the
-    /// package of which registry. A channel with no package is refused, except `jsr` (and what already goes without one).
+    /// package of which registry. A channel with no package is refused, except what already goes without one.
     #[serde(default)]
     pub packages: Vec<PackageDecl>,
     /// A file of the repository whose text is the body of the release (default: one generated line).
@@ -292,7 +292,7 @@ impl<'de> Deserialize<'de> for ArtifactEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDecl {
-    /// `crates`, `npm`, `pypi`, `aur`, or `forge` (a library only: the file is attached to the forge release and
+    /// `crates`, `npm`, `pypi`, `jsr`, `aur`, or `forge` (a library only: the file is attached to the forge release and
     /// published to no registry).
     pub registry: String,
     /// The package's name on the registry. Omitted (empty) for `forge`, which has no registry name; required and
@@ -1198,7 +1198,7 @@ kind = "library"
 version = "Cargo.toml"
 build = ["sh", "-c", "true"]
 channels = ["crates", "jsr"]
-packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }]
+packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }, { registry = "jsr", name = "@team/lib", file = "team-lib-{version}.jsr.tar.gz" }]
 "#;
 
     #[test]
@@ -1258,17 +1258,22 @@ packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }]
         }
         // An empty packages list, a channel with no package, and a package for a channel not listed.
         let empty = LIBRARY.replace(
-            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n",
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"jsr\", name = \"@team/lib\", file = \"team-lib-{version}.jsr.tar.gz\" }]\n",
             "",
         );
         assert!(parse(&format!("schema = 1\n{empty}"))
             .unwrap_err()
             .to_string()
             .contains("no packages"));
-        let orphan = LIBRARY.replace(
-            "channels = [\"crates\", \"jsr\"]",
-            "channels = [\"crates\", \"npm\"]",
-        );
+        let orphan = LIBRARY
+            .replace(
+                "channels = [\"crates\", \"jsr\"]",
+                "channels = [\"crates\", \"npm\"]",
+            )
+            .replace(
+                ", { registry = \"jsr\", name = \"@team/lib\", file = \"team-lib-{version}.jsr.tar.gz\" }",
+                "",
+            );
         assert!(parse(&format!("schema = 1\n{orphan}"))
             .unwrap_err()
             .to_string()
@@ -1281,21 +1286,25 @@ packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }]
         // A forge-only package: attached to the forge release, published nowhere. It needs no `forge` in
         // channels, and it has no registry name: naming one is refused.
         let forge_wheel = LIBRARY.replace(
-            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]",
-            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"forge\", file = \"lib-{version}-py3-none-any.whl\" }]",
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"jsr\", name = \"@team/lib\", file = \"team-lib-{version}.jsr.tar.gz\" }]",
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"jsr\", name = \"@team/lib\", file = \"team-lib-{version}.jsr.tar.gz\" }, { registry = \"forge\", file = \"lib-{version}-py3-none-any.whl\" }]",
         );
         assert!(parse(&format!("schema = 1\n{forge_wheel}")).is_ok());
         let forge_named = LIBRARY.replace(
-            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]",
-            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"forge\", name = \"lib\", file = \"lib-{version}-py3-none-any.whl\" }]",
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"jsr\", name = \"@team/lib\", file = \"team-lib-{version}.jsr.tar.gz\" }]",
+            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }, { registry = \"jsr\", name = \"@team/lib\", file = \"team-lib-{version}.jsr.tar.gz\" }, { registry = \"forge\", name = \"lib\", file = \"lib-{version}-py3-none-any.whl\" }]",
         );
         let error = parse(&format!("schema = 1\n{forge_named}"))
             .unwrap_err()
             .to_string();
         assert!(error.contains("no registry name"), "{error}");
-        // jsr alone with no package of its own is fine (it publishes the repository's files, as today).
+        // jsr is a package channel like the others: without a package it is refused, naming the package line to add.
         let jsr_only = "schema = 1\n[[program]]\nname = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"true\"]\nchannels = [\"jsr\", \"crates\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n";
-        assert!(parse(jsr_only).is_ok());
+        let error = parse(jsr_only).unwrap_err().to_string();
+        assert!(
+            error.contains("no package") && error.contains("registry = \"jsr\""),
+            "{error}"
+        );
         // A library without a build is refused by the same rule as a binary's.
         let no_build = "schema = 1\n[[program]]\nname = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nchannels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n";
         assert!(parse(no_build).unwrap_err().to_string().contains("build"));

@@ -544,7 +544,7 @@ because a release asset is a file any workflow run of the repository can replace
 
 | Channels | Bytes from | Who can replace them | What binds them |
 | --- | --- | --- | --- |
-| `crates`, `npm`, `pypi`, `aur` (the package channels) | the build unit's spool, `--from DIR`: `packages.json` and the files it names, written by the credential-less build unit (`cidr release spool`) | only the build unit's account and root: the unit refuses a node owned by anybody else, writable by group or others, a symlink anywhere on the path, a file with more than one link | the manifest's digests, and the manifest's repository, program, version, tag and commit against the gated release |
+| `crates`, `npm`, `pypi`, `jsr`, `aur` (the package channels) | the build unit's spool, `--from DIR`: `packages.json` and the files it names, written by the credential-less build unit (`cidr release spool`) | only the build unit's account and root: the unit refuses a node owned by anybody else, writable by group or others, a symlink anywhere on the path, a file with more than one link | the manifest's digests, and the manifest's repository, program, version, tag and commit against the gated release |
 | `homebrew`, `scoop`, `deb` (the binary channels) | the release's assets (a formula and a manifest name their digests; the Debian registry takes the file) | any job token of the repository, so the next column is required | the commit status `release-sums/<tag>` must carry the digest of the `SHA256SUMS` fetched (every status of that context, at least one `success`) |
 
 A package channel in the plan with no `--from` refuses the run before any credential is read; a binary channel with no or a
@@ -611,7 +611,7 @@ own assets in the pipeline; this unit makes the registries' bytes itself and doe
    context carries its digest and at least one is `success` (a release asset can be replaced by any job of the repository, the
    binding can only be added to: tamper-evident, not tamper-proof), and the files are downloaded and checked against the record.
    No status, another digest, a conflicting one or a list that may be cut short refuses the run before any credential of a channel
-   is read. For a package channel (`crates`, `npm`, `pypi`, `aur`) the spool is opened (ownership, modes, links, digests, the
+   is read. For a package channel (`crates`, `npm`, `pypi`, `jsr`, `aur`) the spool is opened (ownership, modes, links, digests, the
    release it was built for) and every file read once.
 2. **The plan.** What the program asks for (`channels = ["crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst",
    "deb"]` in `.ci/release.toml`) and what the permit allows are two things. A channel asked for and not allowed refuses the run
@@ -641,7 +641,8 @@ own assets in the pipeline; this unit makes the registries' bytes itself and doe
 | `aur` | `git` over ssh (the key is a credential file, copied to the unit's scratch with the newline ssh wants and removed) | the recipe at the head of the AUR repository |
 | `homebrew`, `scoop` | the generators and `write_file`, with the rules of `cidr release tap` | the file in the tap |
 | `deb` | the forge's Debian registry (`PUT .../pool/<distribution>/<component>/upload`) | the served file |
-| `jsr`, `typst` | no publisher yet: the outcome is `unsupported` (a repair item), nothing is published to them | |
+| `jsr` | `POST /scopes/<scope>/packages/<package>/versions/<version>?config=/<config>` on the API host with the tarball (`Authorization: Bearer`, `Content-Encoding: gzip`), then the publishing task polled to success | the version's per-file `sha256-<hex>` checksums in its version metadata (`/@<scope>/<package>/<version>_meta.json` on the registry host) |
+| `typst` | no publisher yet: the outcome is `unsupported` (a repair item), nothing is published to it | |
 
 Credentials are the files of `$CREDENTIALS_DIRECTORY` and nothing else: `forge-write` (always: the gates, the journal, the commit
 status), `crates-io`, `npm`, `pypi`, `jsr`, `aur-push`, `tap-write`, `deb-write`. A channel reads its own file only when it is admitted
@@ -704,12 +705,24 @@ commits, `head_sha` on the runs listing, immutable generic package files).
 
 ### JSR
 
-JSR is `unsupported`: nothing is published to it and no credential is read. Its journal entry and its status line say
-"dry run, not published", so a listed channel is never read as delivered. When its step is built it goes through JSR's own HTTP
-interface with the token read from the file `jsr` of the credentials directory (never the `deno` or `jsr` CLI, never OIDC), the
-bytes from the spool like every package channel, and the same rules (gates first, the destination read before the credential,
-identity by the version's per-file checksums, a first publish is the owner's). Its endpoints are not guessed here: a person
-confirms them against the real API when the step is built.
+JSR is a package channel like the others: a library that lists `jsr` in `channels` declares a jsr package
+(`{ registry = "jsr", name = "@<scope>/<name>", file = "<scope>-<name>-{version}.jsr.tar.gz" }`), and a `jsr` channel
+without a package is refused like the others. The file is the gzip-compressed tarball `deno publish` uploads for that
+package directory at that version, built by the credential-less build and taken from the spool byte for byte.
+
+The destination reads the package on the management API (`GET /scopes/<scope>/packages/<package>` on `api.jsr.io`):
+unknown there, the run stops (a first publish is the owner's). Identity is the version metadata the registry host
+serves (`GET /@<scope>/<package>/<version>_meta.json` on `jsr.io`): its `manifest` lists every file with its
+`sha256-<hex>` checksum, compared with the per-file sha256 of the tarball's entries; the same set and checksums are
+complete, other bytes stop. Only then, admitted to upload, is the credential file `jsr` read and the tarball posted
+to `POST /scopes/<scope>/packages/<package>/versions/<version>?config=/<config>` (`Authorization: Bearer <token>`,
+`Content-Encoding: gzip`, the config file found in the tarball — `jsr.json(c)` before `deno.json(c)` — and checked
+against the package name and version where it says them). The answer is a publishing task; it is polled
+(`GET /publishing_tasks/<id>`) until `success` (a `failure` refuses with the task's message; a task still pending after
+the looks, or an upload whose answer was lost, is read again and never repeated). After the task succeeds the version
+is read until the registry serves it. The two hosts can be set with `--endpoint jsr=URL` and
+`--endpoint jsr-registry=URL`, https-only like every other endpoint. The token is read from the file `jsr` of the
+credentials directory, never into an argument or a child's environment, and never with the `deno` or `jsr` CLI or OIDC.
 
 ## Library programs: `cidr release` with `kind = "library"`
 
@@ -730,6 +743,7 @@ packages = [
   { registry = "crates", name = "lib", file = "lib-{version}.crate" },
   { registry = "npm", name = "@team/lib", file = "team-lib-{version}.tgz" },
   { registry = "pypi", name = "lib", file = "lib-{version}.tar.gz" },
+  { registry = "jsr", name = "@team/lib", file = "team-lib-{version}.jsr.tar.gz" },
   { registry = "aur", name = "lib", file = "PKGBUILD", srcinfo = ".SRCINFO" },
   { registry = "forge", file = "lib-{version}-py3-none-any.whl" },
 ]
@@ -769,8 +783,8 @@ spool's byte check covers them — a rebuilt forge file with other bytes is refu
 when no registry channel is in the plan at all.
 
 Refused, with the key named: `platforms`, `supported`, `artifacts`, `legs`, `seal`, `manifests`, `homebrew`, `scoop`, an
-empty `packages`, a channel with no package (except `jsr`, which publishes the repository's files as today, and what
-already goes without one), and a package for a channel not listed. The build must leave exactly the declared package
+empty `packages`, a channel with no package (except what
+already goes without one, `forge` and `typst`), and a package for a channel not listed. The build must leave exactly the declared package
 files — a missing or an extra file is refused — and the release's assets are those files plus `SHA256SUMS` and
 `release-record.json`. Upload, stage, seal (the marker is still written; a library declares no seal command), promote and
 the `release-sums/<tag>` status work as for a binary.

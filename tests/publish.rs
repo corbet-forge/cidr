@@ -230,6 +230,7 @@ impl Rig {
             ("crates-io", support::CRATES),
             ("tap-write", support::TAP),
             ("deb-write", support::DEB),
+            ("jsr", support::JSR),
         ] {
             std::fs::write(dir.path().join("creds").join(name), format!("{value}\n")).unwrap();
         }
@@ -353,6 +354,10 @@ impl Rig {
             .arg(format!("crates-index={base}/crates-index"))
             .arg("--endpoint")
             .arg(format!("crates-api={base}/crates-api"))
+            .arg("--endpoint")
+            .arg(format!("jsr={base}/jsr-api"))
+            .arg("--endpoint")
+            .arg(format!("jsr-registry={base}/jsr-registry"))
             .args(extra)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -902,16 +907,17 @@ fn a_dry_run_over_an_already_published_release_still_writes_no_journal() {
     assert!(!rig.state().join("journal.jsonl").exists());
 }
 
-/// The table and the permit with one more channel, which this cidr has no publisher for (it is planned away, not published).
+/// The table and the permit with one more channel, which this cidr has no publisher for (it is planned away, not published):
+/// `typst`, a pull request to a repository, not a registry API.
 fn with_unsupported_channel() -> Rig {
     Rig::with(
         &TABLE.replace(
             "channels = [\"crates\", \"homebrew\", \"deb\"]",
-            "channels = [\"crates\", \"homebrew\", \"deb\", \"jsr\"]",
+            "channels = [\"crates\", \"homebrew\", \"deb\", \"typst\"]",
         ),
         &PERMIT.replace(
             "channels = [\"crates\", \"homebrew\", \"deb\"]",
-            "channels = [\"crates\", \"homebrew\", \"deb\", \"jsr\"]",
+            "channels = [\"crates\", \"homebrew\", \"deb\", \"typst\"]",
         ),
         true,
     )
@@ -922,7 +928,7 @@ fn a_dry_run_writes_no_journal_for_any_channel_not_even_one_that_is_planned_away
     let rig = with_unsupported_channel();
     let out = rig.ok(&["--dry-run"]);
     assert!(
-        line_of(&out, "jsr:prog").contains("\tunsupported\t"),
+        line_of(&out, "typst:prog").contains("\tunsupported\t"),
         "{out}"
     );
     rig.fake.with(|s| {
@@ -939,11 +945,11 @@ fn a_dry_run_writes_no_journal_for_any_channel_not_even_one_that_is_planned_away
     // A real run leaves the record of the channel it could not publish to.
     let out = rig.ok(&[]);
     assert!(
-        line_of(&out, "jsr:prog").contains("\tunsupported\t"),
+        line_of(&out, "typst:prog").contains("\tunsupported\t"),
         "{out}"
     );
     assert!(
-        rig.journal_files().iter().any(|f| f.contains("jsr_prog")),
+        rig.journal_files().iter().any(|f| f.contains("typst_prog")),
         "{:?}",
         rig.journal_files()
     );
@@ -1954,7 +1960,7 @@ fn a_symlink_or_a_dot_dot_in_the_spool_is_refused_before_anything_is_read_throug
     refused_with(&rig, "is a symlink");
 }
 
-// ---- Library publication: declaration order, the stop, the jsr text, and the spool toolchain check. ----
+// ---- Library publication: declaration order, the stop, the unsupported channel text, and the spool toolchain check. ----
 
 const LIBRARY_TABLE: &str = r#"
 schema = 1
@@ -1964,7 +1970,7 @@ name = "prog"
 kind = "library"
 version = "Cargo.toml"
 build = ["true"]
-channels = ["crates", "jsr"]
+channels = ["crates", "typst"]
 packages = [{ registry = "crates", name = "first", file = "first-{version}.crate" }, { registry = "crates", name = "second", file = "second-{version}.crate" }]
 "#;
 
@@ -1973,7 +1979,7 @@ schema = 1
 
 [[repository]]
 name = "o/r"
-channels = ["crates", "jsr"]
+channels = ["crates", "typst"]
 "#;
 
 /// A library rig: the gated record names the two crates (in declaration order) and holds exactly their files; the
@@ -2085,17 +2091,17 @@ fn a_library_publishes_in_declaration_order_and_a_failure_stops_the_later_packag
         assert!(s.crates.contains_key(&("first".into(), "1.2.0".into())));
         assert!(s.crates.contains_key(&("second".into(), "1.2.0".into())));
     });
-    // jsr is a dry run, and it says so in both the status line and the journal.
-    let jsr = line_of(&out, "jsr:prog");
-    assert!(jsr.contains("dry run, not published"), "{out}");
+    // typst has no publisher here: unsupported, and it says so in both the status line and the journal.
+    let typst = line_of(&out, "typst:prog");
+    assert!(typst.contains("no publisher"), "{out}");
     let journal = rig
         .journal_files()
         .into_iter()
-        .find(|f| f.contains("jsr_prog"))
-        .expect("a jsr journal file");
+        .find(|f| f.contains("typst_prog"))
+        .expect("a typst journal file");
     let bytes = rig.fake.with(|s| s.packages[&journal].clone());
     assert!(
-        String::from_utf8_lossy(&bytes).contains("dry run, not published"),
+        String::from_utf8_lossy(&bytes).contains("no publisher"),
         "{}",
         String::from_utf8_lossy(&bytes)
     );
@@ -2722,5 +2728,307 @@ fn the_provisioned_spool_does_not_ask_for_runtime_toolchain_when_provision_is_em
     assert!(
         !error.contains("cannot provide the record's toolchain"),
         "an empty provision asks nothing: {error}"
+    );
+}
+
+// ---- JSR publication: a package channel like the others, through the management API. ----
+
+/// A `deno publish` tarball of `@team/thing` at 1.2.0, and its file name in the release.
+fn jsr_tarball() -> Vec<u8> {
+    jsr_tarball_of(b"export const x = 1;\n")
+}
+
+fn jsr_tarball_of(module: &[u8]) -> Vec<u8> {
+    let config = r#"{"name":"@team/thing","version":"1.2.0","exports":"./mod.ts"}"#;
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, bytes) in [
+        ("deno.json", config.as_bytes().to_vec()),
+        ("mod.ts", module.to_vec()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, path, &bytes[..]).unwrap();
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar.into_inner().unwrap()).unwrap();
+    gz.finish().unwrap()
+}
+
+const JSR_FILE: &str = "team-thing-1.2.0.jsr.tar.gz";
+
+const JSR_TABLE: &str = r#"
+schema = 1
+
+[[program]]
+name = "prog"
+kind = "library"
+version = "Cargo.toml"
+build = ["true"]
+channels = ["crates", "jsr"]
+packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate" }, { registry = "jsr", name = "@team/thing", file = "team-thing-{version}.jsr.tar.gz" }]
+"#;
+
+const JSR_PERMIT: &str = r#"
+schema = 1
+
+[[repository]]
+name = "o/r"
+channels = ["crates", "jsr"]
+"#;
+
+/// The per-file checksums of a tarball, as the fake registry records them.
+fn jsr_manifest(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let mut out = std::collections::BTreeMap::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut contents).unwrap();
+        out.insert(path, sha256(&contents));
+    }
+    out
+}
+
+/// A library rig whose packages are a crate and a JSR tarball, in that order; JSR knows the package, not the version.
+fn jsr_rig() -> Rig {
+    let tarball = jsr_tarball();
+    let rig = Rig::with(JSR_TABLE, JSR_PERMIT, false);
+    let krate = rig.krate.clone();
+    let base = rig.fake.base();
+    let asset = |name: &str, bytes: &[u8]| Asset {
+        name: name.into(),
+        platform: None,
+        size: bytes.len() as u64,
+        sha256: sha256(bytes),
+        url: format!("{base}/o/r/releases/download/{TAG}/{name}"),
+    };
+    let record = Record {
+        schema: 1,
+        program: "prog".into(),
+        product: None,
+        repository: "o/r".into(),
+        version: "1.2.0".into(),
+        class: "minor".into(),
+        commit: SHA.into(),
+        tag: TAG.into(),
+        release_url: format!("{base}/o/r/releases/tag/{TAG}"),
+        assets: vec![
+            asset("thing-1.2.0.crate", &krate),
+            asset(JSR_FILE, &tarball),
+        ],
+        packages: vec![
+            Package {
+                registry: "crates".into(),
+                name: "thing".into(),
+                file: "thing-1.2.0.crate".into(),
+                sha256: sha256(&krate),
+            },
+            Package {
+                registry: "jsr".into(),
+                name: "@team/thing".into(),
+                file: JSR_FILE.into(),
+                sha256: sha256(&tarball),
+            },
+        ],
+        toolchain: Default::default(),
+    };
+    let record_bytes = record.to_json().unwrap().into_bytes();
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("thing-1.2.0.crate".into(), krate.clone()),
+        (JSR_FILE.into(), tarball.clone()),
+        ("release-record.json".into(), record_bytes),
+    ];
+    files.sort();
+    let sums: String = files
+        .iter()
+        .map(|(n, b)| format!("{}  {n}\n", sha256(b)))
+        .collect();
+    let digest = sha256(sums.as_bytes());
+    files.push(("SHA256SUMS".into(), sums.into_bytes()));
+    rig.fake.with(|s| {
+        s.statuses.insert(
+            format!("release-sums/{TAG}"),
+            vec![("success".into(), format!("sha256:{digest}"))],
+        );
+        s.crates
+            .insert(("thing".into(), "1.1.0".into()), "0".repeat(64));
+        s.jsr_packages.insert(("team".into(), "thing".into()));
+        s.jsr_task_waits = 1;
+        let release = s.releases.iter_mut().find(|r| r.tag == TAG).unwrap();
+        release.files = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, bytes))| support::StoredFile {
+                id: 4000 + i as u64,
+                name,
+                bytes,
+            })
+            .collect();
+    });
+    rig.rewrite_spool(
+        &[("thing-1.2.0.crate", &krate), (JSR_FILE, &tarball)],
+        &[
+            ("crates", "thing", "thing-1.2.0.crate"),
+            ("jsr", "@team/thing", JSR_FILE),
+        ],
+    );
+    rig
+}
+
+#[test]
+fn a_first_jsr_publish_uploads_polls_the_task_and_is_then_served() {
+    let rig = jsr_rig();
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "crates:thing").contains("\tcomplete\tpublished"),
+        "{out}"
+    );
+    assert!(
+        line_of(&out, "jsr:@team/thing").contains("\tcomplete\tpublished"),
+        "{out}"
+    );
+    // crates first, jsr after it (declaration order).
+    assert!(
+        out.find("crates:thing").unwrap() < out.find("jsr:@team/thing").unwrap(),
+        "{out}"
+    );
+    rig.fake.with(|s| {
+        assert_eq!(s.jsr_uploads, 1);
+        let held = s
+            .jsr_versions
+            .get(&("team".into(), "thing".into(), "1.2.0".into()))
+            .expect("the version is served");
+        assert_eq!(*held, jsr_manifest(&jsr_tarball()));
+    });
+    // A second start changes nothing: already there, same bytes, and no second upload.
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "jsr:@team/thing").contains("already there, same bytes"),
+        "{out}"
+    );
+    rig.fake.with(|s| assert_eq!(s.jsr_uploads, 1));
+}
+
+#[test]
+fn jsr_with_other_bytes_and_an_unknown_package_stop_and_upload_nothing() {
+    // Other bytes under this version.
+    let rig = jsr_rig();
+    rig.fake.with(|s| {
+        s.jsr_versions.insert(
+            ("team".into(), "thing".into(), "1.2.0".into()),
+            jsr_manifest(&jsr_tarball_of(b"export const x = 2;\n")),
+        );
+    });
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line_of(&stdout, "jsr:@team/thing").contains("\tstopped\t"),
+        "{stdout}"
+    );
+    rig.fake.with(|s| assert_eq!(s.jsr_uploads, 0));
+
+    // A package JSR has never seen: a first publish is the owner's.
+    let rig = jsr_rig();
+    rig.fake.with(|s| {
+        s.jsr_packages.clear();
+    });
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = line_of(&stdout, "jsr:@team/thing");
+    assert!(
+        line.contains("\tstopped\t") && line.contains("first publish is the owner"),
+        "{line}"
+    );
+    rig.fake.with(|s| assert_eq!(s.jsr_uploads, 0));
+}
+
+#[test]
+fn a_jsr_rate_limit_is_deferred_with_its_delay_and_the_credential_is_never_read_in_a_dry_run() {
+    let rig = jsr_rig();
+    rig.fake.with(|s| s.jsr_rate_limit = true);
+    let out = rig.run(&[]);
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line_of(&stdout, "jsr:@team/thing").contains("\tdeferred\t"),
+        "{stdout}"
+    );
+
+    // Dry run: the credential file is gone and nothing is asked for it; the plan is reported only.
+    let rig = jsr_rig();
+    std::fs::remove_file(rig.creds().join("jsr")).unwrap();
+    let out = rig.ok(&["--dry-run"]);
+    assert!(
+        line_of(&out, "jsr:@team/thing").contains("\tplanned\t"),
+        "{out}"
+    );
+    rig.fake.with(|s| assert_eq!(s.jsr_uploads, 0));
+    // And already complete in a dry run needs no credential either.
+    let rig = jsr_rig();
+    rig.fake.with(|s| {
+        s.jsr_versions.insert(
+            ("team".into(), "thing".into(), "1.2.0".into()),
+            jsr_manifest(&jsr_tarball()),
+        );
+    });
+    std::fs::remove_file(rig.creds().join("jsr")).unwrap();
+    let out = rig.ok(&["--dry-run"]);
+    assert!(
+        line_of(&out, "jsr:@team/thing").contains("already there, same bytes"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_jsr_upload_whose_answer_is_lost_is_read_again_and_never_repeated() {
+    let rig = jsr_rig();
+    rig.fake.with(|s| s.jsr_lose_answer = true);
+    let out = rig.ok(&[]);
+    assert!(
+        line_of(&out, "jsr:@team/thing").contains("\tcomplete\tpublished"),
+        "{out}"
+    );
+    rig.fake.with(|s| assert_eq!(s.jsr_uploads, 1));
+}
+
+#[test]
+fn jsr_after_a_failed_crate_is_never_attempted_and_its_credential_is_never_read() {
+    let rig = jsr_rig();
+    rig.fake.with(|s| {
+        s.crates
+            .insert(("thing".into(), "1.2.0".into()), "f".repeat(64));
+    });
+    // Crates stops (other bytes): the later jsr package is left alone, unrecorded, credential unread.
+    std::fs::remove_file(rig.creds().join("jsr")).unwrap();
+    let out = rig.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line_of(&stdout, "crates:thing").contains("\tstopped\t"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("jsr:@team/thing"), "{stdout}");
+    rig.fake.with(|s| {
+        assert_eq!(s.jsr_uploads, 0);
+        assert!(!s
+            .jsr_versions
+            .contains_key(&("team".into(), "thing".into(), "1.2.0".into())));
+    });
+    assert!(
+        !rig.journal_files()
+            .iter()
+            .any(|f| f.contains("jsr_team_thing")),
+        "{:?}",
+        rig.journal_files()
     );
 }

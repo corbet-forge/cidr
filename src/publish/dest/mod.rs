@@ -5,6 +5,7 @@
 pub mod aur;
 pub mod crates;
 pub mod deb;
+pub mod jsr;
 pub mod npm;
 pub mod pypi;
 pub mod tap;
@@ -22,6 +23,8 @@ pub struct Endpoints {
     pub crates_index: String,
     pub crates_api: String,
     pub npm: String,
+    pub jsr: String,
+    pub jsr_registry: String,
     pub pypi: String,
     pub pypi_upload: String,
     pub aur_rpc: String,
@@ -36,6 +39,8 @@ impl Default for Endpoints {
             crates_index: "https://index.crates.io".into(),
             crates_api: "https://crates.io".into(),
             npm: "https://registry.npmjs.org".into(),
+            jsr: "https://api.jsr.io".into(),
+            jsr_registry: "https://jsr.io".into(),
             pypi: "https://pypi.org".into(),
             pypi_upload: "https://upload.pypi.org/legacy/".into(),
             aur_rpc: "https://aur.archlinux.org/rpc/v5".into(),

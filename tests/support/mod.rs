@@ -16,6 +16,8 @@ pub const READ: &str = "rtok-rtok";
 pub const TAP: &str = "tap-tok-1";
 /// The credentials of the registries the fake serves.
 pub const CRATES: &str = "crates-tok";
+/// The credential a JSR upload carries on the fake (`Authorization: Bearer <token>`).
+pub const JSR: &str = "jsr-tok-1";
 pub const DEB: &str = "deb-tok-1";
 
 /// The files of a release: name and bytes.
@@ -70,6 +72,17 @@ pub struct State {
     pub crate_uploads: usize,
     /// The next crates.io uploads answer 429.
     pub crates_rate_limit: bool,
+    /// JSR: `(scope, package)` known packages, and `(scope, package, version)` -> the version's manifest
+    /// (`path -> sha256 hex`, as the version metadata serves it).
+    pub jsr_packages: std::collections::BTreeSet<(String, String)>,
+    pub jsr_versions: BTreeMap<(String, String, String), BTreeMap<String, String>>,
+    /// The JSR uploads that were made, and whether the next one answers 429 / loses its answer.
+    pub jsr_uploads: usize,
+    pub jsr_rate_limit: bool,
+    pub jsr_lose_answer: bool,
+    /// How many task polls answer `processing` before `success`.
+    pub jsr_task_waits: usize,
+    pub jsr_task_polls: BTreeMap<String, usize>,
     /// The Debian registry: `name/version/arch` -> bytes.
     pub debs: BTreeMap<String, Vec<u8>>,
     /// The repository `o/r` is private: the forge answers 404 to a request with no credential, as Forgejo does.
@@ -267,6 +280,145 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
         );
         s.crate_uploads += 1;
         return respond(&mut stream, 200, b"{\"warnings\":{}}");
+    }
+    // JSR, management API on the same fake socket: known packages, version metadata on the registry shape, the
+    // version upload and its publishing task. The token is the file `jsr` of the unit's credentials.
+    if let Some(rest) = path.strip_prefix("/jsr-api/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        match (method.as_str(), parts.as_slice()) {
+            ("GET", ["scopes", scope, "packages", package]) => {
+                return if s
+                    .jsr_packages
+                    .contains(&((*scope).to_owned(), (*package).to_owned()))
+                {
+                    respond(
+                        &mut stream,
+                        200,
+                        json!({"scope": scope, "name": package})
+                            .to_string()
+                            .as_bytes(),
+                    )
+                } else {
+                    respond(&mut stream, 404, b"{\"code\":\"packageNotFound\",\"message\":\"The requested package was not found.\"}")
+                };
+            }
+            ("POST", ["scopes", scope, "packages", package, "versions", version]) => {
+                if auth != format!("Bearer {JSR}") {
+                    return respond(
+                        &mut stream,
+                        401,
+                        b"{\"code\":\"unauthorized\",\"message\":\"bad token\"}",
+                    );
+                }
+                if s.jsr_rate_limit {
+                    return respond_with(
+                        &mut stream,
+                        429,
+                        &[("Retry-After", "90".to_owned())],
+                        b"{\"code\":\"rateLimited\",\"message\":\"slow down\"}",
+                    );
+                }
+                s.jsr_uploads += 1;
+                // The tarball's own per-file checksums, as the registry computes them for the version.
+                let mut files = BTreeMap::new();
+                {
+                    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&body[..]));
+                    if let Ok(entries) = archive.entries() {
+                        for entry in entries.flatten() {
+                            let mut e = entry;
+                            let mut contents = Vec::new();
+                            use std::io::Read as _;
+                            if e.read_to_end(&mut contents).is_ok() {
+                                let path = e
+                                    .path()
+                                    .map(|p| {
+                                        p.to_string_lossy()
+                                            .trim_start_matches("./")
+                                            .trim_start_matches('/')
+                                            .to_owned()
+                                    })
+                                    .unwrap_or_default();
+                                if !path.is_empty() && !path.ends_with('/') {
+                                    use sha2::{Digest, Sha256};
+                                    files.insert(path, format!("{:x}", Sha256::digest(&contents)));
+                                }
+                            }
+                        }
+                    }
+                }
+                s.jsr_versions.insert(
+                    (
+                        (*scope).to_owned(),
+                        (*package).to_owned(),
+                        (*version).to_owned(),
+                    ),
+                    files,
+                );
+                let id = format!("task{}", s.next);
+                s.next += 1;
+                s.jsr_task_polls.insert(id.clone(), 0);
+                if s.jsr_lose_answer {
+                    // The upload landed; the answer is lost on the wire.
+                    return;
+                }
+                return respond(
+                    &mut stream,
+                    200,
+                    json!({"id": id, "status": "pending"})
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+            ("GET", ["publishing_tasks", id]) => {
+                let count = s.jsr_task_polls.entry((*id).to_owned()).or_insert(0);
+                let seen = *count;
+                *count += 1;
+                let status = if seen < s.jsr_task_waits {
+                    "processing"
+                } else {
+                    "success"
+                };
+                return respond(
+                    &mut stream,
+                    200,
+                    json!({"id": id, "status": status}).to_string().as_bytes(),
+                );
+            }
+            _ => return respond(&mut stream, 404, b"{}"),
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/jsr-registry/") {
+        // /@<scope>/<package>/<version>_meta.json
+        let rest = rest.strip_prefix('@').unwrap_or(rest);
+        let mut it = rest.splitn(3, '/');
+        let scope = it.next().unwrap_or("");
+        let package = it.next().unwrap_or("");
+        let file = it.next().unwrap_or("");
+        if let Some(version) = file.strip_suffix("_meta.json") {
+            let key = (scope.to_owned(), package.to_owned(), version.to_owned());
+            return match s.jsr_versions.get(&key) {
+                Some(m) => {
+                    let manifest: BTreeMap<String, Value> = m
+                        .iter()
+                        .map(|(p, sum)| {
+                            (
+                                format!("/{p}"),
+                                json!({"size": 1, "checksum": format!("sha256-{sum}")}),
+                            )
+                        })
+                        .collect();
+                    respond(
+                        &mut stream,
+                        200,
+                        json!({"manifest": manifest, "exports": {".": "./mod.ts"}})
+                            .to_string()
+                            .as_bytes(),
+                    )
+                }
+                None => respond(&mut stream, 404, b""),
+            };
+        }
+        return respond(&mut stream, 404, b"");
     }
     if let Some(rest) = path.strip_prefix("/api/packages/o/debian/pool/stable/main/") {
         if rest == "upload" && method == "PUT" {

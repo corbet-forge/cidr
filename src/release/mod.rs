@@ -246,7 +246,7 @@ pub fn validate(config: &Config) -> Result<()> {
 }
 
 /// The library rules: the synthesized declaration must hold no platform machinery and every channel that takes a
-/// file must name one; `jsr` (and what already goes without a package) may stand without one.
+/// file must name one; only what already goes without a package (`forge`, `typst`) may stand without one.
 pub fn validate_library(config: &Config) -> Result<()> {
     let name = &config.name;
     if !config.library {
@@ -271,13 +271,13 @@ pub fn validate_library(config: &Config) -> Result<()> {
         )));
     }
     validate(config)?;
-    // Every channel that takes its bytes from a package file needs one; jsr publishes the repository's files as
-    // today (a dry run), and a channel that already goes without a package (forge, typst) needs none either.
+    // Every channel that takes its bytes from a package file needs one, jsr like the others; a channel that already
+    // goes without a package (forge, typst) needs none.
     for channel in &config.channels {
-        let needs = !matches!(channel.as_str(), "forge" | "jsr" | "typst");
+        let needs = !matches!(channel.as_str(), "forge" | "typst");
         if needs && !config.packages.iter().any(|p| &p.registry == channel) {
             return Err(refused(format!(
-                "library program {name}: channels names {channel} and no package is declared for it: a channel with no package is refused (except jsr)"
+                "library program {name}: channels names {channel} and no package is declared for it: a channel with no package is refused; add a package line like `{{ registry = \"{channel}\", name = ..., file = ... }}` to `packages`"
             )));
         }
     }
@@ -316,7 +316,7 @@ fn validate_channels(config: &Config) -> Result<()> {
 }
 
 /// The registries whose package a build leaves as a file (the channels that take their bytes from the spool).
-pub const PACKAGE_CHANNELS: [&str; 4] = ["crates", "npm", "pypi", "aur"];
+pub const PACKAGE_CHANNELS: [&str; 5] = ["crates", "npm", "pypi", "jsr", "aur"];
 
 /// The file of a package with the version put in (`{version}` -> the version).
 pub fn package_file(template: &str, version: &str) -> String {
