@@ -575,11 +575,13 @@ the spool prints:
 |---|---|
 | unset or empty | refused, naming the variable (never a silent fallback) |
 | `bare` | runs without the runtime, as cidr 0.1.3 built |
-| `provisioned` | runs in `ccid runtime-run` with `CCID_RUNTIME_PROVISIONED` (the directory a prep unit provisioned the runtime into; refused when unset) and `CI_REPOSITORY_URL` (the repository's forge URL); a `ccid` with `runtime-run` must be on `PATH` (refused otherwise) |
+| `provisioned` | runs in `ccid runtime-run` with `CCID_RUNTIME_PROVISIONED` (the directory a prep unit provisioned the runtime into; refused when unset or not a directory) and `CI_REPOSITORY_URL` (the repository's forge URL); the `ccid` on `PATH` must print `runtime-provisioned` for `ccid capabilities`, so a ccid without the offline mode (or none) is refused before anything is built |
 | anything else | refused, naming the value |
 
 A repository without `[runtime]` builds as it always did, whatever the setting. The toolchain probe of a library follows the
-same choice.
+same choice, so with `bare` a library that declares `[runtime]` is probed with the host's toolchain, not the runtime's the
+record was probed with: when they differ, the spool refuses it at the toolchain check, before it builds. Such a library needs
+`provisioned`.
 
 
 ```toml
