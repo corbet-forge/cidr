@@ -497,52 +497,17 @@ fn check_pin(pin: &str, program: &str, platform: &str) -> Result<()> {
     Ok(())
 }
 
-/// The values of a pin file: `#` comment lines and `key=value` lines, a value optionally in double quotes (the
-/// shell-style file the build script sources). A line of no other form, or a key written twice, is refused naming
-/// the file and the line.
-fn parse_pin_file(
-    text: &str,
-    pin: &str,
-    program: &str,
-    platform: &str,
-) -> Result<BTreeMap<String, String>> {
-    let mut values = BTreeMap::new();
-    for (index, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let bad = |why: &str| {
-            Error::Refused(format!(
-                "program {program}: artifacts.{platform}: the pin file {pin:?} line {}: {line:?} {why}",
-                index + 1
-            ))
-        };
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| bad("is not a key=value line"))?;
-        let key = key.trim();
-        let mut value = value.trim();
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return Err(bad("has a key that is not a plain name"));
-        }
-        if let Some(quoted) = value.strip_prefix('"') {
-            value = quoted
-                .strip_suffix('"')
-                .ok_or_else(|| bad("has a value whose double quotes do not close"))?;
-        }
-        if values.insert(key.to_owned(), value.to_owned()).is_some() {
-            return Err(bad(&format!("sets the key {key:?} twice")));
-        }
-    }
-    Ok(values)
+/// The values of a pin file, parsed by cidl's `pinfile`: the one strict parser
+/// the release tools share (see that crate for the rules).
+fn parse_pin_file(text: &str, pin: &str) -> Result<pinfile::Pin> {
+    pinfile::parse(pin, text).map_err(|error| Error::Refused(error.to_string()))
 }
 
 /// Resolve every upstream entry that names a `pin` against its pin file, through `read_pin`: each `{key}` of the
 /// upstream name is replaced by that key's value from the pin file (`{version}` is the pin's `version` key, never
-/// the released version). Refused, naming the file and the key: a pin that is absolute, holds `..` or is missing,
-/// a `{key}` the pin file lacks, and a `{` in an upstream name without `pin`. An entry without `pin` and without
-/// placeholders is unchanged.
+/// the released version). The parse and the resolution are cidl's `pinfile` (see that crate for the rules).
+/// Refused here, naming the file and the key: a pin that is absolute, holds `..` or is missing, and a `{` in an
+/// upstream name without `pin`. An entry without `pin` and without placeholders is unchanged.
 fn resolve_upstreams(
     binary: &mut BinaryDecl,
     read_pin: &dyn Fn(&str) -> Result<Option<String>>,
@@ -573,31 +538,13 @@ fn resolve_upstreams(
                     "program {program}: artifacts.{platform}: the pin file {pin:?} is missing: the upstream name {name:?} takes its placeholders from it"
                 )));
             };
-            let values = parse_pin_file(text, &pin, &program, platform)?;
-            let mut resolved = String::with_capacity(name.len());
-            let mut rest = name.as_str();
-            loop {
-                let Some(open) = rest.find('{') else {
-                    resolved.push_str(rest);
-                    break;
-                };
-                resolved.push_str(&rest[..open]);
-                let after = &rest[open + 1..];
-                let Some(close) = after.find('}') else {
-                    return Err(Error::Refused(format!(
-                        "program {program}: artifacts.{platform}: the upstream name {name:?} holds a placeholder that does not close, in the pin file {pin:?}"
-                    )));
-                };
-                let key = &after[..close];
-                let Some(value) = values.get(key) else {
-                    return Err(Error::Refused(format!(
-                        "program {program}: artifacts.{platform}: the upstream name {name:?} takes {{{key}}} from the pin file {pin:?}, which has no {key:?} key"
-                    )));
-                };
-                resolved.push_str(value);
-                rest = &after[close + 1..];
-            }
-            *name = resolved;
+            let pin_values = parse_pin_file(text, &pin)?;
+            // pinfile names the file in its own errors; cidr's program and platform context is kept in front of
+            // it only where the parser did not already name the file and the key.
+            let refuse = |error: pinfile::Error| {
+                Error::Refused(format!("program {program}: artifacts.{platform}: {error}"))
+            };
+            *name = pin_values.resolve(name).map_err(&refuse)?;
         }
     }
     // Resolved: the pin is spent, so no later step re-reads (or re-checks) the file.
@@ -1586,5 +1533,48 @@ artifacts = { linux-x86_64 = ["cswd-v{version}-linux-x86_64", { upstream = "seaw
             &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
         );
         assert!(error.contains("twice"), "{error}");
+    }
+
+    #[test]
+    fn every_pinfile_bad_example_is_refused_through_load_with_the_parsers_message() {
+        for (case, text, upstream) in pinfile::BAD_EXAMPLES {
+            // The parser's own verdict first (parse, then resolve), so the message below can be compared to it.
+            let parser_message = pinfile::parse("patches/seaweedfs.pin", text)
+                .and_then(|pin| pin.resolve(upstream).map(|_| ()))
+                .unwrap_err()
+                .to_string();
+            let tmp = tempfile::tempdir().unwrap();
+            write_release(
+                tmp.path(),
+                &format!(
+                    "schema = 1\n[[program]]\nname = \"cswd\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = [{{ upstream = {:?}, pin = \"patches/seaweedfs.pin\" }}] }}\n",
+                    upstream
+                ),
+            );
+            write_pin(tmp.path(), text);
+            let error = load(tmp.path()).unwrap_err().to_string();
+            assert!(
+                error.contains(&parser_message),
+                "{case}: load said {error:?}, the parser said {parser_message:?}"
+            );
+        }
+        let (text, upstream) = pinfile::GOOD_EXAMPLE;
+        let tmp = tempfile::tempdir().unwrap();
+        write_release(
+            tmp.path(),
+            &format!(
+                "schema = 1\n[[program]]\nname = \"cswd\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = [{{ upstream = {:?}, pin = \"patches/seaweedfs.pin\" }}] }}\n",
+                upstream
+            ),
+        );
+        write_pin(tmp.path(), text);
+        let binary = load(tmp.path()).unwrap().programs[0]
+            .binary
+            .clone()
+            .unwrap();
+        assert_eq!(
+            binary.artifact_names("linux-x86_64", "9.9.9"),
+            Some(vec!["seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()])
+        );
     }
 }
