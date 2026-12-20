@@ -323,7 +323,9 @@ fn kill_group(pid: u32) {
 
 /// The variables a build, a leg or a seal command may see: the toolchain's and the locale's, nothing that carries a
 /// secret. Everything else of the process environment is dropped (an allowlist, never a list of names to strip).
-const ALLOWED_NAMES: [&str; 14] = [
+/// The channel copies are paths, no secret: a check the build runs (`ccid check`) reads fleet data from them to float
+/// branch-tracking first-party git dependencies, and fails closed without them (cidr run 46).
+const ALLOWED_NAMES: [&str; 18] = [
     "PATH",
     "HOME",
     "USER",
@@ -338,6 +340,10 @@ const ALLOWED_NAMES: [&str; 14] = [
     "TEMP",
     "SOURCE_DATE_EPOCH",
     "CI",
+    "XDG_CACHE_HOME",
+    "CIDR_CHANNEL_FILE",
+    "CCID_CHANNEL_FILE",
+    "CCID_FLEET_FILE",
 ];
 const ALLOWED_PREFIXES: [&str; 6] = ["LC_", "CARGO_", "RUSTUP_", "RUST_", "RUSTC_", "NIX_"];
 
@@ -1436,6 +1442,10 @@ mod tests {
             "RUSTUP_TOOLCHAIN",
             "RUSTFLAGS",
             "SOURCE_DATE_EPOCH",
+            "XDG_CACHE_HOME",
+            "CIDR_CHANNEL_FILE",
+            "CCID_CHANNEL_FILE",
+            "CCID_FLEET_FILE",
         ] {
             assert!(allowed_name(name), "{name}");
         }
