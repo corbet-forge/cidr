@@ -77,6 +77,117 @@ pub struct Job {
     pub security: bool,
     /// Which dependency sentence the notes carry.
     pub dependencies: security::Dependencies,
+    /// How a build-shaped command meets the repository's `[runtime]` ([`BuildRuntime::Wrap`] unless the publish host
+    /// chose otherwise).
+    pub runtime: BuildRuntime,
+}
+
+/// How a build-shaped command (the release build, a leg's command) meets the repository's `[runtime]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildRuntime {
+    /// A release run on a runner: wrapped in `ccid runtime-run` when [`wraps_build`] holds.
+    Wrap,
+    /// The publish host's explicit `CIDR_SPOOL_RUNTIME=bare`: never wrapped, as cidr 0.1.3 built.
+    Bare,
+    /// The publish host's `CIDR_SPOOL_RUNTIME=provisioned`: wrapped when [`wraps_build`] holds, and the wrapped command
+    /// gets `CI_REPOSITORY_URL` (the spool's checkout has no origin to key the state by); ccid then uses only the
+    /// runtime provisioned in `CCID_RUNTIME_PROVISIONED` and never runs nix.
+    Provisioned { repository_url: String },
+}
+
+impl BuildRuntime {
+    /// Whether a build-shaped command of `repo` runs inside `ccid runtime-run`.
+    fn wraps(&self, repo: &Path) -> bool {
+        *self != BuildRuntime::Bare && wraps_build(repo, cfg!(unix))
+    }
+
+    /// What the wrapped command gets beyond the allowlisted environment.
+    fn extra_environment(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        match self {
+            BuildRuntime::Provisioned { repository_url } => {
+                vec![("CI_REPOSITORY_URL".into(), repository_url.into())]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The publish host's setting for a repository that declares `[runtime]`: `CIDR_SPOOL_RUNTIME`.
+pub const SPOOL_RUNTIME_ENV: &str = "CIDR_SPOOL_RUNTIME";
+/// The directory the prep step provisioned runtimes into (read by ccid's `runtime-run`).
+pub const RUNTIME_PROVISIONED_ENV: &str = "CCID_RUNTIME_PROVISIONED";
+
+/// The runtime a spool build of `repo` uses, from the publish host's explicit setting (`setting` is
+/// `CIDR_SPOOL_RUNTIME`, `provisioned` is `CCID_RUNTIME_PROVISIONED`, `ccid` whether a `ccid` is on `PATH`). A repository
+/// whose build would not be wrapped builds as it always did. One that declares `[runtime]` needs the setting: `bare`
+/// builds without the runtime, as cidr 0.1.3 did; `provisioned` wraps it and needs the provisioned directory and a
+/// ccid; without the setting, or with another value, the spool refuses and names the variable. The choice is printed.
+pub fn spool_runtime(
+    repo: &Path,
+    repository_url: &str,
+    setting: Option<&str>,
+    provisioned: Option<&str>,
+    ccid: bool,
+) -> Result<BuildRuntime> {
+    let setting = setting.filter(|value| !value.is_empty());
+    let declared = wraps_build(repo, cfg!(unix));
+    match setting {
+        None if !declared => Ok(BuildRuntime::Bare),
+        None => Err(refused(format!(
+            "the repository declares [runtime] and {SPOOL_RUNTIME_ENV} is not set: set {SPOOL_RUNTIME_ENV}=bare to build without the runtime (as cidr 0.1.3), or {SPOOL_RUNTIME_ENV}=provisioned with {RUNTIME_PROVISIONED_ENV}=<the prep step's directory>"
+        ))),
+        Some("bare") => {
+            if declared {
+                eprintln!(
+                    "cidr release spool: {SPOOL_RUNTIME_ENV}=bare: the build runs without the repository's [runtime], as cidr 0.1.3 built"
+                );
+            }
+            Ok(BuildRuntime::Bare)
+        }
+        Some("provisioned") => {
+            if !declared {
+                return Ok(BuildRuntime::Bare);
+            }
+            let Some(directory) = provisioned.filter(|value| !value.is_empty()) else {
+                return Err(refused(format!(
+                    "{SPOOL_RUNTIME_ENV}=provisioned needs {RUNTIME_PROVISIONED_ENV}, the directory the prep step provisioned the runtime into"
+                )));
+            };
+            if !ccid {
+                return Err(refused(format!(
+                    "{SPOOL_RUNTIME_ENV}=provisioned needs a ccid with runtime-run on PATH"
+                )));
+            }
+            eprintln!(
+                "cidr release spool: {SPOOL_RUNTIME_ENV}=provisioned: the build runs in the runtime provisioned in {directory}"
+            );
+            Ok(BuildRuntime::Provisioned {
+                repository_url: repository_url.to_owned(),
+            })
+        }
+        Some(other) => Err(refused(format!(
+            "{SPOOL_RUNTIME_ENV} is {other:?}: it is bare or provisioned"
+        ))),
+    }
+}
+
+/// Whether `program` is an executable file in one of `PATH`'s directories.
+pub fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| {
+            let candidate = directory.join(program);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(&candidate)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                candidate.is_file()
+            }
+        })
+    })
 }
 
 fn git_head(repo: &Path) -> Result<String> {
@@ -147,6 +258,7 @@ impl Job {
             dependencies: security.dependencies,
             config,
             sha,
+            runtime: BuildRuntime::Wrap,
         })
     }
 
@@ -255,7 +367,8 @@ impl Job {
             .and_then(|value| value.parse().ok())
             .unwrap_or(COMMAND_DEADLINE);
         let wrapped;
-        let argv = if build && wraps_build(&self.repo, cfg!(unix)) {
+        let wrap = build && self.runtime.wraps(&self.repo);
+        let argv = if wrap {
             wrapped = runtime_run_argv(argv);
             &wrapped
         } else {
@@ -272,6 +385,9 @@ impl Job {
             .envs(allowed_environment())
             .envs(extra.iter().cloned())
             .stdin(Stdio::null());
+        if wrap {
+            command.envs(self.runtime.extra_environment());
+        }
         own_group(&mut command);
         let mut child = command
             .spawn()
@@ -399,8 +515,9 @@ fn kill_group(pid: u32) {
 /// `job-run` keys the repository's state by, so `runtime-run` keys it the same way and not by the checkout's
 /// `origin` text): runner paths, a number and a URL, no credential. `CCID_SCRATCH_ROOT` (the owner-only scratch root a
 /// runner slot provides, a path) reaches the checks a build runs, so ccid's job scratch lands there and not under a
-/// world-writable `/tmp`.
-const ALLOWED_NAMES: [&str; 23] = [
+/// world-writable `/tmp`. `CCID_RUNTIME_PROVISIONED` (the publish host's provisioned runtimes, a path) reaches a wrapped
+/// spool build, whose `ccid runtime-run` then uses only what is provisioned there.
+const ALLOWED_NAMES: [&str; 24] = [
     "PATH",
     "HOME",
     "USER",
@@ -420,6 +537,7 @@ const ALLOWED_NAMES: [&str; 23] = [
     "CI_TIMEOUT",
     "CI_REPOSITORY_URL",
     "CCID_SCRATCH_ROOT",
+    "CCID_RUNTIME_PROVISIONED",
     "XDG_CACHE_HOME",
     "CIDR_CHANNEL_FILE",
     "CCID_CHANNEL_FILE",
@@ -567,13 +685,10 @@ fn tool_version_in(
 /// spool`): each tool only when present, and ccid's version when the build command starts with it. When the build is
 /// wrapped in `ccid runtime-run` ([`wraps_build`]) the tools are probed through the same wrapper, so the record names
 /// the runtime's tools that build the packages, not the host's; ccid itself is the wrapper and is probed directly.
-pub fn toolchain_of(repo: &Path, build: &[String]) -> record::Toolchain {
-    toolchain_with(
-        repo,
-        build,
-        wraps_build(repo, cfg!(unix)),
-        allowed_environment(),
-    )
+pub fn toolchain_of(repo: &Path, build: &[String], runtime: &BuildRuntime) -> record::Toolchain {
+    let mut environment = allowed_environment();
+    environment.extend(runtime.extra_environment());
+    toolchain_with(repo, build, runtime.wraps(repo), environment)
 }
 
 /// [`toolchain_of`] with the wrap decision and the environment named (tests).
@@ -776,8 +891,19 @@ pub fn build(repo: &Path, program: Option<&str>, out: &Path) -> Result<ExitCode>
 
 /// [`build`] for a caller that is not the command line: `true` when the build command passed and left its files.
 pub fn build_files(repo: &Path, program: Option<&str>, out: &Path) -> Result<bool> {
+    build_files_with(repo, program, out, BuildRuntime::Wrap)
+}
+
+/// [`build_files`] with the runtime the build meets named (the publish host's spool: [`spool_runtime`]).
+pub fn build_files_with(
+    repo: &Path,
+    program: Option<&str>,
+    out: &Path,
+    runtime: BuildRuntime,
+) -> Result<bool> {
     require_tokenless()?;
-    let job = Job::load(repo, program, None)?;
+    let mut job = Job::load(repo, program, None)?;
+    job.runtime = runtime;
     eprintln!("cidr release: {}", describe(&job));
     if out.exists() && fs::read_dir(out)?.next().is_some() {
         return Err(refused(format!(
@@ -793,7 +919,7 @@ pub fn build_files(repo: &Path, program: Option<&str>, out: &Path) -> Result<boo
     let toolchain = job
         .config
         .library
-        .then(|| toolchain_of(&job.repo, &job.config.build));
+        .then(|| toolchain_of(&job.repo, &job.config.build, &job.runtime));
     if !job.run_build_command(&job.config.build, &extra)? {
         return Ok(false);
     }
@@ -1789,6 +1915,7 @@ mod tests {
             "CI_TIMEOUT",
             "CI_REPOSITORY_URL",
             "CCID_SCRATCH_ROOT",
+            "CCID_RUNTIME_PROVISIONED",
         ] {
             assert!(allowed_name(name), "{name}");
         }
@@ -1808,6 +1935,104 @@ mod tests {
         ] {
             assert!(!allowed_name(name), "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_spool_runtime_is_the_publish_hosts_explicit_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        let declared = dir.path().join("declared");
+        for (repo, body) in [
+            (&plain, ""),
+            (&declared, "[runtime]\ntools = [\"python3\"]\n"),
+        ] {
+            std::fs::create_dir_all(repo.join(".ci")).unwrap();
+            std::fs::write(
+                repo.join(".ci/ccid.toml"),
+                format!("schema = 1\nproject = \"p\"\n{body}"),
+            )
+            .unwrap();
+        }
+        let url = "https://forge.example/o/p.git";
+        let refusal = |result: Result<BuildRuntime>| match result {
+            Err(crate::Error::Refused(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        // A repository whose build is never wrapped builds as it always did, whatever the setting.
+        assert_eq!(
+            spool_runtime(&plain, url, None, None, false).unwrap(),
+            BuildRuntime::Bare
+        );
+        assert_eq!(
+            spool_runtime(&plain, url, Some("provisioned"), None, false).unwrap(),
+            BuildRuntime::Bare
+        );
+        // One that declares [runtime] needs the explicit setting: no silent fallback.
+        let message = refusal(spool_runtime(&declared, url, None, None, true));
+        assert!(
+            message.contains("CIDR_SPOOL_RUNTIME is not set"),
+            "{message}"
+        );
+        assert!(message.contains("CIDR_SPOOL_RUNTIME=bare"), "{message}");
+        let message = refusal(spool_runtime(&declared, url, Some(""), None, true));
+        assert!(
+            message.contains("CIDR_SPOOL_RUNTIME is not set"),
+            "{message}"
+        );
+        assert_eq!(
+            spool_runtime(&declared, url, Some("bare"), None, false).unwrap(),
+            BuildRuntime::Bare
+        );
+        let message = refusal(spool_runtime(
+            &declared,
+            url,
+            Some("provisioned"),
+            None,
+            true,
+        ));
+        assert!(
+            message.contains("needs CCID_RUNTIME_PROVISIONED"),
+            "{message}"
+        );
+        let message = refusal(spool_runtime(
+            &declared,
+            url,
+            Some("provisioned"),
+            Some("/p"),
+            false,
+        ));
+        assert!(
+            message.contains("needs a ccid with runtime-run on PATH"),
+            "{message}"
+        );
+        assert_eq!(
+            spool_runtime(&declared, url, Some("provisioned"), Some("/p"), true).unwrap(),
+            BuildRuntime::Provisioned {
+                repository_url: url.into()
+            }
+        );
+        // Another value is refused by name, also where nothing would be wrapped.
+        for repo in [&plain, &declared] {
+            let message = refusal(spool_runtime(repo, url, Some("wrap"), None, true));
+            assert!(
+                message.contains("CIDR_SPOOL_RUNTIME is \"wrap\""),
+                "{message}"
+            );
+        }
+        // Bare never wraps; the other two wrap a declared repository, and only a provisioned one hands over its URL.
+        assert!(!BuildRuntime::Bare.wraps(&declared));
+        assert!(BuildRuntime::Wrap.wraps(&declared));
+        let provisioned = BuildRuntime::Provisioned {
+            repository_url: url.into(),
+        };
+        assert!(provisioned.wraps(&declared));
+        assert!(!provisioned.wraps(&plain));
+        assert_eq!(
+            provisioned.extra_environment(),
+            vec![("CI_REPOSITORY_URL".into(), url.into())]
+        );
+        assert!(BuildRuntime::Wrap.extra_environment().is_empty());
     }
 
     #[cfg(unix)]

@@ -42,11 +42,12 @@ fn check_toolchain(
     recorded: &crate::release::record::Toolchain,
     source: &Path,
     build: &[String],
+    runtime: &flow::BuildRuntime,
 ) -> Result<()> {
     // `flow::toolchain_of` runs the same probes the build step ran (with this program's build, so ccid is
     // probed exactly when the build step probed it, and inside the runtime when the build is wrapped); the
     // comparison is against the record's fields.
-    let mine = flow::toolchain_of(source, build);
+    let mine = flow::toolchain_of(source, build, runtime);
     for (tool, wanted, found) in [
         ("cargo", &recorded.cargo, &mine.cargo),
         ("npm", &recorded.npm, &mine.npm),
@@ -297,6 +298,15 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
         }
     }
     // A library: the gated record's packages and assets must be exactly what the table declares, and this machine's
+    // How the build meets a declared [runtime] on this host: the unit's explicit CIDR_SPOOL_RUNTIME (never a silent
+    // fallback). The checkout has no origin, so a provisioned runtime keys its state by the repository's forge URL.
+    let runtime = flow::spool_runtime(
+        &source,
+        &format!("{}/{repository}.git", options.forge.trim_end_matches('/')),
+        std::env::var(flow::SPOOL_RUNTIME_ENV).ok().as_deref(),
+        std::env::var(flow::RUNTIME_PROVISIONED_ENV).ok().as_deref(),
+        flow::on_path("ccid"),
+    )?;
     // toolchain must be the record's, before anything is built.
     if config.library && !record.packages.is_empty() {
         let declared: Vec<(String, String, String)> = config
@@ -331,12 +341,12 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
                 record.tag, record.assets, wanted
             )));
         }
-        check_toolchain(&record.toolchain, &source, &config.build)?;
+        check_toolchain(&record.toolchain, &source, &config.build, &runtime)?;
     }
 
     // The program's own build, on exactly this commit, in a scratch directory, with the allowlisted environment and no credential.
     let built = scratch.path().join("build");
-    if !flow::build_files(&source, Some(&config.name), &built)? {
+    if !flow::build_files_with(&source, Some(&config.name), &built, runtime)? {
         return Err(failed(format!(
             "the build command of {} failed",
             config.name
