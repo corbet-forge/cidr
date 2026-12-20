@@ -636,6 +636,23 @@ fn the_gates_refuse_before_any_publication_credential_is_read() {
             "built for the commit",
         ),
         (
+            "an empty package spool handed to a plan that holds a package channel",
+            Box::new(|r| {
+                // what `cidr release spool` writes for a table that asks for no package channel
+                let mut manifest: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(r.spool().join("packages.json")).unwrap(),
+                )
+                .unwrap();
+                manifest["packages"] = serde_json::json!([]);
+                std::fs::write(
+                    r.spool().join("packages.json"),
+                    serde_json::to_string_pretty(&manifest).unwrap(),
+                )
+                .unwrap();
+            }),
+            "it lacks what the release table declares",
+        ),
+        (
             "a package spool that others can write",
             Box::new(|r| {
                 std::fs::set_permissions(r.spool(), std::fs::Permissions::from_mode(0o777)).unwrap()
@@ -1376,6 +1393,10 @@ fn a_table_with_no_package_channel_gets_an_empty_spool_that_states_it() {
     assert_eq!(names, ["packages.json"]);
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(rig.spool().join("packages.json")).unwrap()).unwrap();
+    assert_eq!(manifest["schema"], 1);
+    assert_eq!(manifest["repository"], "o/r");
+    assert_eq!(manifest["program"], "prog");
+    assert_eq!(manifest["version"], "1.2.0");
     assert_eq!(manifest["commit"], sha.as_str());
     assert_eq!(manifest["tag"], TAG);
     assert_eq!(manifest["packages"], serde_json::json!([]));
