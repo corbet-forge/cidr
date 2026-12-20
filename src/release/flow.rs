@@ -7,9 +7,7 @@
 use super::binding;
 use super::forge::{require_tokenless, Forge};
 use super::settle::settle_existing;
-use super::{
-    entry_name, package_file, record, security, version, Config, Plan, RECORD, SUMS, TOOLCHAIN_FILE,
-};
+use super::{entry_name, record, security, version, Config, Plan, RECORD, SUMS};
 use crate::{Error, Result};
 use cidf::draft::{self, snapshot, sums_text, valid_sha};
 use cidf::StatusState;
@@ -77,154 +75,6 @@ pub struct Job {
     pub security: bool,
     /// Which dependency sentence the notes carry.
     pub dependencies: security::Dependencies,
-    /// How a build-shaped command meets the repository's `[runtime]` ([`BuildRuntime::Wrap`] unless the publish host
-    /// chose otherwise).
-    pub runtime: BuildRuntime,
-}
-
-/// How a build-shaped command (the release build, a leg's command) meets the repository's `[runtime]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BuildRuntime {
-    /// A release run on a runner: wrapped in `ccid runtime-run` when [`wraps_build`] holds.
-    Wrap,
-    /// The publish host's explicit `CIDR_SPOOL_RUNTIME=bare`: never wrapped, as cidr 0.1.3 built.
-    Bare,
-    /// The publish host's `CIDR_SPOOL_RUNTIME=provisioned`: wrapped when [`wraps_build`] holds, and the wrapped command
-    /// gets `CI_REPOSITORY_URL` (the spool's checkout has no origin to key the state by); ccid then uses only the
-    /// runtime provisioned in `CCID_RUNTIME_PROVISIONED` and never runs nix.
-    Provisioned { repository_url: String },
-}
-
-impl BuildRuntime {
-    /// Whether a build-shaped command of `repo` runs inside `ccid runtime-run`.
-    fn wraps(&self, repo: &Path) -> bool {
-        *self != BuildRuntime::Bare && wraps_build(repo, cfg!(unix))
-    }
-
-    /// What the wrapped command gets beyond the allowlisted environment.
-    fn extra_environment(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-        match self {
-            BuildRuntime::Provisioned { repository_url } => {
-                vec![("CI_REPOSITORY_URL".into(), repository_url.into())]
-            }
-            _ => Vec::new(),
-        }
-    }
-}
-
-/// The publish host's setting for a repository that declares `[runtime]`: `CIDR_SPOOL_RUNTIME`.
-pub const SPOOL_RUNTIME_ENV: &str = "CIDR_SPOOL_RUNTIME";
-/// The directory the prep step provisioned runtimes into (read by ccid's `runtime-run`).
-pub const RUNTIME_PROVISIONED_ENV: &str = "CCID_RUNTIME_PROVISIONED";
-
-/// The runtime a spool build of `repo` uses, from the publish host's explicit setting (`setting` is
-/// `CIDR_SPOOL_RUNTIME`, `provisioned` is `CCID_RUNTIME_PROVISIONED`, `ccid` asks the `ccid` on `PATH` what it prints for
-/// `ccid capabilities`, `None` when there is none: [`ccid_capabilities`]; asked only for `provisioned`). A repository whose build would not be wrapped
-/// builds as it always did. One that declares `[runtime]` needs the setting: `bare` builds without the runtime, as cidr
-/// 0.1.3 did; `provisioned` wraps it and needs the provisioned directory and a ccid that reports the offline mode
-/// ([`OFFLINE_CAPABILITY`]), so an older ccid is refused before anything is built; without the setting, or with another
-/// value, the spool refuses and names the variable. The choice is printed.
-pub fn spool_runtime(
-    repo: &Path,
-    repository_url: &str,
-    setting: Option<&str>,
-    provisioned: Option<&str>,
-    ccid: impl FnOnce() -> Option<String>,
-) -> Result<BuildRuntime> {
-    let setting = setting.filter(|value| !value.is_empty());
-    let declared = wraps_build(repo, cfg!(unix));
-    match setting {
-        None if !declared => Ok(BuildRuntime::Bare),
-        None => Err(refused(format!(
-            "the repository declares [runtime] and {SPOOL_RUNTIME_ENV} is not set: set {SPOOL_RUNTIME_ENV}=bare to build without the runtime (as cidr 0.1.3), or {SPOOL_RUNTIME_ENV}=provisioned with {RUNTIME_PROVISIONED_ENV}=<the prep step's directory>"
-        ))),
-        Some("bare") => {
-            if declared {
-                eprintln!(
-                    "cidr release spool: {SPOOL_RUNTIME_ENV}=bare: the build runs without the repository's [runtime], as cidr 0.1.3 built"
-                );
-            }
-            Ok(BuildRuntime::Bare)
-        }
-        Some("provisioned") => {
-            if !declared {
-                return Ok(BuildRuntime::Bare);
-            }
-            let Some(directory) = provisioned.filter(|value| !value.is_empty()) else {
-                return Err(refused(format!(
-                    "{SPOOL_RUNTIME_ENV}=provisioned needs {RUNTIME_PROVISIONED_ENV}, the directory the prep step provisioned the runtime into"
-                )));
-            };
-            if !Path::new(directory).is_dir() {
-                return Err(refused(format!(
-                    "{SPOOL_RUNTIME_ENV}=provisioned: {RUNTIME_PROVISIONED_ENV}={directory} is not a directory (the prep step provisions into it)"
-                )));
-            }
-            let Some(capabilities) = ccid() else {
-                return Err(refused(format!(
-                    "{SPOOL_RUNTIME_ENV}=provisioned needs a ccid on PATH that reports the offline mode ({OFFLINE_CAPABILITY})"
-                )));
-            };
-            if !capabilities
-                .lines()
-                .any(|line| line.trim() == OFFLINE_CAPABILITY)
-            {
-                return Err(refused(format!(
-                    "{SPOOL_RUNTIME_ENV}=provisioned: the ccid on PATH does not report the offline mode (`ccid capabilities` names no {OFFLINE_CAPABILITY}); it needs a ccid with `ccid runtime-provision` and {RUNTIME_PROVISIONED_ENV}"
-                )));
-            }
-            eprintln!(
-                "cidr release spool: {SPOOL_RUNTIME_ENV}=provisioned: the build runs in the runtime provisioned in {directory}"
-            );
-            Ok(BuildRuntime::Provisioned {
-                repository_url: repository_url.to_owned(),
-            })
-        }
-        Some(other) => Err(refused(format!(
-            "{SPOOL_RUNTIME_ENV} is {other:?}: it is bare or provisioned"
-        ))),
-    }
-}
-
-/// The line `ccid capabilities` prints when ccid can run a provisioned runtime without nix (`CCID_RUNTIME_PROVISIONED`).
-pub const OFFLINE_CAPABILITY: &str = "runtime-provisioned";
-
-/// The first executable file named `program` in the directories of `path` (a `PATH` value).
-fn find_on(path: Option<&std::ffi::OsStr>, program: &str) -> Option<std::path::PathBuf> {
-    std::env::split_paths(path?)
-        .map(|directory| directory.join(program))
-        .find(|candidate| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::metadata(candidate)
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            }
-            #[cfg(not(unix))]
-            {
-                candidate.is_file()
-            }
-        })
-}
-
-/// What the `ccid` found on `path` (a `PATH` value) prints for `ccid capabilities`: `None` when there is no ccid or it
-/// cannot be started, an empty list when it fails (a ccid older than the subcommand), else its output.
-pub fn ccid_capabilities(path: Option<&std::ffi::OsStr>) -> Option<String> {
-    let ccid = find_on(path, "ccid")?;
-    // Started as every other command of cidr: only the allowlisted environment, nothing that carries a secret.
-    let output = Command::new(ccid)
-        .env_clear()
-        .envs(allowed_environment())
-        .arg("capabilities")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    Some(if output.status.success() {
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    } else {
-        String::new()
-    })
 }
 
 fn git_head(repo: &Path) -> Result<String> {
@@ -295,7 +145,6 @@ impl Job {
             dependencies: security.dependencies,
             config,
             sha,
-            runtime: BuildRuntime::Wrap,
         })
     }
 
@@ -365,7 +214,7 @@ impl Job {
             (PROGRAM_ENV.into(), self.config.name.clone()),
             ("CIDR_BIN".into(), exe),
         ];
-        environment.extend(transition_aliases(&environment, self.config.library));
+        environment.extend(transition_aliases(&environment));
         environment.extend(
             REPRODUCIBLE_BUILD
                 .iter()
@@ -377,40 +226,11 @@ impl Job {
     /// Run a declared command (argv, no shell) in the repository root. The command sees the allowlisted environment
     /// ([`allowed_environment`]) and the release variables, never a credential, and runs in its own process group: the
     /// deadline, and the end of the command, stop everything it started. `true` when it passed.
-    ///
-    /// A build command (the release build, and a leg's command, which run the same way) is wrapped in
-    /// `ccid runtime-run --repo . -- <argv...>` when the repository's `.ci/ccid.toml` declares a non-empty
-    /// `[runtime]` (`tools`) or a `[toolchain]`, so the tools the repository declares are provisioned for the
-    /// release exactly as for verify and are never re-declared in a release script (see [`runtime_wrapped`]).
-    /// The seal command is not wrapped: it edits the staged draft's manifests, it does not build.
     fn run_command(&self, argv: &[String], extra: &[(String, String)]) -> Result<bool> {
-        self.run_command_wrapped(argv, extra, false)
-    }
-
-    /// [`Job::run_command`] for the build-shaped commands (the release build and a leg's command): wrapped in
-    /// `ccid runtime-run` when the repository declares `[runtime]` and this host is unix ([`wraps_build`]).
-    fn run_build_command(&self, argv: &[String], extra: &[(String, String)]) -> Result<bool> {
-        self.run_command_wrapped(argv, extra, true)
-    }
-
-    fn run_command_wrapped(
-        &self,
-        argv: &[String],
-        extra: &[(String, String)],
-        build: bool,
-    ) -> Result<bool> {
         let deadline = std::env::var("CIDR_RELEASE_DEADLINE")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(COMMAND_DEADLINE);
-        let wrapped;
-        let wrap = build && self.runtime.wraps(&self.repo);
-        let argv = if wrap {
-            wrapped = runtime_run_argv(argv);
-            &wrapped
-        } else {
-            argv
-        };
         let (program, arguments) = argv
             .split_first()
             .ok_or_else(|| refused("a release command is empty"))?;
@@ -422,9 +242,6 @@ impl Job {
             .envs(allowed_environment())
             .envs(extra.iter().cloned())
             .stdin(Stdio::null());
-        if wrap {
-            command.envs(self.runtime.extra_environment());
-        }
         own_group(&mut command);
         let mut child = command
             .spawn()
@@ -456,10 +273,9 @@ impl Job {
 }
 
 /// One transition (F14): every `CIDR_RELEASE_<X>` pair whose `<X>` is in [`TRANSITION_ALIASES`] also as
-/// `CCID_RELEASE_<X>` with the same value, plus `CCID_RELEASE_KIND` naming the program's kind. Pairs
-/// `environment()` did not build (its `PROGRAM` and `CIDR_BIN` lines included) get no alias, and no other
-/// `CCID_` name is produced.
-fn transition_aliases(pairs: &[(String, String)], library: bool) -> Vec<(String, String)> {
+/// `CCID_RELEASE_<X>` with the same value, plus `CCID_RELEASE_KIND=binary`. Pairs `environment()` did not build
+/// (its `PROGRAM` and `CIDR_BIN` lines included) get no alias, and no other `CCID_` name is produced.
+fn transition_aliases(pairs: &[(String, String)]) -> Vec<(String, String)> {
     let mut aliases: Vec<(String, String)> = pairs
         .iter()
         .filter_map(|(name, value)| {
@@ -469,46 +285,8 @@ fn transition_aliases(pairs: &[(String, String)], library: bool) -> Vec<(String,
                 .then(|| (format!("CCID_RELEASE_{suffix}"), value.clone()))
         })
         .collect();
-    aliases.push((
-        "CCID_RELEASE_KIND".into(),
-        if library { "library" } else { "binary" }.into(),
-    ));
+    aliases.push(("CCID_RELEASE_KIND".into(), "binary".into()));
     aliases
-}
-
-/// Whether a build command is wrapped in `ccid runtime-run`: the repository declares `[runtime]` and the host
-/// running the command is unix. `runtime-run`, like the runtime itself, exists on unix only, so a leg on another
-/// host runs its command unchanged; `unix` is `cfg!(unix)` of the cidr that runs it (a parameter for the tests).
-fn wraps_build(repo: &Path, unix: bool) -> bool {
-    unix && declares_runtime(repo)
-}
-
-/// Whether the repository's `.ci/ccid.toml` declares a `[runtime]` table: exactly the condition on which `job-run`
-/// and `runtime-run` provision (a `[runtime]` without `tools` still gets its state, locks and fleet rules; a
-/// `[toolchain]` without `[runtime]` is not read by either), so cidr's decision cannot drift from what ccid does.
-/// A manifest that does not parse as TOML is not wrapped: the build runs as it always did, and ccid (which reads the
-/// same file) reports a malformed manifest when it runs.
-fn declares_runtime(repo: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(repo.join(".ci/ccid.toml")) else {
-        return false;
-    };
-    let Ok(document) = text.parse::<toml::Table>() else {
-        return false;
-    };
-    document.get("runtime").is_some_and(toml::Value::is_table)
-}
-
-/// The argv a wrapped build command runs: `ccid runtime-run --repo . -- <build argv...>`.
-fn runtime_run_argv(argv: &[String]) -> Vec<String> {
-    let mut wrapped = vec![
-        "ccid".to_owned(),
-        "runtime-run".to_owned(),
-        "--repo".to_owned(),
-        ".".to_owned(),
-        "--".to_owned(),
-    ];
-    wrapped.extend(argv.iter().cloned());
-    wrapped
 }
 
 /// The command leads a process group of its own (Unix), so that what it starts can be stopped with it.
@@ -547,14 +325,7 @@ fn kill_group(pid: u32) {
 /// secret. Everything else of the process environment is dropped (an allowlist, never a list of names to strip).
 /// The channel copies are paths, no secret: a check the build runs (`ccid check`) reads fleet data from them to float
 /// branch-tracking first-party git dependencies, and fails closed without them (cidr run 46).
-/// `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT` (the runner's state and toolchains, so a wrapped build's
-/// runtime is the one verify uses), `CI_TIMEOUT` (its lock wait, a number) and `CI_REPOSITORY_URL` (the URL
-/// `job-run` keys the repository's state by, so `runtime-run` keys it the same way and not by the checkout's
-/// `origin` text): runner paths, a number and a URL, no credential. `CCID_SCRATCH_ROOT` (the owner-only scratch root a
-/// runner slot provides, a path) reaches the checks a build runs, so ccid's job scratch lands there and not under a
-/// world-writable `/tmp`. `CCID_RUNTIME_PROVISIONED` (the publish host's provisioned runtimes, a path) reaches a wrapped
-/// spool build, whose `ccid runtime-run` then uses only what is provisioned there.
-const ALLOWED_NAMES: [&str; 24] = [
+const ALLOWED_NAMES: [&str; 18] = [
     "PATH",
     "HOME",
     "USER",
@@ -569,12 +340,6 @@ const ALLOWED_NAMES: [&str; 24] = [
     "TEMP",
     "SOURCE_DATE_EPOCH",
     "CI",
-    "CI_CACHE_ROOT",
-    "CI_TOOLCHAIN_ROOT",
-    "CI_TIMEOUT",
-    "CI_REPOSITORY_URL",
-    "CCID_SCRATCH_ROOT",
-    "CCID_RUNTIME_PROVISIONED",
     "XDG_CACHE_HOME",
     "CIDR_CHANNEL_FILE",
     "CCID_CHANNEL_FILE",
@@ -697,132 +462,6 @@ fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-/// Run `tool <flag>` with `environment` and return its first line, trimmed; `None` when the tool is absent or fails.
-fn tool_version_in(
-    tool: &str,
-    flag: &str,
-    environment: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> Option<String> {
-    let output = Command::new(tool)
-        .arg(flag)
-        .env_clear()
-        .envs(environment.iter().cloned())
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next()?.trim();
-    (!line.is_empty()).then(|| line.to_owned())
-}
-
-/// The toolchain a library build runs with, recorded beside its packages for `promote` (and compared by `release
-/// spool`): each tool only when present, and ccid's version when the build command starts with it. When the build is
-/// wrapped in `ccid runtime-run` ([`wraps_build`]) the tools are probed through the same wrapper, so the record names
-/// the runtime's tools that build the packages, not the host's; ccid itself is the wrapper and is probed directly.
-pub fn toolchain_of(repo: &Path, build: &[String], runtime: &BuildRuntime) -> record::Toolchain {
-    let mut environment = allowed_environment();
-    environment.extend(runtime.extra_environment());
-    toolchain_with(repo, build, runtime.wraps(repo), environment)
-}
-
-/// [`toolchain_of`] with the wrap decision and the environment named (tests).
-fn toolchain_with(
-    repo: &Path,
-    build: &[String],
-    wrapped: bool,
-    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
-) -> record::Toolchain {
-    let ccid = if build.first().map(String::as_str) == Some("ccid") {
-        tool_version_in("ccid", "source-revision", &environment)
-            .or_else(|| tool_version_in("ccid", "--version", &environment))
-    } else {
-        None
-    };
-    if wrapped {
-        let mut found = versions_in_runtime(repo, &environment);
-        return record::Toolchain {
-            cargo: found.remove("cargo"),
-            npm: found.remove("npm"),
-            python: found.remove("python3"),
-            ccid,
-        };
-    }
-    record::Toolchain {
-        cargo: tool_version_in("cargo", "--version", &environment),
-        npm: tool_version_in("npm", "--version", &environment),
-        python: tool_version_in("python3", "--version", &environment),
-        ccid,
-    }
-}
-
-/// The probe [`versions_in_runtime`] runs inside `ccid runtime-run`: one `<tool>\t<first line>` per tool whose
-/// `--version` succeeds, nothing for one that is absent or fails (as [`tool_version`]).
-const RUNTIME_PROBE: &str = r#"for tool in cargo npm python3; do
-  if version=$("$tool" --version 2>/dev/null); then
-    printf '%s\t%s\n' "$tool" "$(printf '%s\n' "$version" | head -n 1)"
-  fi
-done"#;
-
-/// `cargo`, `npm` and `python3` versions as the wrapped build sees them: one `ccid runtime-run` of
-/// [`RUNTIME_PROBE`] in the repository (a single extra runtime preparation). A failed run names no tool.
-fn versions_in_runtime(
-    repo: &Path,
-    environment: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> std::collections::BTreeMap<String, String> {
-    let argv = runtime_run_argv(&["sh".into(), "-c".into(), RUNTIME_PROBE.into()]);
-    let Some((program, arguments)) = argv.split_first() else {
-        return Default::default();
-    };
-    let Ok(output) = Command::new(program)
-        .args(arguments)
-        .current_dir(repo)
-        .env_clear()
-        .envs(environment.iter().cloned())
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return Default::default();
-    };
-    if !output.status.success() {
-        return Default::default();
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (tool, version) = line.split_once('\t')?;
-            let version = version.trim();
-            (!version.is_empty()).then(|| (tool.to_owned(), version.to_owned()))
-        })
-        .collect()
-}
-
-/// Write the toolchain file a library build leaves beside its packages (draft-only, like a scratch file).
-fn write_toolchain(dir: &Path, toolchain: &record::Toolchain) -> Result<()> {
-    let mut text = serde_json::to_string_pretty(toolchain)?;
-    text.push('\n');
-    fs::write(dir.join(TOOLCHAIN_FILE), text)?;
-    Ok(())
-}
-
-/// Read the toolchain file a library build left; a missing or malformed one is refused, naming the file.
-pub fn read_toolchain(dir: &Path) -> Result<record::Toolchain> {
-    let path = dir.join(TOOLCHAIN_FILE);
-    let bytes = fs::read(&path).map_err(|error| {
-        refused(format!(
-            "the build left no readable {TOOLCHAIN_FILE} ({}): {error}",
-            path.display()
-        ))
-    })?;
-    serde_json::from_slice(&bytes).map_err(|error| {
-        refused(format!(
-            "{TOOLCHAIN_FILE} is not a toolchain record: {error}"
-        ))
-    })
-}
-
 fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let names = snapshot(dir)?;
     if names.is_empty() {
@@ -855,51 +494,10 @@ fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
         .collect())
 }
 
-/// The files a library build must leave and may leave: exactly the declared package files (with the version put
-/// in), plus cidr's own toolchain file beside them. A missing or an extra file is refused.
-pub fn library_files(job: &Job) -> Result<Vec<String>> {
-    let version = job.plan.version.to_string();
-    let mut out: Vec<String> = job
-        .config
-        .packages
-        .iter()
-        .map(|package| package_file(&package.file, &version))
-        .collect();
-    if job.config.packages.iter().any(|p| p.registry == "aur") {
-        // The AUR's recipe sits beside its sources as PKGBUILD and .SRCINFO in the spool; in the release the
-        // declared file names are the assets, so nothing extra is expected here.
-    }
-    out.push(TOOLCHAIN_FILE.to_owned());
-    Ok(out)
-}
-
-/// [`library_files`]' check on what `collect` found: exactly the declared package files and the toolchain file.
-fn require_library_files(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<()> {
-    let expected = library_files(job)?;
-    for name in &expected {
-        if name != TOOLCHAIN_FILE && !files.contains_key(name) {
-            return Err(refused(format!(
-                "the build left no {name}, a package file this library release holds: a missing package file is refused"
-            )));
-        }
-    }
-    for name in files.keys() {
-        if !expected.contains(name) {
-            return Err(refused(format!(
-                "the build left {name}, which this library release does not hold: the assets are exactly the declared package files, plus {SUMS} and {RECORD}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// The platforms of the plan are resolved before anything is built (`Job::load`); what the build must leave is every asset
 /// of a platform that no leg produces: an OS with a leg gets its asset from the leg (or the build), the others only from
 /// the build, so a build that forgets one is refused here, before anything reaches the forge.
 fn require_built_assets(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<()> {
-    if job.config.library {
-        return require_library_files(job, files);
-    }
     for platform in &job.plan.platforms {
         if job.config.legs.contains_key(super::os_of(platform)) {
             continue;
@@ -928,19 +526,8 @@ pub fn build(repo: &Path, program: Option<&str>, out: &Path) -> Result<ExitCode>
 
 /// [`build`] for a caller that is not the command line: `true` when the build command passed and left its files.
 pub fn build_files(repo: &Path, program: Option<&str>, out: &Path) -> Result<bool> {
-    build_files_with(repo, program, out, BuildRuntime::Wrap)
-}
-
-/// [`build_files`] with the runtime the build meets named (the publish host's spool: [`spool_runtime`]).
-pub fn build_files_with(
-    repo: &Path,
-    program: Option<&str>,
-    out: &Path,
-    runtime: BuildRuntime,
-) -> Result<bool> {
     require_tokenless()?;
-    let mut job = Job::load(repo, program, None)?;
-    job.runtime = runtime;
+    let job = Job::load(repo, program, None)?;
     eprintln!("cidr release: {}", describe(&job));
     if out.exists() && fs::read_dir(out)?.next().is_some() {
         return Err(refused(format!(
@@ -951,17 +538,8 @@ pub fn build_files_with(
     let files_dir = out.join("files");
     fs::create_dir_all(&files_dir)?;
     let extra = job.environment(&files_dir);
-    // A library's toolchain is taken before its build runs, as the build sees it (inside the runtime when the build
-    // is wrapped), so the record can name it.
-    let toolchain = job
-        .config
-        .library
-        .then(|| toolchain_of(&job.repo, &job.config.build, &job.runtime));
-    if !job.run_build_command(&job.config.build, &extra)? {
+    if !job.run_command(&job.config.build, &extra)? {
         return Ok(false);
-    }
-    if let Some(toolchain) = &toolchain {
-        write_toolchain(&files_dir, toolchain)?;
     }
     let files = collect(&files_dir)?;
     require_built_assets(&job, &files)?;
@@ -1108,12 +686,6 @@ fn leg_info(work: &Path, job: &Job, os: &str) -> Result<LegInfo> {
 }
 
 fn leg_command(job: &Job, os: &str) -> Result<Vec<String>> {
-    if job.config.library {
-        return Err(refused(format!(
-            "library program {} has no legs: a library is one build with no platform legs",
-            job.config.name
-        )));
-    }
     job.config
         .legs
         .get(os)
@@ -1191,7 +763,7 @@ pub fn leg_run(repo: &Path, program: Option<&str>, os: &str, work: &Path) -> Res
         "CIDR_RELEASE_IN".into(),
         work.join("in").display().to_string(),
     ));
-    if !job.run_build_command(&argv, &extra)? {
+    if !job.run_command(&argv, &extra)? {
         return Ok(ExitCode::from(1));
     }
     fs::write(work.join("ran.ok"), marker_text(os, &job.sha))?;
@@ -1384,27 +956,6 @@ fn verify_public(
             "the {SUMS} of {public} does not cover its files"
         )));
     }
-    if job.config.library {
-        // A repeat must still hold exactly the declared package files.
-        let names: Vec<String> = release.files.iter().map(|f| f.name.clone()).collect();
-        for name in library_files(job)? {
-            if name != TOOLCHAIN_FILE && !names.contains(&name) {
-                return Err(refused(format!(
-                    "the public release {public} does not hold {name}, a package file of this library release"
-                )));
-            }
-        }
-        for name in &names {
-            if name != SUMS
-                && name != RECORD
-                && !library_files(job)?.iter().any(|expected| expected == name)
-            {
-                return Err(refused(format!(
-                    "the public release {public} holds {name}, which this library release does not"
-                )));
-            }
-        }
-    }
     Ok(sums)
 }
 
@@ -1482,44 +1033,14 @@ pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> 
             }
         }
     }
-    if job.config.library {
-        // The draft must hold exactly the declared package files and the toolchain file, nothing else.
-        let held: Vec<&str> = draft
-            .release()
-            .files
-            .iter()
-            .map(|file| file.name.as_str())
-            .collect();
-        for name in library_files(&job)? {
-            if !held.contains(&name.as_str()) {
-                return Err(refused(format!(
-                    "the draft does not hold {name}, a package file of this library release: nothing is promoted"
-                )));
-            }
-        }
-        for name in &held {
-            if !library_files(&job)?
-                .iter()
-                .any(|expected| expected == *name)
-            {
-                return Err(refused(format!(
-                    "the draft holds {name}, which this library release does not: the assets are exactly the declared package files"
-                )));
-            }
-        }
-    }
     let dir = work.join("draft");
     if dir.exists() && fs::read_dir(&dir)?.next().is_some() {
         return Err(refused(format!("{} is not empty", dir.display())));
     }
     fs::create_dir_all(&dir)?;
     for file in &draft.release().files {
-        // The record is cidr's own and is written again by `promote`; the seal never sees it. A library's toolchain
-        // file is fetched too (it is scratch, but `promote` reads the toolchain from it).
-        if is_marker(&file.name)
-            || (job.config.is_scratch(&file.name) && file.name != TOOLCHAIN_FILE)
-            || file.name == RECORD
-        {
+        // The record is cidr's own and is written again by `promote`; the seal never sees it.
+        if is_marker(&file.name) || job.config.is_scratch(&file.name) || file.name == RECORD {
             continue;
         }
         draft.fetch(&file.name, &dir.join(&file.name))?;
@@ -1619,11 +1140,10 @@ pub fn promote(
             draft.put(&dir.join(name))?;
         }
     }
-    // The record of the release: every file as it is now, and the asset of every platform of the plan. A
-    // library's toolchain file is draft-only: it feeds the record's toolchain and is not an asset.
+    // The record of the release: every file as it is now, and the asset of every platform of the plan.
     let mut files = record::Files::new();
     for (name, sha) in &after {
-        if name != SUMS && name != RECORD && !(job.config.library && name == TOOLCHAIN_FILE) {
+        if name != SUMS && name != RECORD {
             files.insert(
                 name.clone(),
                 (fs::metadata(dir.join(name))?.len(), sha.clone()),
@@ -1634,31 +1154,19 @@ pub fn promote(
         artifacts_of(&job, platform)?;
     }
     let repository = format!("{}/{}", forge.repo.owner, forge.repo.name);
-    let toolchain = if job.config.library {
-        read_toolchain(&dir)?
-    } else {
-        record::Toolchain::default()
-    };
-    let release_record = record::build_with_toolchain(
+    let release_record = record::build(
         &job.config,
         &job.plan,
         &job.sha,
         forge.base(),
         &repository,
         &files,
-        toolchain,
     )?;
     fs::write(dir.join(RECORD), release_record.to_json()?)?;
     draft.put(&dir.join(RECORD))?;
     let after = snapshot(&dir)?;
-    // The checksum file covers every file as it is now, so it comes last. A library's toolchain file is not
-    // covered: it leaves the draft with the scratch files before the release is public.
-    let sums_map: BTreeMap<String, String> = after
-        .iter()
-        .filter(|(name, _)| !(job.config.library && *name == TOOLCHAIN_FILE))
-        .map(|(name, sha)| (name.clone(), sha.clone()))
-        .collect();
-    let sums = sums_text(&sums_map);
+    // The checksum file covers every file as it is now, so it comes last.
+    let sums = sums_text(&after);
     let sums_path = dir.join(SUMS);
     fs::write(&sums_path, &sums)?;
     let current = draft::sha256_file(&sums_path)?;
@@ -1669,10 +1177,6 @@ pub fn promote(
     draft.reload()?;
     let mut expected: BTreeMap<String, u64> = BTreeMap::new();
     for name in after.keys().chain([&SUMS.to_owned()]) {
-        // A library's toolchain file is draft-only: it fed the record and leaves with the scratch files.
-        if job.config.library && name == TOOLCHAIN_FILE {
-            continue;
-        }
         expected.insert(name.clone(), fs::metadata(dir.join(name))?.len());
     }
     // The legs' markers and the scratch files are in the draft, and not in the release.
@@ -1746,15 +1250,11 @@ pub fn preflight_command(
 ) -> Result<ExitCode> {
     let job = Job::load(repo, program, commit)?;
     preflight(&job, forge)?;
-    if job.config.library {
-        println!("{} may proceed. It has no platforms.", describe(&job));
-    } else {
-        println!(
-            "{} may proceed. Platforms: {}.",
-            describe(&job),
-            job.plan.platforms.join(" ")
-        );
-    }
+    println!(
+        "{} may proceed. Platforms: {}.",
+        describe(&job),
+        job.plan.platforms.join(" ")
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1832,8 +1332,7 @@ pub fn sums(dir: &Path) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `cidr release version` and `cidr release platforms`. A library has no platforms: `platforms` prints nothing for
-/// it (the least surprising shape: an empty platform list, not an error).
+/// `cidr release version` and `cidr release platforms`.
 pub fn describe_version(repo: &Path, program: Option<&str>, platforms: bool) -> Result<ExitCode> {
     let (config, _) = select_program(repo, program)?;
     let plan = config.plan_here(version::read(repo, &config.version)?)?;
@@ -1947,12 +1446,6 @@ mod tests {
             "CIDR_CHANNEL_FILE",
             "CCID_CHANNEL_FILE",
             "CCID_FLEET_FILE",
-            "CI_CACHE_ROOT",
-            "CI_TOOLCHAIN_ROOT",
-            "CI_TIMEOUT",
-            "CI_REPOSITORY_URL",
-            "CCID_SCRATCH_ROOT",
-            "CCID_RUNTIME_PROVISIONED",
         ] {
             assert!(allowed_name(name), "{name}");
         }
@@ -1972,268 +1465,6 @@ mod tests {
         ] {
             assert!(!allowed_name(name), "{name}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_spool_runtime_is_the_publish_hosts_explicit_setting() {
-        let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().join("plain");
-        let declared = dir.path().join("declared");
-        for (repo, body) in [
-            (&plain, ""),
-            (&declared, "[runtime]\ntools = [\"python3\"]\n"),
-        ] {
-            std::fs::create_dir_all(repo.join(".ci")).unwrap();
-            std::fs::write(
-                repo.join(".ci/ccid.toml"),
-                format!("schema = 1\nproject = \"p\"\n{body}"),
-            )
-            .unwrap();
-        }
-        let url = "https://forge.example/o/p.git";
-        let refusal = |result: Result<BuildRuntime>| match result {
-            Err(crate::Error::Refused(message)) => message,
-            other => panic!("expected a refusal, got {other:?}"),
-        };
-        let full = || Some("runtime-run\nruntime-provision\nruntime-provisioned\n".to_owned());
-        let unasked = || -> Option<String> { panic!("ccid is asked only for provisioned") };
-        // A repository whose build is never wrapped builds as it always did, whatever the setting.
-        assert_eq!(
-            spool_runtime(&plain, url, None, None, unasked).unwrap(),
-            BuildRuntime::Bare
-        );
-        assert_eq!(
-            spool_runtime(&plain, url, Some("provisioned"), None, unasked).unwrap(),
-            BuildRuntime::Bare
-        );
-        // One that declares [runtime] needs the explicit setting: no silent fallback.
-        let message = refusal(spool_runtime(&declared, url, None, None, full));
-        assert!(
-            message.contains("CIDR_SPOOL_RUNTIME is not set"),
-            "{message}"
-        );
-        assert!(message.contains("CIDR_SPOOL_RUNTIME=bare"), "{message}");
-        let message = refusal(spool_runtime(&declared, url, Some(""), None, full));
-        assert!(
-            message.contains("CIDR_SPOOL_RUNTIME is not set"),
-            "{message}"
-        );
-        assert_eq!(
-            spool_runtime(&declared, url, Some("bare"), None, unasked).unwrap(),
-            BuildRuntime::Bare
-        );
-        let message = refusal(spool_runtime(
-            &declared,
-            url,
-            Some("provisioned"),
-            None,
-            full,
-        ));
-        assert!(
-            message.contains("needs CCID_RUNTIME_PROVISIONED"),
-            "{message}"
-        );
-        // The provisioned directory must be one.
-        let provisioned_dir = dir.path().join("provisioned");
-        let message = refusal(spool_runtime(
-            &declared,
-            url,
-            Some("provisioned"),
-            provisioned_dir.to_str(),
-            full,
-        ));
-        assert!(message.contains("is not a directory"), "{message}");
-        std::fs::create_dir_all(&provisioned_dir).unwrap();
-        let p = provisioned_dir.to_str();
-        // The ccid on PATH, asked through `ccid capabilities`: fakes that stand for no ccid, a ccid older than the
-        // subcommand (it fails), one without the offline mode, and one with it.
-        let fake = |name: &str, script: &str| {
-            let bin = dir.path().join(name);
-            std::fs::create_dir_all(&bin).unwrap();
-            let ccid = bin.join("ccid");
-            std::fs::write(&ccid, format!("#!/bin/sh\n{script}\n")).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&ccid, std::fs::Permissions::from_mode(0o755)).unwrap();
-            // A test running in parallel may fork while the script is still open for writing here: the start then
-            // fails with ETXTBSY until that child execs, so a fake that cannot start yet is asked again.
-            (0..100).find_map(|_| {
-                let answer = ccid_capabilities(Some(bin.as_os_str()));
-                if answer.is_none() {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                answer
-            })
-        };
-        let empty = dir.path().join("no-ccid");
-        std::fs::create_dir_all(&empty).unwrap();
-        assert_eq!(ccid_capabilities(Some(empty.as_os_str())), None);
-        assert_eq!(ccid_capabilities(None), None);
-        let message = refusal(spool_runtime(
-            &declared,
-            url,
-            Some("provisioned"),
-            p,
-            || None,
-        ));
-        assert!(
-            message.contains(
-                "needs a ccid on PATH that reports the offline mode (runtime-provisioned)"
-            ),
-            "{message}"
-        );
-        let old = fake(
-            "old",
-            "echo \"error: unrecognized subcommand '$1'\" >&2; exit 2",
-        );
-        assert_eq!(old.as_deref(), Some(""));
-        let without = fake(
-            "without",
-            "[ \"$1\" = capabilities ] || exit 9; printf 'runtime-run\\nruntime-provision\\n'",
-        );
-        for capabilities in [old, without] {
-            let message = refusal(spool_runtime(
-                &declared,
-                url,
-                Some("provisioned"),
-                p,
-                || capabilities.clone(),
-            ));
-            assert!(
-                message.contains("does not report the offline mode"),
-                "{message}"
-            );
-        }
-        let with = fake(
-            "with",
-            "[ \"$1\" = capabilities ] || exit 9; printf 'runtime-run\\nruntime-provision\\nruntime-provisioned\\n'",
-        );
-        assert_eq!(
-            spool_runtime(&declared, url, Some("provisioned"), p, || with).unwrap(),
-            BuildRuntime::Provisioned {
-                repository_url: url.into()
-            }
-        );
-        // Another value is refused by name, also where nothing would be wrapped.
-        for repo in [&plain, &declared] {
-            let message = refusal(spool_runtime(repo, url, Some("wrap"), None, unasked));
-            assert!(
-                message.contains("CIDR_SPOOL_RUNTIME is \"wrap\""),
-                "{message}"
-            );
-        }
-        // Bare never wraps; the other two wrap a declared repository, and only a provisioned one hands over its URL.
-        assert!(!BuildRuntime::Bare.wraps(&declared));
-        assert!(BuildRuntime::Wrap.wraps(&declared));
-        let provisioned = BuildRuntime::Provisioned {
-            repository_url: url.into(),
-        };
-        assert!(provisioned.wraps(&declared));
-        assert!(!provisioned.wraps(&plain));
-        assert_eq!(
-            provisioned.extra_environment(),
-            vec![("CI_REPOSITORY_URL".into(), url.into())]
-        );
-        assert!(BuildRuntime::Wrap.extra_environment().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_wrapped_librarys_toolchain_is_probed_inside_the_runtime() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        let runtime_tools = dir.path().join("runtime-tools");
-        let repo = dir.path().join("repo");
-        for d in [&bin, &runtime_tools, &repo] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let script = |path: &Path, body: &str| {
-            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        // A stub npm exists only where the fake ccid's runtime puts it; the fake ccid implements
-        // `runtime-run --repo . -- argv` by running argv with that directory first on PATH, and logs the call.
-        script(&runtime_tools.join("npm"), "echo 10.9.9-runtime");
-        let log = dir.path().join("ccid.log");
-        script(
-            &bin.join("ccid"),
-            &format!(
-                "printf '%s\\n' \"$1 $2 $3 $4\" >> {log}\n[ \"$1\" = runtime-run ] || exit 9\nshift 4\nPATH={tools}:$PATH exec \"$@\"",
-                log = log.display(),
-                tools = runtime_tools.display()
-            ),
-        );
-        let environment = vec![(
-            std::ffi::OsString::from("PATH"),
-            std::ffi::OsString::from(format!("{}:/usr/bin:/bin", bin.display())),
-        )];
-        let build = vec!["sh".to_owned(), "build.sh".into()];
-        let wrapped = toolchain_with(&repo, &build, true, environment.clone());
-        assert_eq!(
-            wrapped.npm.as_deref(),
-            Some("10.9.9-runtime"),
-            "the runtime's npm is recorded"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            "runtime-run --repo . --\n",
-            "one runtime-run for all probes"
-        );
-        // Unwrapped, the same tools are the host's: the runtime's npm is not seen.
-        let host = toolchain_with(&repo, &build, false, environment.clone());
-        assert_ne!(
-            host.npm.as_deref(),
-            Some("10.9.9-runtime"),
-            "the host's npm, not the runtime's"
-        );
-        // A runtime-run that fails names no tool (the build would fail the same way).
-        script(&bin.join("ccid"), "exit 1");
-        let failed = toolchain_with(&repo, &build, true, environment);
-        assert_eq!(
-            (failed.cargo, failed.npm, failed.python),
-            (None, None, None)
-        );
-    }
-
-    #[test]
-    fn a_build_is_wrapped_in_runtime_run_exactly_when_ccid_provisions_a_runtime() {
-        // The exact argv cidr passes to ccid for a wrapped build.
-        assert_eq!(
-            runtime_run_argv(&["cargo".into(), "build".into()]),
-            vec!["ccid", "runtime-run", "--repo", ".", "--", "cargo", "build"]
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        let manifest = |body: &str| {
-            std::fs::write(
-                repo.join(".ci/ccid.toml"),
-                format!("schema = 1\nproject = \"p\"\n{body}"),
-            )
-            .unwrap();
-        };
-        assert!(!wraps_build(repo, true), "no manifest: unwrapped");
-        std::fs::create_dir_all(repo.join(".ci")).unwrap();
-        // (body, wrapped): `[runtime]` is the condition, as for job-run's provisioning.
-        for (body, wrapped) in [
-            ("", false),
-            ("[toolchain]\nnightly = true\n", false),
-            ("[runtime]\n", true),
-            ("[runtime]\ntools = []\n", true),
-            ("[runtime]\ntools = [\"python3\"]\n", true),
-            (
-                "[runtime]\ntools = [\"python3\"]\n[toolchain]\nnightly = true\n",
-                true,
-            ),
-            ("runtime = \"python3\"\n", false),
-        ] {
-            manifest(body);
-            assert_eq!(wraps_build(repo, true), wrapped, "unix, {body:?}");
-            // A host without runtime-run (not unix) never wraps.
-            assert!(!wraps_build(repo, false), "not unix, {body:?}");
-        }
-        std::fs::write(repo.join(".ci/ccid.toml"), "not toml [[[").unwrap();
-        assert!(!wraps_build(repo, true), "unparseable: unwrapped");
     }
 
     #[test]
@@ -2265,13 +1496,7 @@ mod tests {
         .iter()
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
         .collect();
-        let aliases = transition_aliases(&pairs, false);
-        assert_eq!(
-            transition_aliases(&pairs, true)
-                .iter()
-                .find(|(name, _)| name == "CCID_RELEASE_KIND"),
-            Some(&("CCID_RELEASE_KIND".to_owned(), "library".to_owned()))
-        );
+        let aliases = transition_aliases(&pairs);
         let held: BTreeMap<String, String> = pairs.iter().cloned().collect();
         // Every alias carries its `CIDR_RELEASE_*` value, `KIND` is `binary`, and nothing else appears.
         for suffix in TRANSITION_ALIASES {

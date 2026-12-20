@@ -470,12 +470,6 @@ fn plan_channel<'a>(
                 adopt: spec.adopt,
             }))]
         }
-        "jsr" => vec![Planned::Done(
-            format!("jsr:{}", config.name),
-            Outcome::Unsupported(
-                "dry run, not published: the jsr channel has no publisher in this cidr yet (a repair item), nothing is published to it".to_owned(),
-            ),
-        )],
         other => vec![Planned::Done(
             format!("{other}:{}", config.name),
             Outcome::Unsupported(format!(
@@ -529,8 +523,7 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
     )?;
     let record = verified.record;
 
-    // The release table, read as data at the tagged commit. A pin file it names is read from the same commit, so
-    // the upstream name this unit resolves is the one that commit pinned (this unit holds no checkout).
+    // The release table, read as data at the tagged commit.
     let declared = forge
         .api
         .file(&forge.repo, ".ci/release.toml", &verified.commit)?
@@ -540,20 +533,7 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
                 repository, verified.commit
             ))
         })?;
-    let api = &forge.api;
-    let commit = &verified.commit;
-    let release = decl::parse_with(&String::from_utf8_lossy(&declared), &|pin| match api.file(
-        &forge.repo,
-        pin,
-        commit,
-    )? {
-        Some(bytes) => Ok(Some(String::from_utf8(bytes).map_err(|error| {
-            refused(format!(
-                "the pin file {pin:?} at {commit} is not text: {error}"
-            ))
-        })?)),
-        None => Ok(None),
-    })?;
+    let release = decl::parse(&String::from_utf8_lossy(&declared))?;
     let config = release
         .programs
         .iter()
@@ -566,41 +546,6 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             ))
         })?
         .clone();
-    // A library record must name exactly the table's packages, in declaration order, and hold exactly their files.
-    if config.library {
-        let declared: Vec<(String, String, String)> = config
-            .packages
-            .iter()
-            .map(|p| {
-                (
-                    p.registry.clone(),
-                    p.name.clone(),
-                    crate::release::package_file(&p.file, &record.version),
-                )
-            })
-            .collect();
-        let named: Vec<(String, String, String)> = record
-            .packages
-            .iter()
-            .map(|p| (p.registry.clone(), p.name.clone(), p.file.clone()))
-            .collect();
-        if declared != named {
-            return Err(refused(format!(
-                "the release record of {} names the packages {:?}, the table declares {:?}: a library record the table does not declare is refused",
-                record.tag, named, declared
-            )));
-        }
-        let mut assets: Vec<String> = record.assets.iter().map(|a| a.name.clone()).collect();
-        assets.sort();
-        let mut wanted: Vec<String> = declared.iter().map(|(_, _, file)| file.clone()).collect();
-        wanted.sort();
-        if assets != wanted {
-            return Err(refused(format!(
-                "the release record of {} holds the assets {:?}, the table's package files are {:?}",
-                record.tag, assets, wanted
-            )));
-        }
-    }
     // The record is a file of the release, which a job of the repository can write: the version that goes to a registry is
     // the one in the name of the tag the owner signed (the gate above), by the table's own rule for a tag, and the product is
     // the table's.
@@ -643,9 +588,6 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             &package_channels,
             &record.version,
         )?)?;
-        if config.library {
-            opened.same_bytes_as_record(&record)?;
-        }
         eprintln!(
             "cidr release publish: gate spool: {} is the build unit's, for {}",
             from.dir.display(),
@@ -678,26 +620,8 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
     let work = tempfile::Builder::new()
         .prefix("publish-")
         .tempdir_in(&options.state)?;
-    // A library publishes its packages in the order `packages` lists them (dependency order comes from the table);
-    // a binary keeps the channel order the permit plan gives.
-    let planned_channels: Vec<String> = if config.library {
-        let mut order: Vec<String> = Vec::new();
-        for package in &config.packages {
-            if channels.contains(&package.registry) && !order.contains(&package.registry) {
-                order.push(package.registry.clone());
-            }
-        }
-        for channel in &channels {
-            if !order.contains(channel) {
-                order.push(channel.clone());
-            }
-        }
-        order
-    } else {
-        channels.clone()
-    };
     let mut planned: Vec<Planned<'_>> = Vec::new();
-    for channel in &planned_channels {
+    for channel in &channels {
         planned.extend(plan_channel(
             channel,
             &forge,
@@ -709,22 +633,6 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             work.path(),
             spool.as_ref(),
         ));
-    }
-    if config.library {
-        // Within a channel, destinations follow the record's (the table's) declaration order too.
-        let rank = |id: &str| -> (usize, String) {
-            let name = id.split(':').nth(1).unwrap_or("");
-            let pos = record
-                .packages
-                .iter()
-                .position(|p| p.name == name)
-                .unwrap_or(usize::MAX);
-            (pos, id.to_owned())
-        };
-        planned.sort_by_key(|planned| match planned {
-            Planned::Destination(destination) => rank(&destination.id()),
-            Planned::Done(id, _) => rank(id),
-        });
     }
 
     let journal_api = forge.api_as(forge_token.expose())?;
@@ -761,95 +669,6 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
         run: &options.run,
         context: &context,
     };
-
-    // A library's packages go one after another, in declaration order: a package that did not complete stops the
-    // later ones of this program (the journal records each, and the later ones are left alone, unrecorded).
-    if config.library {
-        let order: Vec<String> = planned
-            .iter()
-            .map(|planned| match planned {
-                Planned::Destination(destination) => destination.id(),
-                Planned::Done(id, _) => id.clone(),
-            })
-            .collect();
-        let index = |id: &str| {
-            order
-                .iter()
-                .position(|candidate| candidate == id)
-                .unwrap_or(usize::MAX)
-        };
-        let mut outcomes: Vec<(String, Outcome)> = Vec::new();
-        for planned_item in &planned {
-            match planned_item {
-                Planned::Done(id, outcome) => {
-                    if !options.dry_run {
-                        let _ = sink.attempt(&journal::Entry {
-                            repository: context.repository.clone(),
-                            tag: context.tag.clone(),
-                            commit: context.commit.clone(),
-                            destination: id.clone(),
-                            registry: id.split(':').next().unwrap_or("").to_owned(),
-                            name: id.clone(),
-                            version: String::new(),
-                            expected: String::new(),
-                            observed: None,
-                            outcome: outcome.label().to_owned(),
-                            detail: format!("{outcome:?}"),
-                            not_before: None,
-                            uploaded: false,
-                            run: options.run.clone(),
-                            time: unix_now(),
-                        });
-                    }
-                    outcomes.push((id.clone(), outcome.clone()));
-                }
-                Planned::Destination(destination) => {
-                    let outcome = engine::publish(destination.as_ref(), &env);
-                    let id = destination.id();
-                    outcomes.push((id, outcome));
-                }
-            }
-            let stopped = outcomes.iter().any(|(_, outcome)| {
-                matches!(
-                    outcome,
-                    Outcome::Stopped(_) | Outcome::Failed(_) | Outcome::Deferred { .. }
-                )
-            });
-            if stopped {
-                // The later packages of this program are not attempted at all.
-                let _ = index;
-                break;
-            }
-        }
-        let report = Report {
-            commit: verified.commit.clone(),
-            outcomes,
-        };
-        if !options.dry_run {
-            let (state, text) = match report.exit_code() {
-                EXIT_DONE => (StatusState::Success, "release-publish: done".to_owned()),
-                EXIT_DEFERRED => (
-                    StatusState::Pending,
-                    "release-publish: a destination asks to be tried later".to_owned(),
-                ),
-                _ => (
-                    StatusState::Failure,
-                    "release-publish: a destination stopped or failed (see the journal)".to_owned(),
-                ),
-            };
-            let _ = forge.api.set_status(
-                &forge.repo,
-                &verified.commit,
-                &cidf::NewStatus {
-                    state,
-                    context: "release-publish".to_owned(),
-                    description: text,
-                    target_url: None,
-                },
-            );
-        }
-        return Ok(report);
-    }
 
     // Every destination at once: independent registries never wait for each other (the ledger orders those that share one).
     let outcomes: Vec<(String, Outcome)> = std::thread::scope(|scope| {

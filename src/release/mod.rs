@@ -60,21 +60,17 @@ pub const CHANNELS: [&str; 9] = [
 
 /// The name of the machine-readable record of a release, written by `promote` into the release.
 pub const RECORD: &str = "release-record.json";
-/// The draft-only file a library build leaves beside its packages: the toolchain that built them. `promote` reads it
-/// into the record and deletes it from the draft before the sums, like a scratch file; it is never an asset.
-pub const TOOLCHAIN_FILE: &str = "toolchain.json";
 
 /// The asset a platform's template names for `version`.
 pub fn artifact_name(template: &str, version: &str) -> String {
     template.replace("{version}", version)
 }
 
-/// The file an `artifacts` entry names for `version` (an upstream bundle keeps its resolved name: the pin file it
-/// named, if any, was read and its placeholders filled when the table was read, see [`crate::decl`]).
+/// The file an `artifacts` entry names for `version` (an upstream bundle keeps its name).
 pub fn entry_name(entry: &ArtifactEntry, version: &str) -> String {
     match entry {
         ArtifactEntry::Own(template) => artifact_name(template, version),
-        ArtifactEntry::Upstream { name, .. } => name.clone(),
+        ArtifactEntry::Upstream(name) => name.clone(),
     }
 }
 
@@ -119,8 +115,6 @@ fn plain_platform(platform: &str) -> bool {
 
 /// The declaration's own rules.
 pub fn validate(config: &Config) -> Result<()> {
-    // A library is validated by the rules below with its empty platforms and no artifacts; its channels and
-    // packages carry the extra library rules ([`validate_library`]).
     if config.kind != "binary" {
         return Err(refused(format!(
             "program {} has kind {}, not binary",
@@ -195,12 +189,12 @@ pub fn validate(config: &Config) -> Result<()> {
         )));
     }
     let all = config.declared_platforms();
-    if all.is_empty() && !config.library {
+    if all.is_empty() {
         return Err(refused(format!(
             "program {name} declares no platform (platforms or supported)"
         )));
     }
-    if config.supported.is_empty() && !config.library && !all.iter().any(|p| p == BASE_PLATFORM) {
+    if config.supported.is_empty() && !all.iter().any(|p| p == BASE_PLATFORM) {
         return Err(refused(format!(
             "program {name}: platforms must list {BASE_PLATFORM}: every release holds it"
         )));
@@ -242,45 +236,6 @@ pub fn validate(config: &Config) -> Result<()> {
     }
     validate_artifacts(config, &all)?;
     validate_channels(config)?;
-    Ok(())
-}
-
-/// The library rules: the synthesized declaration must hold no platform machinery and every channel that takes a
-/// file must name one; `jsr` (and what already goes without a package) may stand without one.
-pub fn validate_library(config: &Config) -> Result<()> {
-    let name = &config.name;
-    if !config.library {
-        return Err(refused(format!("program {name} is not a library program")));
-    }
-    if !config.platforms.is_empty()
-        || !config.supported.is_empty()
-        || !config.artifacts.is_empty()
-        || !config.legs.is_empty()
-        || config.seal.is_some()
-        || !config.manifests.is_empty()
-        || config.homebrew.is_some()
-        || config.scoop.is_some()
-    {
-        return Err(refused(format!(
-            "library program {name}: platforms, supported, artifacts, legs, seal, manifests, homebrew and scoop are refused: a library has no platforms, its only files are its packages"
-        )));
-    }
-    if config.packages.is_empty() {
-        return Err(refused(format!(
-            "library program {name} declares no packages: packages names the files its build leaves for the registries"
-        )));
-    }
-    validate(config)?;
-    // Every channel that takes its bytes from a package file needs one; jsr publishes the repository's files as
-    // today (a dry run), and a channel that already goes without a package (forge, typst) needs none either.
-    for channel in &config.channels {
-        let needs = !matches!(channel.as_str(), "forge" | "jsr" | "typst");
-        if needs && !config.packages.iter().any(|p| &p.registry == channel) {
-            return Err(refused(format!(
-                "library program {name}: channels names {channel} and no package is declared for it: a channel with no package is refused (except jsr)"
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -425,13 +380,10 @@ fn validate_artifacts(config: &Config, platforms: &[String]) -> Result<()> {
                         )));
                     }
                 }
-                ArtifactEntry::Upstream { name: template, .. } => {
-                    // The reader resolves a pinned name before validation runs, so a `{` still here is a table
-                    // built without the reader (as in tests): today's refusal. A resolved name holds no `{` and
-                    // reaches the plain-name check below as any other file.
+                ArtifactEntry::Upstream(template) => {
                     if template.contains('{') {
                         return Err(refused(format!(
-                            "program {name}: artifacts.{platform}: the upstream name {template:?} holds a placeholder but names no pin: an upstream entry without pin holds no placeholder"
+                            "program {name}: artifacts.{platform}: the upstream name {template:?} holds no placeholder"
                         )));
                     }
                 }
@@ -609,15 +561,6 @@ impl Config {
     /// What `version` releases. A program with `supported` follows the release-platforms catalog (`tiers`); one with
     /// `platforms` keeps the older rule (a patch is `linux-x86_64` alone, every other version all platforms).
     pub fn plan(&self, version: version::Version, tiers: Option<&tiers::Tiers>) -> Result<Plan> {
-        // A library holds no platform and runs no leg: one build, its package files are the release.
-        if self.library {
-            return Ok(Plan {
-                class: version.class(),
-                version,
-                platforms: Vec::new(),
-                legs: Vec::new(),
-            });
-        }
         let platforms = if !self.supported.is_empty() {
             let tiers = tiers.ok_or_else(|| {
                 refused("a program that declares `supported` needs the release-platforms catalog")
@@ -921,43 +864,6 @@ mod tests {
         ] {
             assert!(validate(&config(bad)).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn a_pinned_upstream_name_is_checked_as_a_plain_name_once_resolved() {
-        // In the real flow the reader resolves the pinned name (see decl.rs) before validate runs; here the
-        // resolved entry is built directly. A pin value that leaves the name unplain is refused, and a plain
-        // resolved name passes and is what every later step names.
-        let resolved = |name: &str| {
-            let mut c = config(
-                "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }] }\n",
-            );
-            for entries in c.artifacts.values_mut() {
-                for entry in entries {
-                    *entry = ArtifactEntry::Upstream {
-                        name: name.to_owned(),
-                        pin: None,
-                    };
-                }
-            }
-            c
-        };
-        assert!(validate(&resolved("seaweedfs-cw-4.51/linux-amd64.tar.gz")).is_err());
-        assert!(validate(&resolved("SHA256SUMS")).is_err());
-        let ok = resolved("seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz");
-        validate(&ok).unwrap();
-        assert_eq!(
-            ok.artifact_names("linux-x86_64", "1.2.3"),
-            Some(vec!["seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()])
-        );
-        // Still carrying its pin (never read): the placeholder refusal names it.
-        let pinned = config(
-            "platforms = [\"linux-x86_64\"]\nartifacts = { linux-x86_64 = [{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }] }\n",
-        );
-        assert!(validate(&pinned)
-            .unwrap_err()
-            .to_string()
-            .contains("no pin"));
     }
 
     #[test]

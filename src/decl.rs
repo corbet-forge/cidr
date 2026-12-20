@@ -1,9 +1,9 @@
 //! Reader for the using repository's `.ci/release.toml`.
 //!
-//! The `worker`, `binary` and `library` program kinds are understood by this version. Programs of any other kind are
-//! skipped and reported; unknown keys inside a `worker`, `binary` or `library` program are refused.
+//! The `worker` and `binary` program kinds are understood by this version. Programs of any other kind are skipped and
+//! reported; unknown keys inside a `worker` or `binary` program are refused.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use serde::Deserialize;
@@ -116,11 +116,9 @@ pub struct BinaryDecl {
     pub notes: Option<String>,
     /// The assets a user installs on each platform: platform -> one file name or a list of them. An own file name
     /// holds `{version}` for the released version (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`); a
-    /// `{ upstream = "<name>" }` entry pins an upstream bundle under its own name, and one that also names
-    /// `pin = "<file>"` takes each `{key}` of its name from that shell-style pin file when the table is read, so the
-    /// pin file is the one place the bundle's version lives. Every declared platform needs at least one entry;
-    /// promotion refuses a release whose plan holds a platform without all of its entries, and the release record
-    /// names each file with its platform.
+    /// `{ upstream = "<name>" }` entry pins an upstream bundle under its own name. Every declared platform needs at
+    /// least one entry; promotion refuses a release whose plan holds a platform without all of its entries, and the
+    /// release record names each file with its platform.
     #[serde(deserialize_with = "de_artifacts")]
     pub artifacts: std::collections::BTreeMap<String, Vec<ArtifactEntry>>,
     /// Where the release goes besides the forge: `crates`, `npm`, `pypi`, `jsr`, `aur`, `homebrew`, `scoop`, `typst`, `deb`.
@@ -147,42 +145,6 @@ pub struct BinaryDecl {
     /// `product = true` (set by the reader, never declared).
     #[serde(skip)]
     pub product: Option<String>,
-    /// Whether this declaration was written as a `library` program (set by the reader, never declared): it has no
-    /// platforms and its only files are the declared `packages`.
-    #[serde(skip)]
-    pub library: bool,
-}
-
-/// The declaration of one `library` program: one build, and the package files it leaves are the release. The reader
-/// turns it into a [`BinaryDecl`] with [`BinaryDecl::library`] set, empty platforms and no artifacts, so that the
-/// release flow, the spool and publication read one shape.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LibraryDecl {
-    /// The program's name: the product name when the repository declares several library programs.
-    pub name: String,
-    /// Program kind; always `"library"` here.
-    pub kind: String,
-    /// The version file: `Cargo.toml`, `package.json` or `pyproject.toml` (a path inside the repository).
-    pub version: String,
-    /// The command (argv, no shell); it leaves the package files in `$CIDR_RELEASE_DIR`.
-    pub build: Vec<String>,
-    /// Where the release goes besides the forge: `crates`, `npm`, `pypi`, `jsr`, `aur`, `typst` and any other channel
-    /// the channel rules allow for packages. `cidr release publish` publishes these in `packages` order.
-    #[serde(default)]
-    pub channels: Vec<String>,
-    /// The package files of the package channels, in publish order: which file the program's `build` leaves is the
-    /// package of which registry. A channel with no package is refused, except `jsr` (and what already goes without one).
-    #[serde(default)]
-    pub packages: Vec<PackageDecl>,
-    /// A file of the repository whose text is the body of the release (default: one generated line).
-    #[serde(default)]
-    pub notes: Option<String>,
-    /// Whether this single library program releases as a product (`build-<name>-<commit>`, `<name>-v<version>`); with
-    /// several library programs every program is a product and `product = false` is refused. Absent keeps the old rule:
-    /// a product only when several library programs are declared.
-    #[serde(default, rename = "product")]
-    pub declared_product: Option<bool>,
 }
 
 /// One entry of a platform's `artifacts`: an own file name (with `{version}`) or a pinned upstream bundle.
@@ -190,29 +152,21 @@ pub struct LibraryDecl {
 pub enum ArtifactEntry {
     /// An own file name; `{version}` stands for the released version.
     Own(String),
-    /// A pinned upstream bundle. `name` holds no placeholder once the table has been read: a `{key}` it held was
-    /// replaced from the pin file `pin` names (relative to the repository root) at read time, and `pin` is then
-    /// spent (`None`). An entry declared without `pin` keeps its plain name throughout.
-    Upstream {
-        /// The bundle's name (before resolution, a template with `{key}` placeholders).
-        name: String,
-        /// The pin file the placeholders come from, until the table is read and they are replaced.
-        pin: Option<String>,
-    },
+    /// A pinned upstream bundle, under its own name (no placeholder).
+    Upstream(String),
 }
 
 impl ArtifactEntry {
-    /// The name template of this entry, or the pinned (once read, resolved) name of an upstream bundle.
+    /// The name template of this entry, or the pinned name itself for an upstream bundle.
     pub fn template(&self) -> &str {
         match self {
-            ArtifactEntry::Own(template) => template,
-            ArtifactEntry::Upstream { name, .. } => name,
+            ArtifactEntry::Own(template) | ArtifactEntry::Upstream(template) => template,
         }
     }
 
     /// Whether this entry is an upstream bundle.
     pub fn is_upstream(&self) -> bool {
-        matches!(self, ArtifactEntry::Upstream { .. })
+        matches!(self, ArtifactEntry::Upstream(_))
     }
 }
 
@@ -245,33 +199,16 @@ impl ArtifactEntry {
         match value {
             toml::Value::String(name) => Ok(ArtifactEntry::Own(name)),
             toml::Value::Table(table) => {
-                // `upstream` alone, or `upstream` with its `pin`: a table of no other keys.
-                if !table.contains_key("upstream")
-                    || table.keys().any(|key| key != "upstream" && key != "pin")
-                {
-                    return Err(
-                        "an artifacts entry table must hold upstream, and pin alone besides it"
-                            .to_owned(),
-                    );
+                if table.len() != 1 {
+                    return Err("an artifacts entry table must hold upstream alone".to_owned());
                 }
                 let name = table
                     .get("upstream")
                     .and_then(toml::Value::as_str)
                     .ok_or_else(|| {
-                        "an artifacts entry table must hold upstream alone (and pin beside it)"
-                            .to_owned()
+                        "an artifacts entry table must hold upstream alone".to_owned()
                     })?;
-                let pin = match table.get("pin") {
-                    None => None,
-                    Some(toml::Value::String(pin)) => Some(pin.clone()),
-                    Some(_) => {
-                        return Err("an artifacts entry's pin must be a file name".to_owned());
-                    }
-                };
-                Ok(ArtifactEntry::Upstream {
-                    name: name.to_owned(),
-                    pin,
-                })
+                Ok(ArtifactEntry::Upstream(name.to_owned()))
             }
             _ => Err("an artifacts entry is a file name or { upstream = \"<name>\" }".to_owned()),
         }
@@ -395,8 +332,6 @@ pub struct ProgramDecl {
     pub worker: Option<WorkerDecl>,
     /// Parsed binary declaration when `kind` is `"binary"`.
     pub binary: Option<BinaryDecl>,
-    /// Parsed library declaration when `kind` is `"library"` (a binary declaration with no platforms).
-    pub library: Option<LibraryDecl>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -429,139 +364,17 @@ fn parse_raw(text: &str) -> Result<RawFile> {
 /// Read `<repo_root>/.ci/release.toml` and return every declared program.
 ///
 /// Worker programs are validated like [`load_worker`]; programs of other kinds
-/// keep only their name and kind. An upstream entry that names a `pin` is resolved here, once, against the pin file
-/// relative to `repo_root`, so every later step sees the bundle's resolved name.
+/// keep only their name and kind.
 pub fn load(repo_root: &Path) -> Result<ReleaseDecl> {
-    build(read_raw(repo_root)?, Some(repo_root))
+    build(read_raw(repo_root)?)
 }
 
 /// The same from the text of a `.ci/release.toml` read as data (the publisher reads it from the forge at the released commit).
-///
-/// A `pin` entry cannot be resolved from text alone: without a repository (or a reader, see [`parse_with`]) it is
-/// refused, naming the pin file.
 pub fn parse(text: &str) -> Result<ReleaseDecl> {
-    build(parse_raw(text)?, None)
+    build(parse_raw(text)?)
 }
 
-/// [`parse`] with the pin files read through `read_pin` (the pin path, relative to the repository root): the publisher
-/// fetches each pin file from the forge at the released commit, so the name it resolves is the one that commit pinned.
-pub fn parse_with(
-    text: &str,
-    read_pin: &dyn Fn(&str) -> Result<Option<String>>,
-) -> Result<ReleaseDecl> {
-    build_with_pins(parse_raw(text)?, read_pin)
-}
-
-/// [`build`] reading its pin files from a checkout at `repo_root`.
-fn build(raw: RawFile, repo_root: Option<&Path>) -> Result<ReleaseDecl> {
-    build_with_pins(raw, &|pin| {
-        let Some(repo_root) = repo_root else {
-            return Err(Error::Refused(format!(
-                "the upstream pin {pin:?} cannot be read: this table was read as data, without a checkout (parse_with reads the pin from the forge at the released commit)"
-            )));
-        };
-        let path = repo_root.join(pin);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(Some(text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(Error::Failed(format!(
-                "cannot read the pin file {}: {error}",
-                path.display()
-            ))),
-        }
-    })
-}
-
-/// Check a `pin` path: relative to the repository root, holding no `..`. Refused naming the pin file.
-fn check_pin(pin: &str, program: &str, platform: &str) -> Result<()> {
-    let refused = |why: &str| {
-        Err(Error::Refused(format!(
-            "program {program}: artifacts.{platform}: the pin {pin:?} {why}"
-        )))
-    };
-    if pin.is_empty() {
-        return refused("is empty");
-    }
-    let path = Path::new(pin);
-    if path.is_absolute() {
-        return refused("is absolute: a pin file is relative to the repository root");
-    }
-    for component in path.components() {
-        match component {
-            Component::Normal(_) | Component::CurDir => {}
-            _ => {
-                return refused("holds .. or a root component: it must stay inside the repository");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The values of a pin file, parsed by cidl's `pinfile`: the one strict parser
-/// the release tools share (see that crate for the rules).
-fn parse_pin_file(text: &str, pin: &str) -> Result<pinfile::Pin> {
-    pinfile::parse(pin, text).map_err(|error| Error::Refused(error.to_string()))
-}
-
-/// Resolve every upstream entry that names a `pin` against its pin file, through `read_pin`: each `{key}` of the
-/// upstream name is replaced by that key's value from the pin file (`{version}` is the pin's `version` key, never
-/// the released version). The parse and the resolution are cidl's `pinfile` (see that crate for the rules).
-/// Refused here, naming the file and the key: a pin that is absolute, holds `..` or is missing, and a `{` in an
-/// upstream name without `pin`. An entry without `pin` and without placeholders is unchanged.
-fn resolve_upstreams(
-    binary: &mut BinaryDecl,
-    read_pin: &dyn Fn(&str) -> Result<Option<String>>,
-) -> Result<()> {
-    let program = binary.name.clone();
-    // One read per pin file, however many entries (or platforms) name it.
-    let mut texts: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for (platform, entries) in &mut binary.artifacts {
-        for entry in entries {
-            let ArtifactEntry::Upstream { name, pin } = entry else {
-                continue;
-            };
-            let Some(pin) = pin.clone() else {
-                if name.contains('{') {
-                    return Err(Error::Refused(format!(
-                        "program {program}: artifacts.{platform}: the upstream name {name:?} holds a placeholder but names no pin: an upstream entry without pin holds no placeholder (name the pin file whose keys fill it, e.g. {{ upstream = \"<name-with-{{key}}>\", pin = \"<file>\" }})"
-                    )));
-                }
-                continue;
-            };
-            check_pin(&pin, &program, platform)?;
-            let text = match texts.entry(pin.clone()) {
-                std::collections::btree_map::Entry::Occupied(held) => held.into_mut(),
-                std::collections::btree_map::Entry::Vacant(slot) => slot.insert(read_pin(&pin)?),
-            };
-            let Some(text) = text.as_deref() else {
-                return Err(Error::Refused(format!(
-                    "program {program}: artifacts.{platform}: the pin file {pin:?} is missing: the upstream name {name:?} takes its placeholders from it"
-                )));
-            };
-            let pin_values = parse_pin_file(text, &pin)?;
-            // pinfile names the file in its own errors; cidr's program and platform context is kept in front of
-            // it only where the parser did not already name the file and the key.
-            let refuse = |error: pinfile::Error| {
-                Error::Refused(format!("program {program}: artifacts.{platform}: {error}"))
-            };
-            *name = pin_values.resolve(name).map_err(&refuse)?;
-        }
-    }
-    // Resolved: the pin is spent, so no later step re-reads (or re-checks) the file.
-    for entries in binary.artifacts.values_mut() {
-        for entry in entries {
-            if let ArtifactEntry::Upstream { pin, .. } = entry {
-                *pin = None;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn build_with_pins(
-    raw: RawFile,
-    read_pin: &dyn Fn(&str) -> Result<Option<String>>,
-) -> Result<ReleaseDecl> {
+fn build(raw: RawFile) -> Result<ReleaseDecl> {
     let mut seen = HashSet::new();
     let mut programs = Vec::with_capacity(raw.program.len());
     for (index, value) in raw.program.iter().enumerate() {
@@ -593,9 +406,6 @@ fn build_with_pins(
                     "invalid binary program {name} in release.toml: {err}"
                 ))
             })?;
-            // Resolved once, here, before validation: every step after this one (the build-dir check, upload, the
-            // record assets, `cidr release platforms`) sees the bundle's resolved name.
-            resolve_upstreams(&mut binary, read_pin)?;
             validate_binary(&binary)?;
             binary.product = None;
             Some(binary)
@@ -613,73 +423,28 @@ fn build_with_pins(
         } else {
             None
         };
-        let library = if kind == "library" {
-            let library: LibraryDecl = value.clone().try_into().map_err(|err| {
-                // `deny_unknown_fields` names the key: a binary-only key (platforms, artifacts, ...) is refused here.
-                Error::Refused(format!(
-                    "invalid library program {name} in release.toml: {err}"
-                ))
-            })?;
-            validate_library(&library)?;
-            Some(library)
-        } else {
-            None
-        };
-        // A library becomes a binary declaration with no platforms, the only files its packages: the release flow,
-        // the spool and publication then need no second shape. The library text itself is kept for the refusals above.
-        let binary = if let Some(library) = &library {
-            Some(BinaryDecl {
-                name: library.name.clone(),
-                kind: "binary".to_owned(),
-                version: library.version.clone(),
-                platforms: Vec::new(),
-                supported: Vec::new(),
-                build: library.build.clone(),
-                legs: Default::default(),
-                seal: None,
-                manifests: Vec::new(),
-                // The toolchain file is a draft-only asset: it rides from build to promote and leaves before the sums.
-                scratch: vec![crate::release::TOOLCHAIN_FILE.to_owned()],
-                receipts: Vec::new(),
-                receipt_identity: Vec::new(),
-                notes: library.notes.clone(),
-                artifacts: Default::default(),
-                channels: library.channels.clone(),
-                packages: library.packages.clone(),
-                homebrew: None,
-                scoop: None,
-                declared_product: library.declared_product,
-                product: None,
-                library: true,
-            })
-        } else {
-            binary
-        };
         programs.push(ProgramDecl {
             name: name.to_owned(),
             kind: kind.to_owned(),
             worker,
             binary,
-            library,
         });
     }
     // Several binary programs are products: each releases under its own name. A single program may declare
-    // `product = true` to release as a product too; `product = false` beside several programs is refused. A library
-    // counts with the binaries here: both share the tag space `v<version>`.
+    // `product = true` to release as a product too; `product = false` beside several programs is refused.
     let several = programs.iter().filter(|p| p.binary.is_some()).count() > 1;
     for program in &mut programs {
         if let Some(binary) = &mut program.binary {
-            let what = if binary.library { "library" } else { "binary" };
             if several && binary.declared_product == Some(false) {
                 return Err(Error::Refused(format!(
-                    "{what} program {}: product = false cannot be honoured beside several such programs: each is a product",
+                    "binary program {}: product = false cannot be honoured beside several binary programs: each is a product",
                     binary.name
                 )));
             }
             if several || binary.declared_product == Some(true) {
                 if !crate::release::plain_product(&binary.name) {
                     return Err(Error::Refused(format!(
-                        "{what} program {}: with several such programs each is a product, and a product name is lowercase letters and digits, starting with a letter (not promote, windows or macos)",
+                        "binary program {}: with several binary programs each is a product, and a product name is lowercase letters and digits, starting with a letter (not promote, windows or macos)",
                         binary.name
                     )));
                 }
@@ -824,51 +589,6 @@ fn validate(worker: &WorkerDecl) -> Result<()> {
 
 fn validate_binary(binary: &BinaryDecl) -> Result<()> {
     crate::release::validate(binary)
-}
-
-/// The library rules the release flow's own validation cannot see (it reads the synthesized declaration).
-fn validate_library(library: &LibraryDecl) -> Result<()> {
-    let name = &library.name;
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        || name.starts_with('.')
-    {
-        return Err(Error::Refused(format!(
-            "library program {name:?} is not a program name (letters, digits, `.`, `_` and `-`)"
-        )));
-    }
-    if library.packages.is_empty() {
-        return Err(Error::Refused(format!(
-            "library program {name} declares no packages: packages names the files its build leaves for the registries: an empty packages list is refused"
-        )));
-    }
-    // The synthesized binary declaration is validated by the same channel and package rules as a binary's.
-    let synthesized = BinaryDecl {
-        name: name.clone(),
-        kind: "binary".to_owned(),
-        version: library.version.clone(),
-        platforms: Vec::new(),
-        supported: Vec::new(),
-        build: library.build.clone(),
-        legs: Default::default(),
-        seal: None,
-        manifests: Vec::new(),
-        scratch: vec![crate::release::TOOLCHAIN_FILE.to_owned()],
-        receipts: Vec::new(),
-        receipt_identity: Vec::new(),
-        notes: library.notes.clone(),
-        artifacts: Default::default(),
-        channels: library.channels.clone(),
-        packages: library.packages.clone(),
-        homebrew: None,
-        scoop: None,
-        declared_product: library.declared_product,
-        product: None,
-        library: true,
-    };
-    crate::release::validate_library(&synthesized)
 }
 
 pub(crate) fn check_argv(argv: &[String], key: &str, name: &str) -> Result<()> {
@@ -1188,101 +908,6 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
         assert!(load(tmp.path()).unwrap_err().to_string().contains("build"));
     }
 
-    const LIBRARY: &str = r#"
-[[program]]
-name = "lib"
-kind = "library"
-version = "Cargo.toml"
-build = ["sh", "-c", "true"]
-channels = ["crates", "jsr"]
-packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }]
-"#;
-
-    #[test]
-    fn reads_a_library_program_as_a_binary_without_platforms() {
-        let release = parse(&format!("schema = 1\n{LIBRARY}")).unwrap();
-        let library = release.programs[0].library.as_ref().unwrap();
-        assert_eq!(library.kind, "library");
-        let binary = release.programs[0].binary.as_ref().unwrap();
-        assert!(binary.library);
-        assert!(
-            binary.platforms.is_empty() && binary.artifacts.is_empty() && binary.legs.is_empty()
-        );
-        assert_eq!(binary.public_tag(&"1.2.3"), "v1.2.3");
-        assert_eq!(binary.draft_prefix(), "build-");
-        // A library beside a binary shares the tag space: both are products.
-        let both = format!("schema = 1\n{LIBRARY}{BINARY}");
-        let release = parse(&both).unwrap();
-        assert_eq!(
-            release.programs[0]
-                .binary
-                .as_ref()
-                .unwrap()
-                .product
-                .as_deref(),
-            Some("lib")
-        );
-        assert_eq!(
-            release.programs[1]
-                .binary
-                .as_ref()
-                .unwrap()
-                .product
-                .as_deref(),
-            Some("prog")
-        );
-    }
-
-    #[test]
-    fn refuses_every_library_refusal() {
-        let refused = |extra: &str, needle: &str| {
-            let text = format!("schema = 1\n{LIBRARY}{extra}");
-            let error = parse(&text).unwrap_err().to_string();
-            assert!(error.contains(needle), "{extra}: {error}");
-        };
-        for (extra, needle) in [
-            ("platforms = [\"linux-x86_64\"]\n", "platforms"),
-            ("supported = [\"linux-x64\"]\n", "supported"),
-            ("artifacts = { linux-x86_64 = \"x\" }\n", "artifacts"),
-            ("legs = { macos = [\"m\"] }\n", "legs"),
-            ("seal = [\"s\"]\n", "seal"),
-            ("manifests = [\"m.json\"]\n", "manifests"),
-            ("homebrew = { description = \"D\", homepage = \"https://x.example\", license = \"MIT\" }\n", "homebrew"),
-            ("scoop = { description = \"D\", homepage = \"https://x.example\", license = \"MIT\" }\n", "scoop"),
-            ("surprise = true\n", "surprise"),
-        ] {
-            refused(extra, needle);
-        }
-        // An empty packages list, a channel with no package, and a package for a channel not listed.
-        let empty = LIBRARY.replace(
-            "packages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n",
-            "",
-        );
-        assert!(parse(&format!("schema = 1\n{empty}"))
-            .unwrap_err()
-            .to_string()
-            .contains("no packages"));
-        let orphan = LIBRARY.replace(
-            "channels = [\"crates\", \"jsr\"]",
-            "channels = [\"crates\", \"npm\"]",
-        );
-        assert!(parse(&format!("schema = 1\n{orphan}"))
-            .unwrap_err()
-            .to_string()
-            .contains("no package"));
-        let stray = LIBRARY.replace("channels = [\"crates\", \"jsr\"]", "channels = [\"jsr\"]");
-        let error = parse(&format!("schema = 1\n{stray}"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("does not name crates"), "{error}");
-        // jsr alone with no package of its own is fine (it publishes the repository's files, as today).
-        let jsr_only = "schema = 1\n[[program]]\nname = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"true\"]\nchannels = [\"jsr\", \"crates\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n";
-        assert!(parse(jsr_only).is_ok());
-        // A library without a build is refused by the same rule as a binary's.
-        let no_build = "schema = 1\n[[program]]\nname = \"lib\"\nkind = \"library\"\nversion = \"Cargo.toml\"\nchannels = [\"crates\"]\npackages = [{ registry = \"crates\", name = \"lib\", file = \"lib-{version}.crate\" }]\n";
-        assert!(parse(no_build).unwrap_err().to_string().contains("build"));
-    }
-
     #[test]
     fn the_security_table_is_read_and_closed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1372,209 +997,5 @@ packages = [{ registry = "crates", name = "lib", file = "lib-{version}.crate" }]
             let error = load_worker(tmp.path(), "ui").unwrap_err().to_string();
             assert!(error.contains(message), "{extra}: {error}");
         }
-    }
-
-    const PINNED: &str = r#"
-[[program]]
-name = "cswd"
-kind = "binary"
-version = "Cargo.toml"
-platforms = ["linux-x86_64"]
-build = ["true"]
-artifacts = { linux-x86_64 = ["cswd-v{version}-linux-x86_64", { upstream = "seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz", pin = "patches/seaweedfs.pin" }] }
-"#;
-
-    const PIN: &str = "# the bundle this release ships beside its own binary\nversion=4.51\npatch_level=\"cw2\"\n";
-
-    fn write_pin(root: &Path, text: &str) {
-        std::fs::create_dir_all(root.join("patches")).unwrap();
-        std::fs::write(root.join("patches/seaweedfs.pin"), text).unwrap();
-    }
-
-    fn pinned() -> BinaryDecl {
-        let tmp = tempfile::tempdir().unwrap();
-        write_release(tmp.path(), &format!("schema = 1\n{PINNED}"));
-        write_pin(tmp.path(), PIN);
-        load(tmp.path()).unwrap().programs[0]
-            .binary
-            .clone()
-            .unwrap()
-    }
-
-    #[test]
-    fn an_upstream_name_takes_its_version_from_its_pin_file() {
-        // `{version}` is the pin's version key, not the released version.
-        let binary = pinned();
-        assert_eq!(
-            binary.artifact_names("linux-x86_64", "9.9.9"),
-            Some(vec![
-                "cswd-v9.9.9-linux-x86_64".to_owned(),
-                "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned(),
-            ])
-        );
-        // Changing the pin changes the name: the pin file is the one source.
-        let tmp = tempfile::tempdir().unwrap();
-        write_release(tmp.path(), &format!("schema = 1\n{PINNED}"));
-        write_pin(tmp.path(), "version=4.52\npatch_level=cw3\n");
-        let binary = load(tmp.path()).unwrap().programs[0]
-            .binary
-            .clone()
-            .unwrap();
-        assert_eq!(
-            binary.artifact_names("linux-x86_64", "9.9.9").unwrap()[1],
-            "seaweedfs-cw-4.52-cw3-linux-amd64.tar.gz"
-        );
-        // An upstream entry without a pin is unchanged.
-        let plain = "schema = 1\n[[program]]\nname = \"cswd\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = { linux-x86_64 = { upstream = \"seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz\" } }\n";
-        let binary = load_or_parse_plain(plain);
-        assert_eq!(
-            binary.artifact_names("linux-x86_64", "9.9.9"),
-            Some(vec!["seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()])
-        );
-    }
-
-    fn load_or_parse_plain(text: &str) -> BinaryDecl {
-        parse(text).unwrap().programs[0].binary.clone().unwrap()
-    }
-
-    #[test]
-    fn a_pin_entry_read_as_data_is_refused_without_a_reader() {
-        let error = parse(&format!("schema = 1\n{PINNED}"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("patches/seaweedfs.pin"), "{error}");
-        // With a reader (the publisher's, at the released commit) the same table resolves.
-        let release = parse_with(&format!("schema = 1\n{PINNED}"), &|pin| {
-            assert_eq!(pin, "patches/seaweedfs.pin");
-            Ok(Some(PIN.to_owned()))
-        })
-        .unwrap();
-        let binary = release.programs[0].binary.as_ref().unwrap();
-        assert_eq!(
-            binary.artifact_names("linux-x86_64", "0.0.1").unwrap()[1],
-            "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz"
-        );
-    }
-
-    #[test]
-    fn every_pin_refusal_names_the_file_and_the_key() {
-        let load_with = |pin: Option<&str>, body: &str| -> String {
-            let tmp = tempfile::tempdir().unwrap();
-            write_release(tmp.path(), body);
-            if let Some(text) = pin {
-                write_pin(tmp.path(), text);
-            }
-            load(tmp.path()).unwrap_err().to_string()
-        };
-        let table = |artifacts: &str| {
-            format!(
-                "schema = 1\n[[program]]\nname = \"cswd\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = {artifacts} }}\n"
-            )
-        };
-        // A `{key}` the pin file lacks.
-        let error = load_with(
-            Some(PIN),
-            &table("{ upstream = \"seaweedfs-cw-{version}-{tier}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
-        );
-        assert!(
-            error.contains("patches/seaweedfs.pin") && error.contains("tier"),
-            "{error}"
-        );
-        // A pin that is missing.
-        let error = load_with(
-            None,
-            &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
-        );
-        assert!(
-            error.contains("patches/seaweedfs.pin") && error.contains("missing"),
-            "{error}"
-        );
-        // A pin that is absolute, and one that holds `..`.
-        for pin in [
-            "/etc/seaweedfs.pin",
-            "../seaweedfs.pin",
-            "patches/../seaweedfs.pin",
-        ] {
-            let error = load_with(
-                Some(PIN),
-                &table(&format!("{{ upstream = \"seaweedfs-cw-{{version}}-linux-amd64.tar.gz\", pin = \"{pin}\" }}")),
-            );
-            assert!(error.contains(pin), "{pin}: {error}");
-        }
-        // A `{` in an upstream name without `pin` (today's rule).
-        let error = load_with(
-            None,
-            &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\" }"),
-        );
-        assert!(
-            error.contains("no pin") && error.contains("{version}"),
-            "{error}"
-        );
-        // The entry table holds no key besides upstream and pin.
-        for bad in [
-            "{ upstream = \"x.tar.gz\", pin = \"patches/seaweedfs.pin\", extra = 1 }",
-            "{ pin = \"patches/seaweedfs.pin\" }",
-            "{ upstream = 1, pin = \"patches/seaweedfs.pin\" }",
-        ] {
-            let error = load_with(Some(PIN), &table(bad));
-            assert!(error.contains("upstream"), "{bad}: {error}");
-        }
-        // A pin file line that is not key=value, and a key written twice.
-        let error = load_with(
-            Some("version 4.51\n"),
-            &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
-        );
-        assert!(
-            error.contains("patches/seaweedfs.pin") && error.contains("version 4.51"),
-            "{error}"
-        );
-        let error = load_with(
-            Some("version=4.51\nversion=4.52\n"),
-            &table("{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }"),
-        );
-        assert!(error.contains("twice"), "{error}");
-    }
-
-    #[test]
-    fn every_pinfile_bad_example_is_refused_through_load_with_the_parsers_message() {
-        for (case, text, upstream) in pinfile::BAD_EXAMPLES {
-            // The parser's own verdict first (parse, then resolve), so the message below can be compared to it.
-            let parser_message = pinfile::parse("patches/seaweedfs.pin", text)
-                .and_then(|pin| pin.resolve(upstream).map(|_| ()))
-                .unwrap_err()
-                .to_string();
-            let tmp = tempfile::tempdir().unwrap();
-            write_release(
-                tmp.path(),
-                &format!(
-                    "schema = 1\n[[program]]\nname = \"cswd\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = [{{ upstream = {:?}, pin = \"patches/seaweedfs.pin\" }}] }}\n",
-                    upstream
-                ),
-            );
-            write_pin(tmp.path(), text);
-            let error = load(tmp.path()).unwrap_err().to_string();
-            assert!(
-                error.contains(&parser_message),
-                "{case}: load said {error:?}, the parser said {parser_message:?}"
-            );
-        }
-        let (text, upstream) = pinfile::GOOD_EXAMPLE;
-        let tmp = tempfile::tempdir().unwrap();
-        write_release(
-            tmp.path(),
-            &format!(
-                "schema = 1\n[[program]]\nname = \"cswd\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = [{{ upstream = {:?}, pin = \"patches/seaweedfs.pin\" }}] }}\n",
-                upstream
-            ),
-        );
-        write_pin(tmp.path(), text);
-        let binary = load(tmp.path()).unwrap().programs[0]
-            .binary
-            .clone()
-            .unwrap();
-        assert_eq!(
-            binary.artifact_names("linux-x86_64", "9.9.9"),
-            Some(vec!["seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()])
-        );
     }
 }

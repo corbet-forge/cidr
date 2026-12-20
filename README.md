@@ -49,8 +49,9 @@ Keys of `kind = "worker"`:
 | `output` | no | `.cloudflare/output/v1` | `build-output` only: the output directory, relative to `dir`. |
 | `output_worker` | no | `default` | `build-output` only: which Worker of the output (`workers/<name>`). |
 
-Unknown keys inside a `worker` program are refused. Programs of the `binary` and `library` kinds are described
-below and are not built by `cidr worker`; programs of any other kind are ignored and reported as
+Unknown keys inside a `worker` program are refused. Programs of the `binary` kind are described
+below and are not built by `cidr worker`; programs of any other
+kind are ignored and reported as
 `skipped: kind <kind> is not built by this version`. Schema must be `1`.
 
 ## Build Output v1: a Worker without wrangler
@@ -353,7 +354,7 @@ notes = true                       # the release notes end with "Security and de
 | `product` | no | `product = true` makes even a single binary program a product: draft `build-<name>-<commit>`, tag `<name>-v<version>`; its name must be a product name. With several binary programs every program is a product, so `product = false` there is refused. Absent keeps the old rule. |
 | `version` | yes | The file the version is read from (a literal version; workspace inheritance is followed; dynamic versions are refused). |
 | `platforms` or `supported` | one of them | `platforms` lists every platform of a full release (`linux-x86_64` required): a patch builds `linux-x86_64` alone, a minor or major every platform. `supported` lists catalog ids (`linux-x64`, `macos-arm64`) and the release-platforms catalog decides which a release builds: a patch builds tier `vip`, a minor `vip` and `major`, a major everything. |
-| `artifacts` | yes | The files a user installs on each declared platform: platform to one name, or to a list of entries. An own entry is a name with `{version}` for the version and no other placeholder (a forgotten `{version}` is refused); an `{ upstream = "<name>" }` entry pins an upstream bundle under its plain name, with no placeholder at all, and one that also names `pin = "<file>"` takes each `{key}` of its name from that pin file when the table is read (see "An upstream bundle from its pin file" below), so the pin file is the one place the bundle's version lives. A platform with no entry (or an empty list) is refused when the program is read, and a name may appear only once in the whole program; a release whose plan holds a platform without all of its entries is refused at `stage` and `promote`. |
+| `artifacts` | yes | The files a user installs on each declared platform: platform to one name, or to a list of entries. An own entry is a name with `{version}` for the version and no other placeholder (a forgotten `{version}` is refused); an `{ upstream = "<name>" }` entry pins an upstream bundle under its plain name, with no placeholder at all. A platform with no entry (or an empty list) is refused when the program is read, and a name may appear only once in the whole program; a release whose plan holds a platform without all of its entries is refused at `stage` and `promote`. |
 | `build` | yes | The build command (argv). |
 | `legs` | per OS of `platforms` | The command each platform leg runs on its label (`windows`, `macos`). |
 | `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion and may only replace the declared manifests. |
@@ -361,37 +362,6 @@ notes = true                       # the release notes end with "Security and de
 
 A version is the file's `MAJOR.MINOR.PATCH` (no suffix, not `0.0.0`); its class (patch, minor, major) decides the
 platforms.
-
-#### An upstream bundle from its pin file
-
-A program that ships a pinned upstream bundle beside its own binary (`cswd` and `chqf` ship seaweedfs; `ck8s` and
-`chqs` ship drbd-reactor) names the bundle in `artifacts` with a `{key}` for each part of its name that a pin file
-already carries, and `pin` for the file:
-
-```toml
-artifacts = { linux-x86_64 = [{ upstream = "seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz", pin = "patches/seaweedfs.pin" }] }
-```
-
-```sh
-# patches/seaweedfs.pin — the file the build script sources
-version=4.51
-patch_level=cw2
-```
-
-The pin file is the shell-style file the build script already sources: `#` comment lines and `key=value` lines, a
-value optionally in double quotes. When the table is read, each `{key}` of the upstream name is replaced by that
-key's value from the pin file (read relative to the repository root; the publication unit reads it from the forge at
-the tagged commit), and every later step — the build-directory check, `upload`, the record's assets, `cidr release
-platforms` — sees the resolved name. `{version}` here is the pin's `version` key, not the released version (an
-upstream name never carried the release version). A pin bump changes one file and the asset name follows; there is
-no second copy in `release.toml` to miss, which used to fail only at release time ("the build left no ...").
-
-Refused, naming the pin file and the key: a `{key}` the pin file lacks; a `pin` that is absolute, holds `..` or is
-missing; a `{` in an upstream name without `pin` (an upstream name without `pin` holds no placeholder, as before);
-and a pin file line that is not `key=value`, or a key written twice. An `{ upstream = "<name>" }` entry without
-`pin` and without placeholders keeps working unchanged. The resolved name is checked like any other asset name (a
-plain name cidr does not keep for itself, and no two entries name the same file), so a pin value that would make
-the bundle's name unplain is refused when the table is read.
 
 ### Where the token lives
 
@@ -412,23 +382,10 @@ command, a leg's command, the seal command, and every build script and proc macr
 | `cidr release promote --work DIR` | yes | no |
 | `cidr release put`, `fetch`, `discard` | yes | no |
 
-A build command (the release build and a leg's command, which run the same way) is wrapped in
-`ccid runtime-run --repo . -- <build argv>` when the repository's `.ci/ccid.toml` declares a `[runtime]` table
-(the condition on which ccid's `job-run` provisions; a `[toolchain]` is read only with it) and the host is unix
-(`runtime-run`, like the runtime, is unix-only; a leg on another host runs its command unchanged), so the tools a
-repository declares there are provisioned for the release exactly as for verify and are never re-declared in a
-release script. Without `[runtime]`, the build command runs unchanged. The wrapped command therefore needs a `ccid` on `PATH` that carries
-`runtime-run`: the channel's ccid must carry `runtime-run` before a channel cidr that wraps is the
-channel's. `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT`, `CI_TIMEOUT` and `CI_REPOSITORY_URL` are allowlisted for the
-wrapped command, so its runtime state is the one verify uses (keyed by the same URL); the seal command (which edits
-the staged draft's manifests, it does not build) is not wrapped. `CCID_SCRATCH_ROOT`, the owner-only scratch root a
-runner slot provides, is allowlisted too, so the job scratch of a check a build runs lands there and not under a
-world-writable `/tmp`.
-
 Removing a variable from a child's environment is not isolation: a child of the same user reads its parent's initial
 environment (`/proc/<pid>/environ`). So the process that runs repository code never holds the token, and the command it
 runs gets an **allowlisted** environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`,
-`TMPDIR`, `TMP`, `TEMP`, `SOURCE_DATE_EPOCH`, `CI`, `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT`, `CI_TIMEOUT`, `CARGO_*`, `RUSTUP_*`, `RUST_*`, `RUSTC_*`, `RUSTFLAGS`, `NIX_*`, minus any
+`TMPDIR`, `TMP`, `TEMP`, `SOURCE_DATE_EPOCH`, `CI`, `CARGO_*`, `RUSTUP_*`, `RUST_*`, `RUSTC_*`, `RUSTFLAGS`, `NIX_*`, minus any
 name that contains `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY`, plus the `CIDR_RELEASE_*`
 variables and `CIDR_BIN`. The steps that run repository code refuse to start while ANY non-empty variable has a name containing `TOKEN`, `SECRET`,
 `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY` (any case): the forge and runner tokens (`CIDR_FORGE_TOKEN`,
@@ -565,24 +522,7 @@ cidr release publish --forge https://forge.example --repo owner/name --tag v1.2.
 secret is in its environment, because it runs the repository's own code. It re-checks the gates itself (the same ones, with the forge
 read anonymously), fetches exactly the tagged commit with `git` (`--source-url`, default the forge's address of the repository; a
 clean checkout, nothing of the host's git configuration), runs the program's own `build` command on it in a scratch directory, and
-writes the packages the table declares into `--out`, which must not exist or be empty (a build starts from nothing).
-
-A repository whose `.ci/ccid.toml` declares `[runtime]` would have its build wrapped in `ccid runtime-run` (as on a
-runner); the build unit has no nix daemon, so it does that only by the unit's explicit setting `CIDR_SPOOL_RUNTIME`, which
-the spool prints:
-
-| `CIDR_SPOOL_RUNTIME` | the build of a `[runtime]` repository |
-|---|---|
-| unset or empty | refused, naming the variable (never a silent fallback) |
-| `bare` | runs without the runtime, as cidr 0.1.3 built |
-| `provisioned` | runs in `ccid runtime-run` with `CCID_RUNTIME_PROVISIONED` (the directory a prep unit provisioned the runtime into; refused when unset or not a directory) and `CI_REPOSITORY_URL` (the repository's forge URL); the `ccid` on `PATH` must print `runtime-provisioned` for `ccid capabilities`, so a ccid without the offline mode (or none) is refused before anything is built |
-| anything else | refused, naming the value |
-
-A repository without `[runtime]` builds as it always did, whatever the setting. The toolchain probe of a library follows the
-same choice, so with `bare` a library that declares `[runtime]` is probed with the host's toolchain, not the runtime's the
-record was probed with: when they differ, the spool refuses it at the toolchain check, before it builds. Such a library needs
-`provisioned`.
-
+writes the packages the table declares into `--out`, which must not exist or be empty (a build starts from nothing):
 
 ```toml
 channels = ["crates", "aur"]
@@ -704,75 +644,11 @@ commits, `head_sha` on the runs listing, immutable generic package files).
 
 ### JSR
 
-JSR is `unsupported`: nothing is published to it and no credential is read. Its journal entry and its status line say
-"dry run, not published", so a listed channel is never read as delivered. When its step is built it goes through JSR's own HTTP
+JSR is `unsupported`: nothing is published to it and no credential is read. When its step is built it goes through JSR's own HTTP
 interface with the token read from the file `jsr` of the credentials directory (never the `deno` or `jsr` CLI, never OIDC), the
 bytes from the spool like every package channel, and the same rules (gates first, the destination read before the credential,
 identity by the version's per-file checksums, a first publish is the owner's). Its endpoints are not guessed here: a person
 confirms them against the real API when the step is built.
-
-## Library programs: `cidr release` with `kind = "library"`
-
-A `library` program is one release per program, built once, under the tag `v<version>` (or `<name>-v<version>` for a
-product, the same rule as a binary's). There are no platforms and no legs: `cidr release platforms` prints nothing for
-a library, and `cidr release version` prints its version and class as for a binary.
-
-```toml
-schema = 1
-
-[[program]]
-name = "lib"
-kind = "library"
-version = "Cargo.toml"             # Cargo.toml, package.json or pyproject.toml; workspace inheritance is followed
-build = ["ccid", "check", "--repo", ".", "--check", "pack"]   # argv, no shell; leaves the package files in $CIDR_RELEASE_DIR
-channels = ["crates", "npm", "pypi", "jsr", "aur"]
-packages = [
-  { registry = "crates", name = "lib", file = "lib-{version}.crate" },
-  { registry = "npm", name = "@team/lib", file = "team-lib-{version}.tgz" },
-  { registry = "pypi", name = "lib", file = "lib-{version}.tar.gz" },
-  { registry = "aur", name = "lib", file = "PKGBUILD", srcinfo = ".SRCINFO" },
-]
-notes = "CHANGELOG.md"             # optional: the body of the release (default: one generated line)
-# product = true                   # optional: release as <name>-v<version> even alone
-```
-
-| Key | Required | Meaning |
-| --- | --- | --- |
-| `name`, `kind` | yes | The program; `kind = "library"`. Several library programs (counted with the binaries, since both share the tag space) are products. |
-| `version` | yes | The file the version is read from, as for a binary. |
-| `build` | yes | The build command (argv); it leaves the declared package files in `$CIDR_RELEASE_DIR`, which cidr also exports as `$CCID_RELEASE_DIR`. |
-| `channels` | yes | The registries (`crates`, `npm`, `pypi`, `jsr`, `aur`, `typst` and any other channel the rules allow). |
-| `packages` | yes | The package files, in publish order: registry, name, file with `{version}`, and `srcinfo` for `aur`. |
-
-Refused, with the key named: `platforms`, `supported`, `artifacts`, `legs`, `seal`, `manifests`, `homebrew`, `scoop`, an
-empty `packages`, a channel with no package (except `jsr`, which publishes the repository's files as today, and what
-already goes without one), and a package for a channel not listed. The build must leave exactly the declared package
-files — a missing or an extra file is refused — and the release's assets are those files plus `SHA256SUMS` and
-`release-record.json`. Upload, stage, seal (the marker is still written; a library declares no seal command), promote and
-the `release-sums/<tag>` status work as for a binary.
-
-### The toolchain in the record, and the spool check
-
-A `.crate`'s normalized `Cargo.toml` depends on the cargo version, and the tarballs on npm and the Python build backend,
-so a library's `release-record.json` carries a `toolchain` object: `cargo`, `npm` and `python`, each only when present
-on the machine that built it (`cargo --version`, `npm --version`, `python3 --version`, probed in the build step; when the
-build is wrapped in `ccid runtime-run`, the three are probed through one `runtime-run` as well, so the record names the
-runtime's tools that built the packages), and `ccid` when the build command starts with `ccid` (`ccid source-revision`, else `ccid --version`). A binary record has
-no `toolchain` key and its bytes are unchanged. `cidr release spool` for a library compares the same versions (probed the same way) on its own
-machine with the record's and refuses a difference before building, naming the tool and both versions. It also refuses a
-record whose packages or assets are not exactly the table's, and rebuilt bytes that differ from the record's digests. The
-build unit that reads the fetch unit's bundle (`--source`) has no record to compare with; for every library
-`cidr release publish` refuses a spool file whose SHA-256 is not that of the release asset of the same name, so a
-rebuild with other bytes never reaches a registry, whichever way the build unit got the source.
-
-### Publish order
-
-`cidr release publish` publishes a library's packages in the order `packages` lists them (dependency order comes from
-the table, e.g. a workspace's crates). A failed package stops the later ones of that program: they are not attempted at
-all, and the journal records each attempt that was made. Already-published packages reuse the checks the channels have
-(the crates index `cksum`, npm's `dist.integrity`): the same bytes are "already there, same bytes". Publication uses only
-the credential files the publish unit reads today (`crates-io`, `npm`, `pypi`, `jsr`, `aur-push`); no new credential is
-introduced.
 
 ## Tests and checks
 

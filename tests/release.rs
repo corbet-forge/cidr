@@ -594,119 +594,6 @@ fn preflight_refuses_a_moved_main_a_red_verdict_and_an_existing_tag() {
 
 // ---------------------------------------------------------------- secret isolation
 
-/// Write an executable stub (a child process writes it, so no test process holds its descriptor).
-fn stub(path: &Path, body: &str) {
-    use std::io::Write;
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut child = std::process::Command::new("sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-}
-
-#[test]
-fn a_release_build_that_needs_a_declared_runtime_tool_is_provisioned_and_the_same_build_without_the_wrapping_fails(
-) {
-    // A tool absent from the host PATH, present only where a fake `ccid runtime-run` puts it.
-    // cidr cannot depend on ccid's crates, so the fake ccid implements `runtime-run` by putting
-    // the tool's directory on PATH and exec'ing the wrapped argv, recording the argv it got.
-    let program = r#"
-[[program]]
-name = "prog"
-kind = "binary"
-version = "Cargo.toml"
-platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog-v{version}" }
-build = ["sh", "-c", "command -v declaredtool >/dev/null && printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
-"#;
-    let wrapped_repo = repo("0.1.0", program);
-    // The repository declares the tool in [runtime].
-    std::fs::write(
-        wrapped_repo.path().join(".ci/ccid.toml"),
-        "schema = 1\nproject = \"prog\"\n[runtime]\ntools = [\"declaredtool\"]\n",
-    )
-    .unwrap();
-    // The fake ccid and its tool directory, outside the checkout.
-    let scratch = wrapped_repo.scratch.path();
-    let tool_dir = scratch.join("tools");
-    stub(&tool_dir.join("declaredtool"), "exit 0");
-    let log = scratch.join("ccid-argv.log");
-    // The fake ccid: record argv, drop `runtime-run --repo . --`, exec under PATH+tool_dir.
-    stub(
-        &scratch.join("bin/ccid"),
-        &format!(
-            "printf '%s\\n' \"$*\" >> {log}\n[ \"$1\" = runtime-run ] && shift\n[ \"$1\" = --repo ] && shift\n[ \"$1\" = . ] && shift\n[ \"$1\" = -- ] && shift\nPATH={tools}:$PATH exec \"$@\"",
-            log = log.display(),
-            tools = tool_dir.display()
-        ),
-    );
-    let bin_dir = scratch.join("bin").display().to_string();
-    let inherited = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    let path = format!("{bin_dir}:{inherited}");
-    // The wrapped build passes, and cidr passed ccid the exact argv.
-    let mut command = wrapped_repo.tokenless(&["release", "build", "--out", &wrapped_repo.out()]);
-    command.env("PATH", &path);
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "cidr release build failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let argv_seen = std::fs::read_to_string(&log).unwrap();
-    let expected_argv = "runtime-run --repo . -- sh -c command -v declaredtool >/dev/null && printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\"";
-    assert_eq!(
-        argv_seen.trim(),
-        expected_argv,
-        "the exact argv cidr passes to ccid"
-    );
-    // The same repository without the wrapping fails: no [runtime], so cidr runs the build directly
-    // and the tool is absent from PATH.
-    let bare = repo("0.1.0", program);
-    std::fs::write(
-        bare.path().join(".ci/ccid.toml"),
-        "schema = 1\nproject = \"prog\"\n",
-    )
-    .unwrap();
-    let mut command = bare.tokenless(&["release", "build", "--out", &bare.out()]);
-    command.env("PATH", &path);
-    let output = command.output().unwrap();
-    assert!(
-        !output.status.success(),
-        "the unwrapped build must fail without the tool"
-    );
-    // And a repository with no [runtime] was not wrapped at all: a PATH without the fake ccid
-    // (this test's parent PATH has no ccid of its own) still builds a plain build.
-    let plain = repo(
-        "0.1.0",
-        r#"
-[[program]]
-name = "prog"
-kind = "binary"
-version = "Cargo.toml"
-platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = "prog-v{version}" }
-build = ["sh", "-c", "printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
-"#,
-    );
-    let mut command = plain.tokenless(&["release", "build", "--out", &plain.out()]);
-    command.env("PATH", &inherited);
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[test]
 fn the_build_refuses_to_start_while_any_forge_token_is_in_its_environment() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
@@ -1423,24 +1310,16 @@ fn promotion_is_refused_when_a_platform_of_the_plan_has_no_asset() {
 
 #[test]
 fn several_files_per_platform_are_all_required_in_the_sums_and_the_record() {
-    // The upstream bundle's name comes from its pin file, written beside the table; the build ships the bundle
-    // under the name the pin resolves to, as a build that sources the pin does.
     let program = r#"
 [[program]]
 name = "prog"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
-artifacts = { linux-x86_64 = ["cimx-v{version}-linux", "immich-v{version}-linux", { upstream = "seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz", pin = "patches/seaweedfs.pin" }] }
-build = ["sh", "-c", "printf a > \"$CIDR_RELEASE_DIR/cimx-v$CIDR_RELEASE_VERSION-linux\"; printf b > \"$CIDR_RELEASE_DIR/immich-v$CIDR_RELEASE_VERSION-linux\"; . patches/seaweedfs.pin; printf u > \"$CIDR_RELEASE_DIR/seaweedfs-cw-$version-$patch_level-linux-amd64.tar.gz\""]
+artifacts = { linux-x86_64 = ["cimx-v{version}-linux", "immich-v{version}-linux", { upstream = "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz" }] }
+build = ["sh", "-c", "printf a > \"$CIDR_RELEASE_DIR/cimx-v$CIDR_RELEASE_VERSION-linux\"; printf b > \"$CIDR_RELEASE_DIR/immich-v$CIDR_RELEASE_VERSION-linux\"; printf u > \"$CIDR_RELEASE_DIR/seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz\""]
 "#;
     let repo = repo("0.1.1", program);
-    std::fs::create_dir_all(repo.path().join("patches")).unwrap();
-    std::fs::write(
-        repo.path().join("patches/seaweedfs.pin"),
-        "# pinned bundle\nversion=4.51\npatch_level=\"cw2\"\n",
-    )
-    .unwrap();
     repo.built_and_uploaded();
     repo.promote();
     let (_, files) = repo.fake.release("v0.1.1").unwrap();
@@ -1472,42 +1351,15 @@ build = ["sh", "-c", "printf a > \"$CIDR_RELEASE_DIR/cimx-v$CIDR_RELEASE_VERSION
         .map(|a| a.name.as_str())
         .collect();
     assert_eq!(tagged.len(), 3, "{tagged:?}");
-    assert_eq!(tagged[2], "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz");
-    // A build that forgets the second own file (or the upstream bundle) is refused before the forge. The
-    // forgetful repo needs its pin file too: without it the table itself is refused at load.
+    // A build that forgets the second own file (or the upstream bundle) is refused before the forge.
     let forgetful = program.replace(
         "immich-v$CIDR_RELEASE_VERSION-linux",
         "immich-elsewhere-linux",
     );
     assert_ne!(forgetful, program);
     let repo = self::repo("0.1.1", &forgetful);
-    std::fs::create_dir_all(repo.path().join("patches")).unwrap();
-    std::fs::write(
-        repo.path().join("patches/seaweedfs.pin"),
-        "version=4.51\npatch_level=cw2\n",
-    )
-    .unwrap();
     let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
     assert!(error.contains("immich-v0.1.1-linux"), "{error}");
-    // And a build that ships the bundle under a name the pin does not resolve to is refused by that name, before
-    // the forge: bump the pin and the shipped name no longer matches, with no second file to bump.
-    let stale = program.replace(
-        "seaweedfs-cw-$version-$patch_level-linux-amd64.tar.gz",
-        "seaweedfs-cw-4.50-cw1-linux-amd64.tar.gz",
-    );
-    assert_ne!(stale, program);
-    let repo = self::repo("0.1.1", &stale);
-    std::fs::create_dir_all(repo.path().join("patches")).unwrap();
-    std::fs::write(
-        repo.path().join("patches/seaweedfs.pin"),
-        "version=4.51\npatch_level=cw2\n",
-    )
-    .unwrap();
-    let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
-    assert!(
-        error.contains("seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz"),
-        "{error}"
-    );
 }
 
 #[test]
@@ -2285,118 +2137,4 @@ build = ["sh", "-c", "printf b > \"$CIDR_RELEASE_DIR/cbkp-v$CIDR_RELEASE_VERSION
             "{written}"
         );
     }
-}
-
-/// One library release per registry kind through build, upload, stage, seal and promote against the fake forge;
-/// plus the exact-files refusals and the toolchain record.
-#[test]
-fn a_library_of_each_registry_kind_is_built_uploaded_staged_sealed_and_promoted() {
-    for (registry, name, package_file, artifact) in [
-        (
-            "crates",
-            "thing",
-            "thing-{version}.crate",
-            "thing-0.3.0.crate",
-        ),
-        ("npm", "thing", "thing-{version}.tgz", "thing-0.3.0.tgz"),
-        (
-            "pypi",
-            "thing",
-            "thing-{version}.tar.gz",
-            "thing-0.3.0.tar.gz",
-        ),
-    ] {
-        let programs = format!(
-            r#"
-[[program]]
-name = "lib"
-kind = "library"
-version = "Cargo.toml"
-build = ["sh", "-c", "printf pkg > \"$CIDR_RELEASE_DIR/{artifact}\""]
-channels = ["{registry}"]
-packages = [{{ registry = "{registry}", name = "{name}", file = "{package_file}" }}]
-"#
-        );
-        let repo = repo("0.3.0", &programs);
-        assert_eq!(repo.ok(&["release", "version"]).trim(), "0.3.0 minor");
-        assert_eq!(
-            repo.ok(&["release", "platforms"]).trim(),
-            "",
-            "a library prints no platforms"
-        );
-        repo.build();
-        repo.upload();
-        repo.promote();
-        let (draft, files) = repo.fake.release("v0.3.0").unwrap();
-        assert!(!draft);
-        let got: Vec<&str> = names(&files);
-        assert_eq!(
-            got,
-            vec![artifact, "release-record.json", "SHA256SUMS"],
-            "{registry}"
-        );
-        let record_bytes = files
-            .iter()
-            .find(|(n, _)| n == "release-record.json")
-            .unwrap()
-            .1
-            .clone();
-        let record = cidr::release::record::Record::parse(&record_bytes).unwrap();
-        assert_eq!(record.tag, "v0.3.0");
-        assert_eq!(record.packages.len(), 1);
-        assert_eq!(record.packages[0].registry, registry);
-        assert_eq!(record.packages[0].file, artifact);
-        assert_eq!(record.packages[0].sha256, sha256(b"pkg"));
-        // The toolchain is recorded: cargo is on this machine, so it is named.
-        assert!(
-            record.toolchain.cargo.is_some(),
-            "cargo version recorded: {record_bytes:?}"
-        );
-        // A repeat promotion verifies and releases nothing again.
-        repo.ok(&["release", "promote"]);
-        assert_eq!(repo.fake.tags(), vec!["v0.3.0".to_owned()]);
-    }
-    // A missing and an extra package file are refused at the build, before the forge is touched.
-    for (build, needle) in [
-        (
-            r#"printf x > \"$CIDR_RELEASE_DIR/other.txt\""#,
-            "left no thing-0.3.0.crate",
-        ),
-        (
-            r#"printf pkg > \"$CIDR_RELEASE_DIR/thing-0.3.0.crate\"; printf x > \"$CIDR_RELEASE_DIR/extra.txt\""#,
-            "extra.txt",
-        ),
-    ] {
-        let programs = format!(
-            r#"
-[[program]]
-name = "lib"
-kind = "library"
-version = "Cargo.toml"
-build = ["sh", "-c", "{build}"]
-channels = ["crates"]
-packages = [{{ registry = "crates", name = "thing", file = "thing-{{version}}.crate" }}]
-"#
-        );
-        let repo = repo("0.3.0", &programs);
-        let error = repo.stderr_of_tokenless_failure(&["release", "build", "--out", &repo.out()]);
-        assert!(error.contains(needle), "{needle}: {error}");
-        assert!(repo.fake.release(&draft_tag()).is_none());
-    }
-    // A library product's tag names the product.
-    let programs = r#"
-[[program]]
-name = "lib"
-kind = "library"
-version = "Cargo.toml"
-product = true
-build = ["sh", "-c", "printf pkg > \"$CIDR_RELEASE_DIR/thing-$CIDR_RELEASE_VERSION.crate\""]
-channels = ["crates"]
-packages = [{ registry = "crates", name = "thing", file = "thing-{version}.crate" }]
-"#;
-    let repo = repo("0.3.0", programs);
-    repo.build();
-    repo.upload();
-    repo.promote();
-    assert!(repo.fake.release("lib-v0.3.0").is_some());
 }

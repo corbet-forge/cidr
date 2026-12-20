@@ -37,40 +37,6 @@ fn failed(message: impl Into<String>) -> Error {
     Error::Failed(message.into())
 }
 
-/// Refuse a toolchain that differs from the gated record's, naming the tool and both versions, before building.
-fn check_toolchain(
-    recorded: &crate::release::record::Toolchain,
-    source: &Path,
-    build: &[String],
-    runtime: &flow::BuildRuntime,
-) -> Result<()> {
-    // `flow::toolchain_of` runs the same probes the build step ran (with this program's build, so ccid is
-    // probed exactly when the build step probed it, and inside the runtime when the build is wrapped); the
-    // comparison is against the record's fields.
-    let mine = flow::toolchain_of(source, build, runtime);
-    for (tool, wanted, found) in [
-        ("cargo", &recorded.cargo, &mine.cargo),
-        ("npm", &recorded.npm, &mine.npm),
-        ("python3", &recorded.python, &mine.python),
-        ("ccid", &recorded.ccid, &mine.ccid),
-    ] {
-        match (wanted, found) {
-            (Some(want), Some(got)) if want != got => {
-                return Err(refused(format!(
-                    "the {tool} version on this machine is {got}, the release record says {want}: the toolchain differs, so the bytes would differ; build with {tool} {want}"
-                )));
-            }
-            (Some(want), None) => {
-                return Err(refused(format!(
-                    "the release record was built with {tool} {want}, and this machine has no {tool}: the toolchain differs, so the bytes would differ"
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 /// What one run needs.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -109,12 +75,6 @@ struct Facts {
     version: String,
     tag: String,
     commit: String,
-    /// The declared packages of the gated release (a library record), in declaration order; empty otherwise.
-    packages: Vec<Package>,
-    /// The toolchain of the gated release (a library record); empty for a binary or a fetched source.
-    toolchain: crate::release::record::Toolchain,
-    /// The names of the gated release's assets (a library record), for the conformance check.
-    assets: Vec<String>,
 }
 
 /// The spool, written: the files first, then the manifest, in modes only the build account can change.
@@ -205,9 +165,6 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
                 version: manifest.version,
                 tag: manifest.tag,
                 commit: manifest.commit,
-                packages: Vec::new(),
-                toolchain: Default::default(),
-                assets: Vec::new(),
             }
         }
         // A public repository: the same gates, with the forge read anonymously, and the commit fetched here.
@@ -239,14 +196,6 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
                 version: verified.record.version.clone(),
                 tag: verified.record.tag.clone(),
                 commit: verified.commit,
-                packages: verified.record.packages.clone(),
-                toolchain: verified.record.toolchain.clone(),
-                assets: verified
-                    .record
-                    .assets
-                    .iter()
-                    .map(|asset| asset.name.clone())
-                    .collect(),
             }
         }
     };
@@ -297,56 +246,10 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
             )));
         }
     }
-    // A library: the gated record's packages and assets must be exactly what the table declares, and this machine's
-    // How the build meets a declared [runtime] on this host: the unit's explicit CIDR_SPOOL_RUNTIME (never a silent
-    // fallback). The checkout has no origin, so a provisioned runtime keys its state by the repository's forge URL.
-    let runtime = flow::spool_runtime(
-        &source,
-        &format!("{}/{repository}.git", options.forge.trim_end_matches('/')),
-        std::env::var(flow::SPOOL_RUNTIME_ENV).ok().as_deref(),
-        std::env::var(flow::RUNTIME_PROVISIONED_ENV).ok().as_deref(),
-        || flow::ccid_capabilities(std::env::var_os("PATH").as_deref()),
-    )?;
-    // toolchain must be the record's, before anything is built.
-    if config.library && !record.packages.is_empty() {
-        let declared: Vec<(String, String, String)> = config
-            .packages
-            .iter()
-            .map(|p| {
-                (
-                    p.registry.clone(),
-                    p.name.clone(),
-                    package_file(&p.file, &record.version),
-                )
-            })
-            .collect();
-        let named: Vec<(String, String, String)> = record
-            .packages
-            .iter()
-            .map(|p| (p.registry.clone(), p.name.clone(), p.file.clone()))
-            .collect();
-        if declared != named {
-            return Err(refused(format!(
-                "the release record of {} names the packages {:?}, the table declares {:?}: the spool refuses a record the table does not declare",
-                record.tag, named, declared
-            )));
-        }
-        let mut assets = record.assets.clone();
-        assets.sort();
-        let mut wanted: Vec<String> = declared.iter().map(|(_, _, file)| file.clone()).collect();
-        wanted.sort();
-        if assets != wanted {
-            return Err(refused(format!(
-                "the release record of {} holds the assets {:?}, the table's package files are {:?}",
-                record.tag, record.assets, wanted
-            )));
-        }
-        check_toolchain(&record.toolchain, &source, &config.build, &runtime)?;
-    }
 
     // The program's own build, on exactly this commit, in a scratch directory, with the allowlisted environment and no credential.
     let built = scratch.path().join("build");
-    if !flow::build_files_with(&source, Some(&config.name), &built, runtime)? {
+    if !flow::build_files(&source, Some(&config.name), &built)? {
         return Err(failed(format!(
             "the build command of {} failed",
             config.name
@@ -388,36 +291,11 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
         staged.push((to, bytes));
         Ok(())
     };
-    // The packages are staged in declaration order, which for a library is the publish order.
-    let ordered: Vec<&crate::decl::PackageDecl> = if config.library {
-        let order = |registry: &str, name: &str, file: &str| {
-            record
-                .packages
-                .iter()
-                .position(|p| p.registry == registry && p.name == name && p.file == file)
-                .unwrap_or(usize::MAX)
-        };
-        let mut list: Vec<&crate::decl::PackageDecl> = config
-            .packages
-            .iter()
-            .filter(|p| asked.contains(p.registry.as_str()))
-            .collect();
-        list.sort_by_key(|p| {
-            order(
-                &p.registry,
-                &p.name,
-                &package_file(&p.file, &record.version),
-            )
-        });
-        list
-    } else {
-        config
-            .packages
-            .iter()
-            .filter(|p| asked.contains(p.registry.as_str()))
-            .collect()
-    };
-    for package in ordered {
+    for package in config
+        .packages
+        .iter()
+        .filter(|p| asked.contains(p.registry.as_str()))
+    {
         if package.registry == "aur" {
             let srcinfo = package.srcinfo.as_deref().unwrap_or_default();
             take(
@@ -460,24 +338,6 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
         return Err(failed(
             "the files the build staged are not the files the release table declares: the build unit and the publish unit disagree",
         ));
-    }
-    // A library's rebuilt bytes must be the gated release's bytes, file for file, or the spool refuses them.
-    if config.library && !record.packages.is_empty() {
-        for package in &packages {
-            if let Some(expected) = record.packages.iter().find(|p| {
-                p.registry == package.registry
-                    && p.name == package.name
-                    && (p.file == package.file
-                        || (package.registry == "aur" && p.file == package.file))
-            }) {
-                if package.sha256 != expected.sha256 {
-                    return Err(refused(format!(
-                        "the rebuilt {} is {}, the gated release's record says {}: the bytes differ, so they are refused",
-                        package.file, package.sha256, expected.sha256
-                    )));
-                }
-            }
-        }
     }
 
     // The spool: files first, the manifest last.
