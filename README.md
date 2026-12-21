@@ -488,7 +488,7 @@ the same forge with one commit named `Update <program> to <version>`, or none wh
 
 | Step | What it does |
 | --- | --- |
-| `preflight` | refuse a release that must not start: the commit is not the tip of `main`, the tag `v<version>` exists as a release or a tag, the commit's `ccid/verdict` status is red |
+| `preflight` | refuse a release that must not start: the commit is not the tip of `main`, the tag `v<version>` exists as a release or a tag, the commit's `ccid/verdict` status is red or `skipped` |
 | `build --out DIR` | run the build command; leave `DIR/files` (the release's files), `DIR/files.sums` and `DIR/build.json` (program, version, commit) |
 | `upload --from DIR` | check that `DIR` is what `build` left (the commit, the program, the version, exactly the recorded files and sums), preflight, then make the draft `build-<commit>` (target: the commit) and upload every file, each checked by size on the release (a part the forge kept of a broken upload is removed and the file uploaded again, four attempts); a rerun resumes: held files must have exactly this run's bytes, receipts, leg markers and the `SHA256SUMS` of a promotion that failed are kept; a draft that holds one name twice is refused. When the runner provides `$GITHUB_OUTPUT`, it writes `released`, `legs`, `version`, `tag` (the public tag the release will carry, so a later job takes it as it is and never derives it again) and `class` |
 | `leg fetch <os> --work DIR` | the draft's files into `DIR/in`, an empty `DIR/out` (nothing to do when this version holds no platform of that OS) |

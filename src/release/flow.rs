@@ -693,6 +693,10 @@ pub fn preflight(job: &Job, forge: &Forge) -> Result<()> {
             "the verdict of {} is red ({VERDICT}); a release is made of a green commit",
             job.sha
         ))),
+        Some(StatusState::Skipped) => Err(refused(format!(
+            "the verdict of {} is skipped ({VERDICT}): a check that did not run proves nothing",
+            job.sha
+        ))),
         Some(_) => Ok(()),
         None => {
             eprintln!("cidr release: the commit has no {VERDICT} status (not red); the build command proves it");

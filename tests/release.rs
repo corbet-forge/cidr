@@ -558,6 +558,21 @@ fn a_draft_holding_one_file_name_twice_is_refused_before_anything_is_uploaded_or
 }
 
 #[test]
+fn a_skipped_verdict_is_not_green() {
+    let repo = repo("0.1.1", PATCH_PROGRAM);
+    repo.fake.with(|s| {
+        s.branches.insert("main".into(), SHA.into());
+        s.statuses.insert(
+            "ccid/verdict".into(),
+            vec![("skipped".into(), "nothing ran".into())],
+        );
+    });
+    assert!(repo
+        .stderr_of_failure(&["release", "preflight"])
+        .contains("did not run"));
+}
+
+#[test]
 fn preflight_refuses_a_moved_main_a_red_verdict_and_an_existing_tag() {
     let repo = repo("0.1.1", PATCH_PROGRAM);
     repo.build();
