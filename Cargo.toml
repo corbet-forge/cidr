@@ -27,9 +27,9 @@ tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 toml = "1.0"
-cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "6abbb5e42375c2ce4b4a118dd88dca524b9797d3" }
-cidk = { git = "https://git.corbet.ch/corbet-forge/cidk", rev = "9fe9d7cecca1e511ac6e6908d158ebb5656e69a8", default-features = false }
-pinfile = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "62d265fa90668009700210efd3bd5f34da8f7f52" }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
+cidk = { git = "https://git.corbet.ch/corbet-forge/cidk", branch = "main", default-features = false }
+pinfile = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
 walkdir = "3"
 sha1 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -48,8 +48,8 @@ license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 repository = "https://git.corbet.ch/corbet-forge/cidr.git"
 
 [workspace.dependencies]
-cfrgl = { git = "https://forge.corbet.ch/corbet-forge/cidl", rev = "77acec75975c4d55760ddfbc6ebe466e60ae5ee9" }
-cfrgf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "6abbb5e42375c2ce4b4a118dd88dca524b9797d3" }
+cfrgl = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
+cfrgf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -63,9 +63,3 @@ unused_must_use = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
-
-# cidf at the pinned revision tracks cidl's cfrgl by branch; the release build of a branch-tracking
-# lock needs fleet data, which the channel's cidr 0.1.2 does not pass to ccid. Pin it to the same
-# revision as the direct dependency (the forge host spelling is a distinct source, as `[patch]` requires).
-[patch."https://git.corbet.ch/corbet-forge/cidl"]
-cfrgl = { git = "https://forge.corbet.ch/corbet-forge/cidl", rev = "77acec75975c4d55760ddfbc6ebe466e60ae5ee9" }

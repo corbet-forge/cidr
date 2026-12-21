@@ -110,7 +110,7 @@ impl Destination for Tap<'_> {
                 retry_after: reset.map(|at| at.saturating_sub(crate::publish::unix_now())),
             }),
             Err(cidf::Error::Forbidden(m)) => Err(UploadError::Refused(m)),
-            Err(cidf::Error::Unauthorized) => Err(UploadError::Refused(
+            Err(cidf::Error::Unauthorized(_)) => Err(UploadError::Refused(
                 "the tap credential is not accepted".into(),
             )),
             Err(cidf::Error::Status { status, body }) if status < 500 => {
