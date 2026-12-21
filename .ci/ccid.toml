@@ -6,13 +6,21 @@ render_schema = 3
 
 [checks.rust]
 kind = "cargo"
+workspace = true
 actions = ["fmt", "test", "clippy"]
 cache_tools = [["rustc", "-vV"], ["cargo", "--version"]]
+
+[checks.caur]
+kind = "commands"
+commands = [
+  ["bash", "caur/caur-build.test.sh"],
+  ["bash", "caur/pkgbuild-srcinfo.test.sh"],
+]
 
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["rust"]
+checks = ["rust", "caur"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 

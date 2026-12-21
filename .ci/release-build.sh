@@ -2,6 +2,7 @@
 # The files of a cidr release, made by the release run (`cidr release build`; the tests ran on the commit):
 #   cidr   one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named
 #          cidr-v<version>-x86_64-unknown-linux-musl. It runs git from PATH.
+#   caur   caur-v<version>.tar.gz: caur-build.sh and pkgbuild-srcinfo.sh from caur/, packed deterministically.
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
@@ -56,3 +57,13 @@ install -m 0755 "$CARGO_TARGET_DIR/$target/release/cidr" "$out"
 file -b "$out" | grep -q 'static' || { echo "$out is not statically linked: $(file -b "$out")" >&2; exit 1; }
 if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $out" >&2; exit 1; fi
 env -i "$out" --help >/dev/null || { echo "$out does not start" >&2; exit 1; }
+
+# caur ships beside the binary in the same single-program release (the tag stays v<version>).
+caur_stage="$work/caur-stage"
+install -d -m 0755 "$caur_stage"
+install -m 0755 "$work/caur/caur-build.sh" "$caur_stage/caur-build.sh"
+install -m 0755 "$work/caur/pkgbuild-srcinfo.sh" "$caur_stage/pkgbuild-srcinfo.sh"
+bash -n "$caur_stage/caur-build.sh" "$caur_stage/pkgbuild-srcinfo.sh"
+caur_out="$CIDR_RELEASE_DIR/caur-v${CIDR_RELEASE_VERSION}.tar.gz"
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - -C "$caur_stage" caur-build.sh pkgbuild-srcinfo.sh | gzip -n > "$caur_out"
+[ "$(tar -tzf "$caur_out" | tr '\n' ' ')" = "caur-build.sh pkgbuild-srcinfo.sh " ] || { echo "unexpected entries in $caur_out" >&2; exit 1; }

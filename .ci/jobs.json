@@ -2,13 +2,14 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "701fc1d36685902d0e69da8611657a509323c1e6891639330b927af36b3dd85c",
+  "manifest_sha256": "9f536a2f47bd9598a660c75a22f772d2e959bdf5b7830e391984bd378afa89bf",
   "jobs": {
     "verify": {
       "job": "verify",
       "scheduler": "forgejo",
       "checks": [
         "rust",
+        "caur",
         "portable-paths"
       ],
       "workflow": "ci",

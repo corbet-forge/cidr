@@ -843,6 +843,39 @@ all, and the journal records each attempt that was made. Already-published packa
 the credential files the publish unit reads today (`crates-io`, `npm`, `pypi`, `jsr`, `aur-push`); no new credential is
 introduced.
 
+## The release chain on a host: `cidr release chain`
+
+`cidr release chain <mode> <commit>` is the host-side driver the release chain's units run for one commit. It reads the
+request `$RC_REQUESTS/<commit>` (the `REPO=` and `TAG=` lines a job wrote), checks their shape and the owner's permit
+before any credential is read, seals or reuses a finished result, and otherwise runs exactly one `cidr` command with the
+arguments of the unit's role. It decides nothing about the release: every gate is `cidr`'s own, made again by each unit.
+
+The nine modes are `source` (fetch), `spool` (build), `publish`, `dry` (publish with `--dry-run`), `prepare-source`,
+`prepare-spool`, `seal-source`, `seal-spool` (the root steps that prepare and seal a fetched source or a built spool),
+and `failed` (the failure handler, which posts a `release-publish` failure status naming the unit that failed). The
+commit is 40 lowercase hex characters.
+
+The units declare the environment; no variable carries a secret. Always `RC_REQUESTS`, `RC_PERMIT`, `RC_FORGE`,
+`RC_SIGNER` and `RC_SIGNATURE` (`commit` or `tag`); `RC_SOURCE` and `RC_SOURCE_OWNER` for the fetch and build units;
+`RC_SPOOL` and `RC_SPOOL_OWNER` for the build and publish units; `RC_GROUP` and `RC_SEAL_UID` (default 0) for the root
+steps; `RC_STATE` for the publish unit; when `RC_JOURNAL_REPO` is set, also `RC_JOURNAL_PATH`, `RC_IDENTITY_NAME` and
+`RC_IDENTITY_EMAIL`; `RC_AUR_KNOWN_HOSTS` when set; and `CREDENTIALS_DIRECTORY`, `MONITOR_UNIT`,
+`MONITOR_SERVICE_RESULT` and `RC_LOGS` for the failure handler. With `RC_CIDR` set, that program is spawned with the
+unit's arguments and its exit code is propagated; without it the same commands run in-process.
+
+Exit codes: `0` success (including reusing a sealed result), `2` a refusal — printed as
+`release-chain: REFUSED: <message>` before anything is started — and `75` deferred, when a publish destination asks to
+be tried again later. A stopped or failed publish is propagated as its own non-zero code.
+
+## `caur/`: an Arch package repository builder
+
+`caur/` holds two shell tools, shipped in every `cidr` release as `caur-v<version>.tar.gz` beside the binary (the
+single `cidr` program keeps the `v<version>` tag). `caur-build.sh` builds a declared set of AUR packages in a clean
+`systemd-nspawn` Arch chroot, signs them on the host (the signing key never enters the chroot), and publishes them into
+an Arch package repository, database last. `pkgbuild-srcinfo.sh` prints the `.SRCINFO` subset of a trusted `PKGBUILD`
+for hosts without `makepkg`. See `caur/README.md` for the full contract and environment. CI runs
+`caur/caur-build.test.sh` and `caur/pkgbuild-srcinfo.test.sh` as the `caur` check.
+
 ## Tests and checks
 
 ```sh
