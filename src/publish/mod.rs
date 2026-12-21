@@ -19,6 +19,7 @@
 //!    registry and credential ([`ledger`]), a journal per destination ([`journal`]), never a rebuild.
 //! 4. A commit status `release-publish` and the exit code.
 pub mod build;
+pub mod chain;
 pub mod dest;
 pub mod engine;
 pub mod fetch;

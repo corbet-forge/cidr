@@ -136,6 +136,9 @@ enum ReleaseCommands {
     /// for a public repository) and no repository code, check the gates that need the forge, fetch the gated commit and write
     /// it with a manifest into a directory that `release spool --source` reads.
     Source(Box<FetchArgs>),
+    /// The host-side driver of the release chain's units: reads the request of one commit, checks its shape and the owner's
+    /// permit, seals or reuses a finished result, and runs exactly one cidr command with the arguments of the unit's role.
+    Chain { mode: String, commit: String },
     /// Put files into the draft of the commit: added, replaced when other bytes are held, or left alone when identical.
     Put {
         #[arg(required = true)]
@@ -601,6 +604,7 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
         C::Publish(args) => publish_release(*args),
         C::Spool(args) => build_spool(*args),
         C::Source(args) => fetch_source(*args),
+        C::Chain { mode, commit } => Ok(cidr::publish::chain::run_from_env(&mode, &commit)),
         C::Tap {
             manager,
             which,
