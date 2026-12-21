@@ -195,6 +195,127 @@ apply_recipe_overrides pkg-b "$t/ovr/pkg-b"
 grep -q 'WARNING: recipe override for pkg-b does not match' "$t/log" || fail "apply_recipe_overrides: non-matching override should warn"
 grep -q 'https://elsewhere.example/pkg-b.tar.gz' "$t/ovr/pkg-b/PKGBUILD" || fail "apply_recipe_overrides: non-matching recipe changed"
 
+mkdir -p "$t/ovr/ovr-git"
+cat > "$t/ovr/ovr-git/PKGBUILD" <<'EOF'
+source=("git+https://old.example/org-a/ovr-git.git")
+EOF
+mirror ovr-git ovr-git https://old.example/org-a/ovr-git.git
+git init -q --bare "$SRCDEST/legacy-ovr"
+git config --file "$SRCDEST/legacy-ovr/config" remote.origin.url https://old.example/org-a/ovr-git.git
+printf 'ovr-git\thttps://old.example/org-a/ovr-git.git\thttps://new.example/org-b/ovr-git.git\n' > "$t/ovr/overrides3"
+RECIPE_OVERRIDES_FILE=$t/ovr/overrides3
+: > "$t/log"
+apply_recipe_overrides ovr-git "$t/ovr/ovr-git"
+grep -q 'git+https://new.example/org-b/ovr-git.git' "$t/ovr/ovr-git/PKGBUILD" || fail "apply_recipe_overrides: mirror PKGBUILD URL not replaced"
+[ "$(origin ovr-git ovr-git)" = https://new.example/org-b/ovr-git.git ] || fail "apply_recipe_overrides: per-package mirror origin is $(origin ovr-git ovr-git)"
+[ "$(git config --file "$SRCDEST/ovr-git/ovr-git/config" --get remote.origin.fetch)" = '+refs/*:refs/*' ] || fail "apply_recipe_overrides: mirror refspec was not restored"
+[ "$(git config --file "$SRCDEST/ovr-git/ovr-git/config" --get remote.origin.mirror)" = true ] || fail "apply_recipe_overrides: mirror flag was not restored"
+[ "$(git config --file "$SRCDEST/legacy-ovr/config" --get remote.origin.url)" = https://new.example/org-b/ovr-git.git ] || fail "apply_recipe_overrides: top-level mirror origin was not repointed"
+grep -q 'source cache repointed:' "$t/log" || fail "apply_recipe_overrides: mirror repoint was not logged"
+
+# ── private recipes require CAUR_FORGE_GIT and CAUR_FORGE_LFS ────────────────────────────────────────────────────────────────────────
+eval "$(sed -n '/^private_tarball() {/,/^}/p' "$script")"
+eval "$(sed -n '/^prepare_private() {/,/^}/p' "$script")"
+
+declare -A private_repo=([priv-pkg]=org-a/priv-pkg) private_tag=([priv-pkg]=v1.0.0) private_path=([priv-pkg]=PKGBUILD)
+FORGE_GIT='' FORGE_LFS="$t/lfs"
+: > "$t/log"
+if prepare_private priv-pkg >/dev/null 2>&1; then fail "prepare_private should refuse empty FORGE_GIT"; fi
+grep -q 'CAUR_FORGE_GIT' "$t/log" || fail "prepare_private did not report missing CAUR_FORGE_GIT"
+if grep -q '/org-a/priv-pkg.git' "$t/log"; then fail "prepare_private probed filesystem root when FORGE_GIT was empty"; fi
+
+: > "$t/log"
+if private_tarball priv-pkg "$t/priv-out.tar.gz" >/dev/null 2>&1; then fail "private_tarball should refuse empty FORGE_GIT"; fi
+grep -q 'CAUR_FORGE_GIT' "$t/log" || fail "private_tarball did not report missing CAUR_FORGE_GIT"
+
+FORGE_GIT="$t/git" FORGE_LFS=''
+: > "$t/log"
+if private_tarball priv-pkg "$t/priv-out.tar.gz" >/dev/null 2>&1; then fail "private_tarball should refuse empty FORGE_LFS"; fi
+grep -q 'CAUR_FORGE_LFS' "$t/log" || fail "private_tarball did not report missing CAUR_FORGE_LFS"
+
+mkdir -p "$t/priv-bin"
+cat > "$t/priv-bin/gpg" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *--list-secret-keys*) printf 'fpr:::::::::0000000000000000000000000000000000000000:\n' ;;
+esac
+exit 0
+EOF
+cat > "$t/priv-bin/gpgconf" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod 0755 "$t/priv-bin/gpg" "$t/priv-bin/gpgconf"
+
+: > "$t/priv-packages"
+printf 'pkg-a\n' > "$t/pub-packages"
+printf 'priv-pkg\torg-a/priv-pkg\tv1.0.0\tPKGBUILD\tpriv-pkg\n' > "$t/priv-recipes"
+: > "$t/no-priv-recipes"
+printf 'dummy-key\n' > "$t/priv-key.asc"
+printf 'dummy-pub\n' > "$t/priv-pub.asc"
+
+run_caur_priv() { # extra env assignments and optional -- args
+  local -a env_args=() cmd_args=()
+  local after=0
+  for a in "$@"; do
+    if [ "$a" = "--" ]; then after=1; continue; fi
+    if [ "$after" -eq 0 ]; then env_args+=("$a"); else cmd_args+=("$a"); fi
+  done
+  env -i \
+    PATH="$t/priv-bin:$PATH" \
+    CAUR_REPO_DIR="$t/priv-repo" \
+    CAUR_STATE_DIR="$t/priv-state" \
+    CAUR_WORK_DIR="$t/priv-work" \
+    CAUR_LOCK_FILE="$t/priv.lock" \
+    RUNTIME_DIRECTORY="$t/priv-run" \
+    CAUR_BOOTSTRAP="$t/bootstrap.tar.zst" \
+    CAUR_FPR=0000000000000000000000000000000000000000 \
+    CAUR_PUBKEY="$t/priv-pub.asc" \
+    "${env_args[@]}" \
+    bash "$script" "${cmd_args[@]}"
+}
+
+# 1. private recipe with unset CAUR_FORGE_GIT
+rc=0
+out=$(run_caur_priv \
+  CAUR_PACKAGES="$t/priv-packages" \
+  CAUR_PRIVATE_RECIPES="$t/priv-recipes" \
+  CAUR_KEY_FILE="$t/priv-key.asc" \
+  CAUR_FORGE_LFS="$t/lfs" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "private recipe with unset CAUR_FORGE_GIT exited 0: $out"
+grep -q 'CAUR_FORGE_GIT' <<<"$out" || fail "unset CAUR_FORGE_GIT did not mention CAUR_FORGE_GIT: $out"
+if grep -qE '/org-a/priv-pkg\.git|up to date' <<<"$out"; then fail "unset CAUR_FORGE_GIT probed root or skipped silently: $out"; fi
+
+# 2. private recipe with unset CAUR_FORGE_LFS
+rc=0
+out=$(run_caur_priv \
+  CAUR_PACKAGES="$t/priv-packages" \
+  CAUR_PRIVATE_RECIPES="$t/priv-recipes" \
+  CAUR_KEY_FILE="$t/priv-key.asc" \
+  CAUR_FORGE_GIT="$t/git" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "private recipe with unset CAUR_FORGE_LFS exited 0: $out"
+grep -q 'CAUR_FORGE_LFS' <<<"$out" || fail "unset CAUR_FORGE_LFS did not mention CAUR_FORGE_LFS: $out"
+if grep -q 'up to date' <<<"$out"; then fail "unset CAUR_FORGE_LFS skipped silently: $out"; fi
+
+# 3. private recipe selected via positional arg with both unset
+rc=0
+out=$(run_caur_priv \
+  CAUR_PACKAGES="$t/priv-packages" \
+  CAUR_PRIVATE_RECIPES="$t/priv-recipes" \
+  CAUR_KEY_FILE="$t/priv-key.asc" \
+  -- priv-pkg 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "positional private recipe with unset forge roots exited 0: $out"
+grep -q 'CAUR_FORGE_GIT' <<<"$out" || fail "positional private recipe did not mention CAUR_FORGE_GIT: $out"
+
+# 4. no private recipes: CAUR_FORGE_GIT and CAUR_FORGE_LFS are not required (stops at key check)
+rc=0
+out=$(run_caur_priv \
+  CAUR_PACKAGES="$t/pub-packages" \
+  CAUR_PRIVATE_RECIPES="$t/no-priv-recipes" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "missing key should exit non-zero: $out"
+if grep -qE 'CAUR_FORGE_GIT|CAUR_FORGE_LFS' <<<"$out"; then fail "public-only run demanded forge roots: $out"; fi
+grep -q 'CAUR_SOPS_FILE' <<<"$out" || fail "public-only run did not reach key check: $out"
+
 # ── static invariants on caur-build.sh ─────────────────────────────────────────────────────────────────────────────────────────────
 grep -qF 'ln -sf "$REPO_NAME.db.tar.zst.sig" "$STAGE/$REPO_NAME.db.sig"' "$script" || fail "invariant: canonical db symlink line missing"
 grep -qF 'ln -sf "$REPO_NAME.files.tar.zst.sig" "$STAGE/$REPO_NAME.files.sig"' "$script" || fail "invariant: canonical files symlink line missing"

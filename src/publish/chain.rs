@@ -1021,7 +1021,8 @@ fn seal_mode(
     tag: &str,
     seal: Option<u32>,
 ) -> ChainResult<ExitCode> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let kind = mode.strip_prefix("seal-").unwrap_or(mode);
     let dir = instance_dir(get, kind, commit)?;
     let manifest_name = manifest_of(kind);
@@ -1062,6 +1063,15 @@ fn seal_mode(
         }
         let _ = path;
     }
+    let sealed_path = dir.join("SEALED");
+    if let Ok(meta) = std::fs::symlink_metadata(&sealed_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(refuse(format!(
+                "{} is not a regular file: not sealed",
+                sealed_path.display()
+            )));
+        }
+    }
     for (path, _) in &entries {
         std::os::unix::fs::lchown(path, Some(seal_uid), Some(group))
             .map_err(|e| refuse(format!("cannot own {}: {e}", path.display())))?;
@@ -1075,12 +1085,25 @@ fn seal_mode(
     }
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))
         .map_err(|e| refuse(format!("cannot set the mode of {}: {e}", dir.display())))?;
-    let sealed_path = dir.join("SEALED");
-    std::fs::write(
-        &sealed_path,
-        format!("sealed repository {repo} tag {tag} commit {commit}\n"),
-    )
-    .map_err(|e| refuse(format!("cannot write {}: {e}", sealed_path.display())))?;
+    match std::fs::remove_file(&sealed_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(refuse(format!(
+                "cannot replace {}: {e}",
+                sealed_path.display()
+            )));
+        }
+    }
+    let mut sealed_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&sealed_path)
+        .map_err(|e| refuse(format!("cannot create {}: {e}", sealed_path.display())))?;
+    sealed_file
+        .write_all(format!("sealed repository {repo} tag {tag} commit {commit}\n").as_bytes())
+        .map_err(|e| refuse(format!("cannot write {}: {e}", sealed_path.display())))?;
     std::fs::set_permissions(&sealed_path, std::fs::Permissions::from_mode(0o644)).map_err(
         |e| {
             refuse(format!(
@@ -1193,7 +1216,7 @@ fn failed_mode(
         Ok(response) => response.status.to_string(),
         Err(_) => "000".to_owned(),
     };
-    println!("release-chain: failure status of {commit} on {repo}: HTTP {code}: {why}");
+    println!("release-chain: failure status of {commit} on {repo}: HTTP {code}: {why_full}");
     Ok(ExitCode::SUCCESS)
 }
 

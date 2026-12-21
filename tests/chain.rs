@@ -866,3 +866,78 @@ fn without_rc_cidr_the_command_runs_in_process() {
     assert!(text.contains("Error:"), "{text}");
     assert!(!text.contains("REFUSED"), "{text}");
 }
+
+#[test]
+fn seal_refuses_a_preexisting_sealed_symlink() {
+    let fx = fixture();
+    fx.request("org-a/prog", "v0.1.0");
+    let src_dir = fx.path("source").join(C);
+    let out = src_dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("source.bundle"), "data\n").unwrap();
+    let bundle_sha = sha256(b"data\n");
+    std::fs::write(
+        out.join("source.json"),
+        format!(
+            "{{\"schema\":1,\"repository\":\"org-a/prog\",\"tag\":\"v0.1.0\",\"commit\":\"{C}\",\"bundle_sha256\":\"{bundle_sha}\"}}\n"
+        ),
+    )
+    .unwrap();
+    let outside = fx.path("outside.txt");
+    std::fs::write(&outside, "keep me\n").unwrap();
+    symlink(&outside, src_dir.join("SEALED")).unwrap();
+
+    let (code, text) = fx.run("seal-source", C);
+    assert_eq!(code, 2, "seal with symlinked SEALED: exit {code}: {text}");
+    assert!(text.contains("REFUSED"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "keep me\n",
+        "seal followed the SEALED symlink"
+    );
+}
+
+#[test]
+fn failed_logs_full_reason_while_truncating_json_description() {
+    let fx = fixture();
+    let forge = FakeForge::start();
+    fx.request("org-a/prog", "v0.1.0");
+    let logs = fx.path("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let unit = format!("cidrpublishdry@{C}.service");
+    let reason = format!("{}TAILMARK", "a".repeat(92));
+    assert_eq!(reason.len(), 100);
+    let start = format!("release-chain: dry repository org-a/prog tag v0.1.0 commit {C}\n");
+    std::fs::write(
+        logs.join(format!("{unit}.log")),
+        format!("{start}Error: {reason}\n"),
+    )
+    .unwrap();
+
+    let cred = fx.path("cred").display().to_string();
+    let forge_base = forge.base.clone();
+    let logs_text = logs.display().to_string();
+    let (code, text) = fx.run_env(
+        "failed",
+        C,
+        &[
+            ("RC_FORGE", forge_base.as_str()),
+            ("CREDENTIALS_DIRECTORY", cred.as_str()),
+            ("MONITOR_UNIT", unit.as_str()),
+            ("MONITOR_SERVICE_RESULT", "start-limit-hit"),
+            ("RC_LOGS", logs_text.as_str()),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "failed long reason: {text}");
+    let description = forge.last_body()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(description.chars().count(), 140, "{description}");
+    assert!(!description.contains("TAILMARK"), "{description}");
+    assert!(
+        text.contains("TAILMARK"),
+        "stdout truncated why_full: {text}"
+    );
+}

@@ -265,6 +265,8 @@ vcs_fingerprint() { # pkg
 # the forge's LFS store (a plain archive carries only the pointers, and makepkg cannot fetch them). The object is checked against
 # its oid; a missing or mismatching object fails the unit.
 private_tarball() { # unit out.tar.gz
+  [ -n "$FORGE_GIT" ] || { log "ERROR: CAUR_FORGE_GIT is required when private recipes are declared"; return 1; }
+  [ -n "$FORGE_LFS" ] || { log "ERROR: CAUR_FORGE_LFS is required when private recipes are declared"; return 1; }
   local u=$1 out=$2 git="$FORGE_GIT/${private_repo[$1]}.git" top=${private_repo[$1]##*/} work f oid obj
   work=$(mktemp -d)
   if ! git -c "safe.directory=$git" --git-dir="$git" archive --prefix="$top/" "${private_tag[$u]}" | tar -x -C "$work"; then
@@ -298,6 +300,7 @@ pkgbuild_version() { # file
 # Prepare one private unit from the forge copy at its tag: the recipe directory into $STATE/private/<unit>, the version into
 # private_version[<unit>] (the source tarball is made in the build loop). Returns non-zero, after saying why, when the tag or the copy is not there (the unit is then skipped).
 prepare_private() { # unit
+  [ -n "$FORGE_GIT" ] || { log "ERROR: CAUR_FORGE_GIT is required when private recipes are declared"; return 1; }
   local u=$1 git="$FORGE_GIT/${private_repo[$1]}.git" tag=${private_tag[$1]} rpath=${private_path[$1]} rdir n ver dir
   [ -d "$git" ] || { log "WARNING: private $u: no forge copy at $git — skipped"; return 1; }
   # the copy belongs to another account than the one this unit runs as
@@ -344,6 +347,10 @@ if [ -r "$PRIVATE_FILE" ]; then
     fi
     private_repo[$u]=$repo; private_tag[$u]=$tag; private_path[$u]=$rpath; private_names[$u]=$names
   done < "$PRIVATE_FILE"
+fi
+if [ "${#private_repo[@]}" -gt 0 ]; then
+  [ -n "$FORGE_GIT" ] || die "CAUR_FORGE_GIT is required when private recipes are declared"
+  [ -n "$FORGE_LFS" ] || die "CAUR_FORGE_LFS is required when private recipes are declared"
 fi
 # a private name is never a public one: it must not reach the AUR RPC or an aur.archlinux.org clone
 for u in "${!private_repo[@]}"; do
