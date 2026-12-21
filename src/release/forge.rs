@@ -3,7 +3,7 @@
 //!
 //! The forge is named by the variables a runner exports (`GITHUB_SERVER_URL`, `GITHUB_REPOSITORY`); the job token by
 //! `CIDR_FORGE_TOKEN`, else `CCID_FORGE_TOKEN`, `FORGEJO_TOKEN`, `GITHUB_TOKEN`. The reading credential is the file named
-//! by `CIDR_FORGE_READ_TOKEN_FILE` (else `CCID_FORGE_READ_TOKEN_FILE`), else `$CREDENTIALS_DIRECTORY/forgejo-ci-read`.
+//! by `CIDR_FORGE_READ_TOKEN_FILE` (else `CCID_FORGE_READ_TOKEN_FILE`), else the read credential file in `$CREDENTIALS_DIRECTORY`.
 //! `CIDR_RELEASE_RETRY_DELAY` (seconds) sets the pause between repeated attempts.
 use crate::{Error, Result};
 use cidf::draft::Draft;
@@ -104,15 +104,22 @@ impl Forge {
         .ok_or_else(|| {
             Error::Refused("the forge job token (CIDR_FORGE_TOKEN) is required".into())
         })?;
-        let read_file = variable("CIDR_FORGE_READ_TOKEN_FILE")
-            .or_else(|| variable("CCID_FORGE_READ_TOKEN_FILE"))
-            .or_else(|| {
-                variable("CREDENTIALS_DIRECTORY").map(|dir| format!("{dir}/forgejo-ci-read"))
-            });
-        let read_token = read_file
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| plain_token(text));
+        let explicit = ["CIDR_FORGE_READ_TOKEN_FILE", "CCID_FORGE_READ_TOKEN_FILE"]
+            .into_iter()
+            .find(|var| variable(var).is_some());
+        let read_token = if let Some(var) = explicit {
+            cidk::leaf::read_env_named_path(var, cidk::leaf::Mode::Trim)
+                .ok()
+                .map(|secret| secret.expose().to_owned())
+        } else {
+            variable("CREDENTIALS_DIRECTORY").and_then(|dir| {
+                cidk::leaf::Directory::in_dir(dir)
+                    .read(cidk::leaf::names::FORGEJO_CI_READ, cidk::leaf::Mode::Trim)
+                    .ok()
+                    .map(|secret| secret.expose().to_owned())
+            })
+        }
+        .filter(|text| plain_token(text));
         let delay = variable("CIDR_RELEASE_RETRY_DELAY")
             .and_then(|value| value.parse().ok())
             .map_or(Duration::from_secs(20), Duration::from_secs);

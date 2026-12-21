@@ -28,6 +28,7 @@ tempfile = "3"
 thiserror = "2"
 toml = "1.0"
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "6abbb5e42375c2ce4b4a118dd88dca524b9797d3" }
+cidk = { git = "https://git.corbet.ch/corbet-forge/cidk", rev = "9fe9d7cecca1e511ac6e6908d158ebb5656e69a8", default-features = false }
 pinfile = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "62d265fa90668009700210efd3bd5f34da8f7f52" }
 walkdir = "3"
 sha1 = "0.10"

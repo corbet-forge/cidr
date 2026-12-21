@@ -221,11 +221,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cidk"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-forge/cidk?rev=9fe9d7cecca1e511ac6e6908d158ebb5656e69a8#9fe9d7cecca1e511ac6e6908d158ebb5656e69a8"
+
+[[package]]
 name = "cidr"
 version = "0.1.6"
 dependencies = [
  "anyhow",
  "cidf",
+ "cidk",
  "clap",
  "flate2",
  "hex",
