@@ -114,6 +114,11 @@ pub struct BinaryDecl {
     /// A file of the repository whose text is the body of the release (default: one generated line).
     #[serde(default)]
     pub notes: Option<String>,
+    /// Every path of the repository that goes into the release: globs (`*`, `?`, `**`); a directory's name covers what
+    /// is below it. With it, a release goes on although `main` moved, as long as none of them changed (see
+    /// [`crate::release::inputs`]). Without it every file counts and a moved `main` refuses the release.
+    #[serde(default)]
+    pub inputs: Vec<String>,
     /// The assets a user installs on each platform: platform -> one file name or a list of them. An own file name
     /// holds `{version}` for the released version (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`); a
     /// `{ upstream = "<name>" }` entry pins an upstream bundle under its own name, and one that also names
@@ -178,6 +183,9 @@ pub struct LibraryDecl {
     /// A file of the repository whose text is the body of the release (default: one generated line).
     #[serde(default)]
     pub notes: Option<String>,
+    /// Every path of the repository that goes into the release, as a binary program's `inputs`.
+    #[serde(default)]
+    pub inputs: Vec<String>,
     /// Whether this single library program releases as a product (`build-<name>-<commit>`, `<name>-v<version>`); with
     /// several library programs every program is a product and `product = false` is refused. Absent keeps the old rule:
     /// a product only when several library programs are declared.
@@ -646,6 +654,7 @@ fn build_with_pins(
                 receipts: Vec::new(),
                 receipt_identity: Vec::new(),
                 notes: library.notes.clone(),
+                inputs: library.inputs.clone(),
                 artifacts: Default::default(),
                 channels: library.channels.clone(),
                 packages: library.packages.clone(),
@@ -846,6 +855,7 @@ fn validate_library(library: &LibraryDecl) -> Result<()> {
         receipts: Vec::new(),
         receipt_identity: Vec::new(),
         notes: library.notes.clone(),
+        inputs: library.inputs.clone(),
         artifacts: Default::default(),
         channels: library.channels.clone(),
         packages: library.packages.clone(),

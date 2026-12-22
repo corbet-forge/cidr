@@ -6,6 +6,7 @@
 
 use super::binding;
 use super::forge::{require_tokenless, Forge};
+use super::inputs;
 use super::settle::settle_existing;
 use super::{
     entry_name, package_file, record, security, version, Config, Plan, RECORD, SUMS, TOOLCHAIN_FILE,
@@ -669,19 +670,61 @@ pub fn version_is_free(forge: &Forge, tag: &str) -> Result<()> {
     Ok(())
 }
 
+/// The release's source is `main`, or `main` moved on from it and nothing that goes into the release changed.
 fn require_current(forge: &Forge, job: &Job) -> Result<()> {
     let head = forge.branch_head(BRANCH)?;
     if head == job.sha {
-        Ok(())
-    } else {
-        Err(refused(format!(
-            "source {} is no longer {BRANCH} (now {head}); the release is refused",
-            job.sha
-        )))
+        return Ok(());
     }
+    let moved = format!(
+        "source {} is no longer {BRANCH} (now {head}); the release is refused",
+        job.sha
+    );
+    if !forge.api.is_ancestor(&forge.repo, &job.sha, &head)? {
+        return Err(refused(format!(
+            "{moved}: {BRANCH} does not contain the source any more"
+        )));
+    }
+    let built = forge.api.tree(&forge.repo, &job.sha)?;
+    let now = forge.api.tree(&forge.repo, &head)?;
+    let changed = inputs::changed(&built, &now);
+    if job.config.inputs.is_empty() {
+        return Err(refused(format!(
+            "{moved}: the program declares no `inputs`, so every file goes into the release, and these changed: {}",
+            inputs::listed(&changed)
+        )));
+    }
+    // A submodule's commit is not in the listing of files, so its change could not be seen.
+    if built
+        .iter()
+        .chain(&now)
+        .any(|file| file.path == ".gitmodules")
+    {
+        return Err(refused(format!(
+            "{moved}: the repository holds submodules, whose changes cannot be read from the forge"
+        )));
+    }
+    if let Some(input) = inputs::unmatched(&job.config.inputs, &built) {
+        return Err(refused(format!(
+            "{moved}: `inputs` names {input:?}, which is no file of the source"
+        )));
+    }
+    let used = inputs::used(&job.config, &changed);
+    if !used.is_empty() {
+        return Err(refused(format!(
+            "{moved}: what goes into the release changed: {}",
+            inputs::listed(&used)
+        )));
+    }
+    eprintln!(
+        "cidr release: {BRANCH} moved to {head}, and nothing that goes into the release changed: {} is released",
+        job.sha
+    );
+    Ok(())
 }
 
-/// Refuse a release that must not start: another source than main, a version already released, a red verdict.
+/// Refuse a release that must not start: a source that is no longer what `main` holds, a version already released, a red
+/// verdict.
 pub fn preflight(job: &Job, forge: &Forge) -> Result<()> {
     // The public tag names the `release-sums/<tag>` status written at the end: a tag that cannot is refused now, not after
     // the release is public.

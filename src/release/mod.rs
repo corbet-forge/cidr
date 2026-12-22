@@ -29,6 +29,7 @@ pub mod channels;
 pub mod flow;
 pub mod forge;
 mod glob;
+pub mod inputs;
 pub mod record;
 pub mod security;
 pub mod settle;
@@ -139,6 +140,7 @@ pub fn validate(config: &Config) -> Result<()> {
         )));
     }
     version::check_file(&config.version)?;
+    inputs::check_declared(&config.inputs, name)?;
     crate::decl::check_argv(&config.build, "build", name)?;
     if let Some(seal) = &config.seal {
         crate::decl::check_argv(seal, "seal", name)?;

@@ -63,6 +63,8 @@ pub struct State {
     pub annotated: BTreeMap<String, (String, bool, String)>,
     /// Commits that are ancestors of the tip of main.
     pub ancestors: std::collections::BTreeSet<String>,
+    /// The files of a commit of `o/r`: commit -> (path -> blob id).
+    pub trees: BTreeMap<String, BTreeMap<String, String>>,
     /// Files of the repository `o/r` read as data (`.ci/release.toml`).
     pub repo_files: BTreeMap<String, Vec<u8>>,
     /// Generic packages: `pkg/version/file` -> bytes.
@@ -577,6 +579,22 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             200,
             json!({"commit": {"verification": {"verified": false, "reason": "gpg.error.not_signed_commit"}}}).to_string().as_bytes(),
         ),
+        ("GET", ["git", "trees", commit]) => match s.trees.get(*commit) {
+            Some(files) => {
+                let tree: Vec<Value> = files
+                    .iter()
+                    .map(|(path, sha)| json!({"path": path, "mode": "100644", "type": "blob", "sha": sha}))
+                    .collect();
+                respond(
+                    &mut stream,
+                    200,
+                    json!({"tree": tree, "truncated": false, "total_count": tree.len()})
+                        .to_string()
+                        .as_bytes(),
+                )
+            }
+            None => respond(&mut stream, 404, b"{}"),
+        },
         ("GET", ["compare", range]) => {
             // `<descendant>...<ancestor>`: the ancestor has no commit the descendant lacks when it is on main.
             let (_, ancestor) = range.split_once("...").unwrap_or(("", ""));

@@ -356,6 +356,7 @@ notes = true                       # the release notes end with "Security and de
 | `artifacts` | yes | The files a user installs on each declared platform: platform to one name, or to a list of entries. An own entry is a name with `{version}` for the version and no other placeholder (a forgotten `{version}` is refused); an `{ upstream = "<name>" }` entry pins an upstream bundle under its plain name, with no placeholder at all, and one that also names `pin = "<file>"` takes each `{key}` of its name from that pin file when the table is read (see "An upstream bundle from its pin file" below), so the pin file is the one place the bundle's version lives. A platform with no entry (or an empty list) is refused when the program is read, and a name may appear only once in the whole program; a release whose plan holds a platform without all of its entries is refused at `stage` and `promote`. |
 | `build` | yes | The build command (argv). |
 | `legs` | per OS of `platforms` | The command each platform leg runs on its label (`windows`, `macos`). |
+| `inputs` | no | Every path that goes into the release: globs (`*`, `?`, `**`); a directory's name covers what is below it. See "A moved `main`". |
 | `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion and may only replace the declared manifests. |
 | `scratch`, `receipts`, `receipt_identity` | no | See above. |
 
@@ -488,7 +489,7 @@ the same forge with one commit named `Update <program> to <version>`, or none wh
 
 | Step | What it does |
 | --- | --- |
-| `preflight` | refuse a release that must not start: the commit is not the tip of `main`, the tag `v<version>` exists as a release or a tag, the commit's `ccid/verdict` status is red or `skipped` |
+| `preflight` | refuse a release that must not start: the commit is not what `main` holds (see "A moved `main`" below), the tag `v<version>` exists as a release or a tag, the commit's `ccid/verdict` status is red or `skipped` |
 | `build --out DIR` | run the build command; leave `DIR/files` (the release's files), `DIR/files.sums` and `DIR/build.json` (program, version, commit) |
 | `upload --from DIR` | check that `DIR` is what `build` left (the commit, the program, the version, exactly the recorded files and sums), preflight, then make the draft `build-<commit>` (target: the commit) and upload every file, each checked by size on the release (a part the forge kept of a broken upload is removed and the file uploaded again, four attempts); a rerun resumes: held files must have exactly this run's bytes, receipts, leg markers and the `SHA256SUMS` of a promotion that failed are kept; a draft that holds one name twice is refused. When the runner provides `$GITHUB_OUTPUT`, it writes `released`, `legs`, `version`, `tag` (the public tag the release will carry, so a later job takes it as it is and never derives it again) and `class` |
 | `leg fetch <os> --work DIR` | the draft's files into `DIR/in`, an empty `DIR/out` (nothing to do when this version holds no platform of that OS) |
@@ -499,6 +500,18 @@ the same forge with one commit named `Update <program> to <version>`, or none wh
 | `promote --work DIR` | write the changed manifests, then `SHA256SUMS` last; check the draft holds exactly the sealed files; remove the markers and the scratch files from the draft; rename it to `v<version>` (the forge makes the tag); check the public release; then write the commit status `release-sums/<tag>` (see below). A repeat (the public release exists) verifies its `SHA256SUMS`, writes the status when it is missing and needs no `--work` |
 | `put FILE...`, `fetch [NAME...] --into DIR`, `discard` | token commands for the draft of the commit: add, replace or leave identical files (a same-size file whose bytes cannot be read back is an error, never a guess); download; delete the draft (never a public release) |
 | `sums DIR`, `version`, `platforms` | print the `SHA256SUMS` text of a directory; the version and class; the platforms |
+
+#### A moved `main`
+
+Every step that talks to the forge (`preflight`, `upload`, `leg fetch`, `stage`, `promote`) wants the released commit to
+be the tip of `main`. When `main` moved on, the step goes on only if nothing that goes into the release changed, and the
+release still names the commit it was built from. For that the program declares `inputs`. Counted besides them, always:
+`.ci`, `.cargo`, `Cargo.lock`, `rust-toolchain`, `rust-toolchain.toml`, the version file and the notes file. So
+`inputs` must name everything else the build reads (sources, patches, pin files, scripts).
+
+The step refuses, naming what changed, when one of those paths changed; when the program declares no `inputs` (then every
+file counts); when `main` no longer contains the commit; when an entry of `inputs` is no file of the commit (a misspelling
+would hide every change); and when the repository holds submodules, whose changes the forge's file listing does not show.
 
 `--repo DIR` (default `.`) names the repository, `--program` (or `CIDR_RELEASE_PROGRAM`) the program when several are
 declared, `--commit` (default `CI_COMMIT_SHA`, else the checkout's `HEAD`) the commit of `preflight`, `put`, `fetch` and

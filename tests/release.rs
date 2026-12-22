@@ -607,6 +607,113 @@ fn preflight_refuses_a_moved_main_a_red_verdict_and_an_existing_tag() {
     assert_eq!(repo.fake.count("POST"), 0);
 }
 
+const WITH_INPUTS: &str = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+inputs = ["src", "Cargo.toml"]
+artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
+build = ["sh", "-c", "printf 'binary-bytes' > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\""]
+"#;
+
+/// `main` moves from the built commit to `head`, whose files are the source's with `edits` made (`None` removes one).
+fn move_main(repo: &Repo, head: &str, edits: &[(&str, Option<&str>)]) {
+    let source: std::collections::BTreeMap<String, String> = [
+        (".ci/release.toml", "r1"),
+        ("Cargo.toml", "c1"),
+        ("contrib/wrapper", "w1"),
+        ("src/main.rs", "m1"),
+    ]
+    .iter()
+    .map(|(path, sha)| (path.to_string(), sha.to_string()))
+    .collect();
+    let mut after = source.clone();
+    for (path, sha) in edits {
+        match sha {
+            Some(sha) => after.insert(path.to_string(), sha.to_string()),
+            None => after.remove(*path),
+        };
+    }
+    repo.fake.with(|s| {
+        s.branches.insert("main".into(), head.into());
+        s.ancestors.insert(SHA.into());
+        s.trees.insert(SHA.into(), source);
+        s.trees.insert(head.into(), after);
+    });
+}
+
+#[test]
+fn a_release_goes_on_when_main_moved_outside_its_inputs_and_names_the_built_commit() {
+    let repo = repo("0.1.1", WITH_INPUTS);
+    repo.build();
+    move_main(&repo, &"b".repeat(40), &[("contrib/wrapper", Some("w2"))]);
+    repo.ok(&["release", "upload", "--from", &repo.out()]);
+    let work = repo.work("work");
+    repo.ok(&["release", "stage", "--work", &work]);
+    repo.ok_tokenless(&["release", "seal", "--work", &work]);
+    repo.ok(&["release", "promote", "--work", &work]);
+    assert!(repo.fake.release("v0.1.1").is_some_and(|(draft, _)| !draft));
+    repo.fake.with(|s| assert_eq!(s.tags["v0.1.1"], SHA));
+
+    // A repeat after main moved again changes nothing.
+    move_main(&repo, &"d".repeat(40), &[("contrib/wrapper", Some("w3"))]);
+    repo.ok(&["release", "promote"]);
+}
+
+#[test]
+fn a_release_is_refused_when_main_moved_inside_its_inputs_and_the_refusal_names_the_paths() {
+    let repo = repo("0.1.1", WITH_INPUTS);
+    repo.build();
+    for (edits, named) in [
+        (
+            vec![("src/main.rs", Some("m2")), ("contrib/wrapper", Some("w2"))],
+            "changed: src/main.rs",
+        ),
+        (vec![("src/new.rs", Some("n1"))], "changed: src/new.rs"),
+        (vec![("src/main.rs", None)], "changed: src/main.rs"),
+        (
+            vec![(".ci/release.toml", Some("r2"))],
+            "changed: .ci/release.toml",
+        ),
+        (vec![("Cargo.lock", Some("l1"))], "changed: Cargo.lock"),
+    ] {
+        move_main(&repo, &"c".repeat(40), &edits);
+        let stderr = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
+        assert!(stderr.contains("no longer main"), "{stderr}");
+        assert!(stderr.trim_end().ends_with(named), "{stderr}");
+    }
+    assert_eq!(repo.fake.count("POST"), 0);
+}
+
+#[test]
+fn a_moved_main_is_refused_without_inputs_without_the_source_or_with_an_input_that_is_no_file() {
+    let plain = repo("0.1.1", PATCH_PROGRAM);
+    move_main(&plain, &"b".repeat(40), &[("contrib/wrapper", Some("w2"))]);
+    let stderr = plain.stderr_of_failure(&["release", "preflight"]);
+    assert!(stderr.contains("declares no `inputs`"), "{stderr}");
+    assert!(stderr.contains("contrib/wrapper"), "{stderr}");
+
+    let gone = repo("0.1.1", WITH_INPUTS);
+    move_main(&gone, &"b".repeat(40), &[]);
+    gone.fake.with(|s| s.ancestors.clear());
+    assert!(gone
+        .stderr_of_failure(&["release", "preflight"])
+        .contains("does not contain the source"));
+
+    let misspelt = repo("0.1.1", &WITH_INPUTS.replace("\"src\"", "\"scr\""));
+    move_main(&misspelt, &"b".repeat(40), &[("src/main.rs", Some("m2"))]);
+    assert!(misspelt
+        .stderr_of_failure(&["release", "preflight"])
+        .contains("\"scr\", which is no file"));
+
+    let outside = repo("0.1.1", &WITH_INPUTS.replace("\"src\"", "\"../src\""));
+    assert!(outside
+        .stderr_of_failure(&["release", "preflight"])
+        .contains("is not a path or glob inside the repository"));
+}
+
 /// Two binary programs: the good one the build names, and a second whose product name is hyphenated.
 const GOOD_AND_HYPHENATED: &str = r#"
 [[program]]
