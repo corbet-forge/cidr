@@ -239,6 +239,13 @@ impl Forge {
                     body: None,
                 })
                 .map_err(|error| Error::Failed(format!("cannot read {list}: {error}")))?;
+            // No commit at all matches a query with `path`: the forge answers 404 with this message, not an empty list.
+            if answer.status == 404
+                && serde_json::from_slice::<serde_json::Value>(&answer.body)
+                    .is_ok_and(|body| body["message"] == "FileCommitsCount")
+            {
+                return Ok(entries);
+            }
             if answer.status != 200 {
                 return Err(Error::Failed(format!(
                     "cannot read {list}: the forge answered {}",

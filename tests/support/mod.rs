@@ -593,6 +593,17 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
                     json!({"parents": vec![json!({}); *parents], "commit": {"message": message}})
                 })
                 .collect();
+            // Forgejo answers 404, not an empty list, when no commit at all matches a query with `path`.
+            let any = s.commits.iter().any(|(_, _, paths, held)| {
+                !held.contains(&not) && paths.iter().any(|p| p.starts_with(&format!("{under}/")))
+            });
+            if !under.is_empty() && !any {
+                return respond(
+                    &mut stream,
+                    404,
+                    br#"{"message":"FileCommitsCount","url":"x","errors":[]}"#,
+                );
+            }
             respond(&mut stream, 200, json!(found).to_string().as_bytes())
         }
         ("GET", ["tags", tag]) => match s.tags.get(*tag) {

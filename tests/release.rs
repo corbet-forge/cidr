@@ -2997,3 +2997,15 @@ fn a_subject_stays_plain_text() {
         "{notes}"
     );
 }
+
+#[test]
+fn a_program_whose_directory_no_commit_touched_is_released() {
+    let notes = product_notes(
+        &["cli-v0.1.0"],
+        vec![commit("raise the workspace version", 1, "Cargo.toml", &[])],
+    );
+    assert!(
+        notes.ends_with("\n\nNo commit touched this program's directory since cli-v0.1.0.\n"),
+        "{notes}"
+    );
+}
