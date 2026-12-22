@@ -730,6 +730,11 @@ pub fn preflight(job: &Job, forge: &Forge) -> Result<()> {
     // the release is public.
     binding::context(&job.public_tag())?;
     require_current(forge, job)?;
+    if let Some(input) = inputs::unmatched_in_checkout(&job.config.inputs, &job.repo)? {
+        return Err(refused(format!(
+            "`inputs` names {input:?}, which is no file of the source"
+        )));
+    }
     version_is_free(forge, &job.public_tag())?;
     match forge.context_status(&job.sha, VERDICT)? {
         Some(StatusState::Failure | StatusState::Error) => Err(refused(format!(

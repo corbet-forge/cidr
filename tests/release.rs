@@ -37,6 +37,9 @@ fn repo(version: &str, programs: &str) -> Repo {
         format!("schema = 1\n{programs}"),
     )
     .unwrap();
+    // a source file, so that a table's `inputs = ["src", ..]` names something of the checkout
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let token_file = scratch.path().join("read-token");
     std::fs::write(&token_file, READ).unwrap();
@@ -2770,4 +2773,97 @@ build = ["sh", "-c", "printf crate > \"$CIDR_RELEASE_DIR/lib-$CIDR_RELEASE_VERSI
         &unlisted_repo.out(),
     ]);
     assert!(error.contains("does not name crates"), "{error}");
+}
+
+// ---- what goes into a release besides `inputs` ----
+fn move_trees(repo: &Repo, head: &str, source: &[(&str, &str)], after: &[(&str, &str)]) {
+    let map = |l: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        l.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    repo.fake.with(|s| {
+        s.branches.insert("main".into(), head.into());
+        s.ancestors.insert(SHA.into());
+        s.trees.insert(SHA.into(), map(source));
+        s.trees.insert(head.into(), map(after));
+    });
+}
+
+#[test]
+fn a_raised_inherited_version_refuses_the_release() {
+    let decl = WITH_INPUTS
+        .replace(
+            "version = \"Cargo.toml\"",
+            "version = \"crates/prog/Cargo.toml\"",
+        )
+        .replace(
+            "inputs = [\"src\", \"Cargo.toml\"]",
+            "inputs = [\"crates/prog\"]",
+        );
+    let repo = repo("0.1.1", &decl);
+    std::fs::create_dir_all(repo.path().join("crates/prog")).unwrap();
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        "[workspace]\nmembers=[\"crates/prog\"]\n[workspace.package]\nversion=\"0.1.1\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("crates/prog/Cargo.toml"),
+        "[package]\nname=\"prog\"\nversion.workspace=true\n",
+    )
+    .unwrap();
+    let base = [
+        (".ci/release.toml", "r1"),
+        ("Cargo.toml", "c1"),
+        ("crates/prog/Cargo.toml", "p1"),
+    ];
+    let mut now = base;
+    now[1].1 = "c2-version-0.1.2";
+    move_trees(&repo, &"b".repeat(40), &base, &now);
+    let out = repo.run(&["release", "preflight"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.trim_end().ends_with("changed: Cargo.toml"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_changed_pin_file_refuses_the_release() {
+    let decl = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+inputs = ["src", "Cargo.toml"]
+artifacts = { linux-x86_64 = ["prog-v{version}-linux-x86_64", { upstream = "seaweedfs-cw-{version}-linux-amd64.tar.gz", pin = "patches/seaweedfs.pin" }] }
+build = ["true"]
+"#;
+    let repo = repo("0.1.1", decl);
+    std::fs::create_dir_all(repo.path().join("patches")).unwrap();
+    std::fs::write(repo.path().join("patches/seaweedfs.pin"), "version=4.05\n").unwrap();
+    let base = [
+        (".ci/release.toml", "r1"),
+        ("Cargo.toml", "c1"),
+        ("patches/seaweedfs.pin", "s1"),
+        ("src/main.rs", "m1"),
+    ];
+    let mut now = base;
+    now[2].1 = "s2";
+    move_trees(&repo, &"b".repeat(40), &base, &now);
+    let out = repo.run(&["release", "preflight"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.trim_end().ends_with("changed: patches/seaweedfs.pin"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_misspelt_input_is_told_before_main_moves() {
+    let repo = repo("0.1.1", &WITH_INPUTS.replace("\"src\"", "\"scr\""));
+    let err = repo.stderr_of_failure(&["release", "preflight"]);
+    assert!(err.contains("\"scr\", which is no file"), "{err}");
 }

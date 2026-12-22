@@ -506,12 +506,14 @@ the same forge with one commit named `Update <program> to <version>`, or none wh
 Every step that talks to the forge (`preflight`, `upload`, `leg fetch`, `stage`, `promote`) wants the released commit to
 be the tip of `main`. When `main` moved on, the step goes on only if nothing that goes into the release changed, and the
 release still names the commit it was built from. For that the program declares `inputs`. Counted besides them, always:
-`.ci`, `.cargo`, `Cargo.lock`, `rust-toolchain`, `rust-toolchain.toml`, the version file and the notes file. So
-`inputs` must name everything else the build reads (sources, patches, pin files, scripts).
+`.ci`, `.cargo`, `Cargo.lock`, `rust-toolchain`, `rust-toolchain.toml`, the version file, the notes file, the pin files
+the `artifacts` entries name, and every `Cargo.toml`, `Cargo.lock`, `rust-toolchain*` and `.cargo` in the directory of
+the version file and in the directories above it (an inherited version, `[profile]`, `[patch]` and workspace
+dependencies stand there). So `inputs` must name everything else the build reads (sources, patches, scripts).
 
 The step refuses, naming what changed, when one of those paths changed; when the program declares no `inputs` (then every
 file counts); when `main` no longer contains the commit; when an entry of `inputs` is no file of the commit (a misspelling
-would hide every change); and when the repository holds submodules, whose changes the forge's file listing does not show.
+would hide every change; the checkout is looked at on the first run too); and when the repository holds submodules, whose changes the forge's file listing does not show.
 
 `--repo DIR` (default `.`) names the repository, `--program` (or `CIDR_RELEASE_PROGRAM`) the program when several are
 declared, `--commit` (default `CI_COMMIT_SHA`, else the checkout's `HEAD`) the commit of `preflight`, `put`, `fetch` and

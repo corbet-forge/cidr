@@ -119,6 +119,10 @@ pub struct BinaryDecl {
     /// [`crate::release::inputs`]). Without it every file counts and a moved `main` refuses the release.
     #[serde(default)]
     pub inputs: Vec<String>,
+    /// The pin files the `artifacts` entries name, kept when the names are resolved: cidr reads them, so they go into
+    /// the release. Never written in the table.
+    #[serde(skip)]
+    pub pins: Vec<String>,
     /// The assets a user installs on each platform: platform -> one file name or a list of them. An own file name
     /// holds `{version}` for the released version (`linux-x86_64 = "prog-v{version}-x86_64-unknown-linux-musl"`); a
     /// `{ upstream = "<name>" }` entry pins an upstream bundle under its own name, and one that also names
@@ -558,6 +562,7 @@ fn resolve_upstreams(
             *name = pin_values.resolve(name).map_err(&refuse)?;
         }
     }
+    binary.pins = texts.into_keys().collect();
     // Resolved: the pin is spent, so no later step re-reads (or re-checks) the file.
     for entries in binary.artifacts.values_mut() {
         for entry in entries {
@@ -655,6 +660,7 @@ fn build_with_pins(
                 receipt_identity: Vec::new(),
                 notes: library.notes.clone(),
                 inputs: library.inputs.clone(),
+                pins: Vec::new(),
                 artifacts: Default::default(),
                 channels: library.channels.clone(),
                 packages: library.packages.clone(),
@@ -856,6 +862,7 @@ fn validate_library(library: &LibraryDecl) -> Result<()> {
         receipt_identity: Vec::new(),
         notes: library.notes.clone(),
         inputs: library.inputs.clone(),
+        pins: Vec::new(),
         artifacts: Default::default(),
         channels: library.channels.clone(),
         packages: library.packages.clone(),
