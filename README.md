@@ -327,7 +327,7 @@ manifests = ["manifest.json"]      # the only files promotion may replace (seal 
 scratch = ["macos-tests-*"]        # draft-only: removed by promotion before SHA256SUMS
 receipts = ["*.receipt.json"]      # evidence of a leg; compared by receipt_identity when a draft is resumed
 receipt_identity = ["source", "sha256"]
-notes = "CHANGELOG.md"             # optional: the body of the release (default: one generated line)
+notes = "CHANGELOG.md"             # optional: stands first in the body of the release (default: one generated line); the commit list follows
 
 [program.homebrew]                 # optional: what the generated formula needs besides the release record
 description = "One line"
@@ -484,6 +484,20 @@ the same forge with one commit named `Update <program> to <version>`, or none wh
   (bidi, zero-width); `homepage` is `https://`; each `test_args` argument is made of letters, digits and `._=:/+-` only (the test runs
   through a shell); a Scoop `binary` is lowercase letters, digits, `-`, `_` and `.`. Every address in the record must be exactly the forge's
   base, the repository, the tag and the asset's name.
+
+### The release text
+
+The body of a release (binary and library programs) is, in this order:
+
+1. the `notes` file when the program names one, else one line (program, version, class, commit);
+2. the subjects of the commits that touch the program's directory (the directory of its version file) since its own
+   previous release tag, the highest lower version of the same tag form, oldest first, merge commits left aside; a
+   program with no such tag says `first release`;
+3. the security and dependency section, unless `[security] notes = false`.
+
+The commits and tags are read from the forge. The list stands in a fenced block, so a subject cannot be markup, a
+mention or a link; control and direction characters become spaces and a subject is cut at 200 characters. The notes
+file and the list together hold at most 64 KiB; what does not fit is counted in a last line.
 
 ### The flow
 
@@ -762,7 +776,7 @@ packages = [
   { registry = "aur", name = "lib", file = "PKGBUILD", srcinfo = ".SRCINFO" },
   { registry = "forge", file = "lib-{version}-py3-none-any.whl" },
 ]
-notes = "CHANGELOG.md"             # optional: the body of the release (default: one generated line)
+notes = "CHANGELOG.md"             # optional: stands first in the body of the release (default: one generated line); the commit list follows
 # product = true                   # optional: release as <name>-v<version> even alone
 ```
 

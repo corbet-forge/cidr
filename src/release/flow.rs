@@ -5,6 +5,7 @@
 //! Nothing here polls the forge: the workflow's `needs` order the jobs.
 
 use super::binding;
+use super::changes;
 use super::forge::{require_tokenless, Forge};
 use super::inputs;
 use super::settle::settle_existing;
@@ -187,6 +188,8 @@ pub fn spool_runtime(
     }
 }
 
+/// The bytes the hand written notes and the commit list of one release may take.
+const NOTES_LIMIT: usize = 65_536;
 /// The line `ccid capabilities` prints when ccid can run a provisioned runtime without nix (`CCID_RUNTIME_PROVISIONED`).
 pub const OFFLINE_CAPABILITY: &str = "runtime-provisioned";
 /// The line `ccid capabilities` prints when ccid can provide a release record's toolchain
@@ -355,15 +358,25 @@ impl Job {
         format!("{} (draft of {})", self.plan.version, &self.sha[..12])
     }
 
-    /// The body of the release: the notes file when `notes` names one, else one line, then the security and dependency
-    /// section built from the data at the released commit.
-    pub fn notes(&self) -> Result<String> {
+    /// The body of the release: the notes file when `notes` names one (else one line), the commits since the program's
+    /// previous release (see [`changes`]), then the security and dependency section built from the data at the released commit.
+    pub fn notes(&self, forge: &Forge) -> Result<String> {
         let base = self.base_notes()?;
+        let base = base.trim_end();
+        let changes = changes::section(
+            forge,
+            &self.config.public_tag(&""),
+            self.plan.version,
+            &self.config.version,
+            &self.sha,
+            NOTES_LIMIT.saturating_sub(base.len() + 2 + 64),
+        )?;
+        let text = format!("{base}\n\n{changes}");
         if !self.security {
-            return Ok(base);
+            return Ok(format!("{text}\n"));
         }
         let section = security::release_section(self.dependencies);
-        Ok(format!("{}\n\n{section}", base.trim_end()))
+        Ok(format!("{text}\n\n{section}"))
     }
 
     fn base_notes(&self) -> Result<String> {
@@ -372,7 +385,7 @@ impl Job {
                 let text = fs::read_to_string(self.repo.join(file)).map_err(|error| {
                     failed(format!("cannot read the release notes {file}: {error}"))
                 })?;
-                if text.len() > 65_536 {
+                if text.len() > NOTES_LIMIT {
                     return Err(refused(format!(
                         "the release notes {file} are longer than 64 KiB"
                     )));
@@ -1512,7 +1525,7 @@ pub fn upload(repo: &Path, program: Option<&str>, from: &Path, forge: &Forge) ->
         &job.config.draft_prefix(),
         &job.sha,
         &job.title(),
-        &job.notes()?,
+        &job.notes(forge)?,
     )?;
     settle_existing(&mut draft, &files, &job.config)?;
     draft.upload_missing(&files)?;
@@ -2187,7 +2200,7 @@ pub fn promote(
         eprintln!("cidr release: removing {name} from the draft");
         draft.delete_file(name)?;
     }
-    draft.publish(&public, &job.plan.version.to_string(), &job.notes()?)?;
+    draft.publish(&public, &job.plan.version.to_string(), &job.notes(forge)?)?;
     check_public(forge, &job, &public)?;
     eprintln!("cidr release: promoted {} as {public}", job.draft_tag());
     // What the forge now serves as SHA256SUMS must be what this run wrote: that is the digest the status records.

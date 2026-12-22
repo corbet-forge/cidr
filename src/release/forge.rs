@@ -7,7 +7,7 @@
 //! `CIDR_RELEASE_RETRY_DELAY` (seconds) sets the pause between repeated attempts.
 use crate::{Error, Result};
 use cidf::draft::Draft;
-use cidf::http::{Client, Http, Retry, Settings};
+use cidf::http::{Client, Http, Method, Request, Retry, Settings};
 use cidf::{Api, Kind, RepoId, StatusState, Token};
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,6 +73,8 @@ pub struct Forge {
     pub api: Box<dyn Api>,
     pub reader: Option<Box<dyn Api>>,
     pub repo: RepoId,
+    /// The `Authorization` value of the job token, for what the release API does not offer.
+    authorization: Option<String>,
     /// The pause before a repeated upload grows with each attempt.
     pub retry_delay: Duration,
 }
@@ -206,8 +208,51 @@ impl Forge {
             api,
             reader,
             repo,
+            authorization: token.map(|token| format!("Bearer {token}")),
             retry_delay,
         })
+    }
+
+    /// Every entry of a list of this repository (`tags?...`, `commits?...`), page after page.
+    pub fn pages(&self, list: &str) -> Result<Vec<serde_json::Value>> {
+        /// A list longer than this many pages is refused rather than cut.
+        const PAGES: usize = 1_000;
+        let mut entries = Vec::new();
+        for page in 1..=PAGES {
+            let url = format!(
+                "{}/api/v1/repos/{}/{}/{list}&page={page}",
+                self.base(),
+                self.repo.owner,
+                self.repo.name
+            );
+            let headers = self
+                .authorization
+                .iter()
+                .map(|value| ("Authorization".to_owned(), value.clone()))
+                .collect();
+            let answer = self
+                .http
+                .send(&Request {
+                    method: Method::Get,
+                    url,
+                    headers,
+                    body: None,
+                })
+                .map_err(|error| Error::Failed(format!("cannot read {list}: {error}")))?;
+            if answer.status != 200 {
+                return Err(Error::Failed(format!(
+                    "cannot read {list}: the forge answered {}",
+                    answer.status
+                )));
+            }
+            let found: Vec<serde_json::Value> = serde_json::from_slice(&answer.body)
+                .map_err(|error| Error::Failed(format!("cannot read {list}: {error}")))?;
+            if found.is_empty() {
+                return Ok(entries);
+            }
+            entries.extend(found);
+        }
+        Err(Error::Failed(format!("{list} has more than {PAGES} pages")))
     }
 
     /// The web address of the forge, without a trailing slash.

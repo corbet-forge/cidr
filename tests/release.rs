@@ -1534,7 +1534,7 @@ fn a_notes_file_is_the_body_and_the_security_section_can_be_turned_off() {
     repo.promote();
     assert_eq!(
         repo.fake.with(|s| s.releases[0].notes.clone()),
-        "Hand written notes.\n"
+        "Hand written notes.\n\nfirst release\n"
     );
 }
 
@@ -2866,4 +2866,134 @@ fn a_misspelt_input_is_told_before_main_moves() {
     let repo = repo("0.1.1", &WITH_INPUTS.replace("\"src\"", "\"scr\""));
     let err = repo.stderr_of_failure(&["release", "preflight"]);
     assert!(err.contains("\"scr\", which is no file"), "{err}");
+}
+
+/// A commit of the fake forge: `held` are the tags that already hold it.
+fn commit(
+    message: &str,
+    parents: usize,
+    path: &str,
+    held: &[&str],
+) -> (String, usize, Vec<String>, Vec<String>) {
+    (
+        message.into(),
+        parents,
+        vec![path.into()],
+        held.iter().map(|tag| (*tag).into()).collect(),
+    )
+}
+
+/// Release `cli` of a repository with two programs, each in its own directory, and give the release's text.
+fn product_notes(tags: &[&str], commits: Vec<(String, usize, Vec<String>, Vec<String>)>) -> String {
+    let program = |name: &str| {
+        format!(
+            r#"[[program]]
+name = "{name}"
+kind = "binary"
+version = "{name}/Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = {{ linux-x86_64 = "{name}-v{{version}}-linux-x86_64" }}
+build = ["sh", "-c", "printf 'x' > \"$CIDR_RELEASE_DIR/{name}-v$CIDR_RELEASE_VERSION-linux-x86_64\""]
+"#
+        )
+    };
+    let repo = repo(
+        "9.9.9",
+        &format!(
+            "[security]\nnotes = false\n{}{}",
+            program("cli"),
+            program("tui")
+        ),
+    );
+    for name in ["cli", "tui"] {
+        std::fs::create_dir_all(repo.path().join(name)).unwrap();
+        std::fs::write(
+            repo.path().join(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.2.0\"\n"),
+        )
+        .unwrap();
+    }
+    repo.fake.with(|s| {
+        for tag in tags {
+            s.tags.insert((*tag).into(), SHA.into());
+        }
+        s.commits = commits;
+    });
+    repo.ok_tokenless(&["release", "build", "--program", "cli", "--out", &repo.out()]);
+    repo.ok(&[
+        "release",
+        "upload",
+        "--program",
+        "cli",
+        "--from",
+        &repo.out(),
+    ]);
+    repo.fake.with(|s| s.releases[0].notes.clone())
+}
+
+#[test]
+fn the_text_lists_the_commits_of_the_programs_directory_since_its_own_last_tag() {
+    // tui's tag is newer and a version above this one exists: neither is this program's previous release.
+    let notes = product_notes(
+        &["cli-v0.1.0", "cli-v0.1.1", "cli-v0.3.0", "tui-v0.1.5"],
+        vec![
+            commit("Merge pull request 'x'", 2, "cli/a", &[]),
+            commit("second change\n\nbody is left out", 1, "cli/a", &[]),
+            commit("tui only", 1, "tui/a", &[]),
+            commit("first change", 1, "cli/a", &[]),
+            commit("released before", 1, "cli/a", &["cli-v0.1.1"]),
+        ],
+    );
+    assert!(
+        notes.ends_with(
+            "\n\nCommits since cli-v0.1.1:\n\n```text\n- first change\n- second change\n```\n"
+        ),
+        "{notes}"
+    );
+    assert!(
+        notes.starts_with("cli 0.2.0 (minor release), built from "),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_program_without_an_earlier_tag_is_a_first_release() {
+    let notes = product_notes(&["tui-v0.1.0"], vec![commit("x", 1, "cli/a", &[])]);
+    assert!(notes.ends_with("\n\nfirst release\n"), "{notes}");
+}
+
+#[test]
+fn more_commits_than_fit_are_counted_as_left_out() {
+    let commits: Vec<_> = (0..700)
+        .map(|n| commit(&format!("{n:04} {}", "y".repeat(190)), 1, "cli/a", &[]))
+        .collect();
+    let notes = product_notes(&["cli-v0.1.0"], commits);
+    assert!(notes.len() <= 65_536, "{}", notes.len());
+    let listed = notes.lines().filter(|line| line.starts_with("- ")).count();
+    assert!(
+        notes.ends_with(&format!("```\n{} more commits left out.\n", 700 - listed)),
+        "{listed}"
+    );
+    // oldest first: the fake answers newest first, so the oldest is number 699
+    assert!(notes.contains("```text\n- 0699 "));
+}
+
+#[test]
+fn a_subject_stays_plain_text() {
+    let notes = product_notes(
+        &["cli-v0.1.0"],
+        vec![
+            commit("```", 1, "cli/a", &[]),
+            commit(
+                "thank @somebody for [this](http://example.invalid) #12\u{202e}<b>\ttab",
+                1,
+                "cli/a",
+                &[],
+            ),
+        ],
+    );
+    assert!(
+        notes.ends_with("```text\n- thank @somebody for [this](http://example.invalid) #12 <b> tab\n- ```\n```\n"),
+        "{notes}"
+    );
 }

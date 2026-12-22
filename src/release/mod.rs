@@ -25,6 +25,7 @@
 //!   else is a knob. The declaration is a `binary` program of `.ci/release.toml` ([`crate::decl::BinaryDecl`]).
 
 pub mod binding;
+pub mod changes;
 pub mod channels;
 pub mod flow;
 pub mod forge;

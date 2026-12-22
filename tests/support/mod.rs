@@ -44,6 +44,8 @@ pub struct StoredRelease {
 pub struct State {
     pub releases: Vec<StoredRelease>,
     pub tags: BTreeMap<String, String>,
+    /// The commits of `o/r`, newest first: (message, parents, touched paths, the tags that already hold it).
+    pub commits: Vec<(String, usize, Vec<String>, Vec<String>)>,
     pub branches: BTreeMap<String, String>,
     /// context -> (state, description), newest first
     pub statuses: BTreeMap<String, Vec<(String, String)>>,
@@ -197,6 +199,15 @@ fn respond_with(stream: &mut TcpStream, status: u16, headers: &[(&str, String)],
     );
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
+}
+
+/// The value of `name` in a query, decoded; empty when absent.
+fn queried(query: &str, name: &str) -> String {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map_or(String::new(), |(_, value)| decode(value))
 }
 
 fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
@@ -556,6 +567,34 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             ),
             None => respond(&mut stream, 404, b"{}"),
         },
+        ("GET", ["tags"]) => {
+            let page = queried(query, "page");
+            let names: Vec<Value> = if page == "1" {
+                s.tags.keys().map(|name| json!({"name": name})).collect()
+            } else {
+                Vec::new()
+            };
+            respond(&mut stream, 200, json!(names).to_string().as_bytes())
+        }
+        ("GET", ["commits"]) => {
+            let (not, under) = (queried(query, "not"), queried(query, "path"));
+            let page: usize = queried(query, "page").parse().unwrap_or(1);
+            let limit: usize = queried(query, "limit").parse().unwrap_or(50);
+            let found: Vec<Value> = s
+                .commits
+                .iter()
+                .filter(|(_, _, paths, held)| {
+                    !held.contains(&not)
+                        && (under.is_empty() || paths.iter().any(|p| p.starts_with(&format!("{under}/"))))
+                })
+                .skip((page - 1) * limit)
+                .take(limit)
+                .map(|(message, parents, ..)| {
+                    json!({"parents": vec![json!({}); *parents], "commit": {"message": message}})
+                })
+                .collect();
+            respond(&mut stream, 200, json!(found).to_string().as_bytes())
+        }
         ("GET", ["tags", tag]) => match s.tags.get(*tag) {
             Some(sha) => respond(
                 &mut stream,
