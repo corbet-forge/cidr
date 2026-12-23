@@ -18,7 +18,9 @@ fn copy_tree(from: &Path, to: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy_tree(&entry.path(), &target);
         } else {
-            fs::copy(entry.path(), target).unwrap();
+            // The tests rewrite these files: bytes are written, not `fs::copy`, which shares blocks on a copy-on-write
+            // file system, and ZFS can then fail when the copy is written again.
+            fs::write(target, fs::read(entry.path()).unwrap()).unwrap();
         }
     }
 }

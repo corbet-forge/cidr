@@ -567,7 +567,8 @@ for p in "${need[@]}"; do
 
   rm -rf "$ROOT/build" "$ROOT/out"
   install -d -m 0755 "$ROOT/build" "$ROOT/out"
-  cp -a "$gitdir" "$ROOT/build/$p"
+  # the package is built in this copy: its bytes are copied, not shared (ZFS can fail when a copy that shares its blocks is written again)
+  cp -a --reflink=never "$gitdir" "$ROOT/build/$p"
   # numeric: the chroot's `builder` is uid/gid 1000, but this host has no such account to resolve a name against
   chown -R 1000:1000 "$ROOT/build" "$ROOT/out"
   # every package downloads into its OWN source directory, which persists across runs (a retried package reuses its own
