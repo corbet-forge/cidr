@@ -299,14 +299,21 @@ mod tests {
     use super::*;
     use cidf::{CommitStatus, StatusState, WorkflowRun};
 
+    /// A status as cidf reads one. Made from its fields as data, so a field cidf adds later does not stop this from compiling.
+    fn status_with(
+        state: StatusState,
+        context: &str,
+        description: &str,
+        created: &str,
+    ) -> CommitStatus {
+        serde_json::from_value(serde_json::json!({
+            "state": state, "context": context, "description": description, "created": created,
+        }))
+        .unwrap()
+    }
+
     fn status(context: &str, state: StatusState) -> CommitStatus {
-        CommitStatus {
-            state,
-            context: context.into(),
-            description: String::new(),
-            target_url: None,
-            created: String::new(),
-        }
+        status_with(state, context, "", "")
     }
 
     #[test]

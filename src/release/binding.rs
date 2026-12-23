@@ -221,26 +221,27 @@ mod tests {
             status: &NewStatus,
         ) -> cidf::Result<CommitStatus> {
             *self.writes.lock().unwrap() += 1;
-            let written = CommitStatus {
-                state: status.state,
-                context: status.context.clone(),
-                description: status.description.clone(),
-                target_url: None,
-                created: "1".into(),
-            };
+            let written = status_with(status.state, &status.context, &status.description, "1");
             self.list.lock().unwrap().items.insert(0, written.clone());
             Ok(written)
         }
     }
 
+    /// A status as cidf reads one. Made from its fields as data, so a field cidf adds later does not stop this from compiling.
+    fn status_with(
+        state: StatusState,
+        context: &str,
+        description: &str,
+        created: &str,
+    ) -> CommitStatus {
+        serde_json::from_value(serde_json::json!({
+            "state": state, "context": context, "description": description, "created": created,
+        }))
+        .unwrap()
+    }
+
     fn other_context() -> CommitStatus {
-        CommitStatus {
-            state: StatusState::Success,
-            context: "ci / test (push)".into(),
-            description: String::new(),
-            target_url: None,
-            created: "1".into(),
-        }
+        status_with(StatusState::Success, "ci / test (push)", "", "1")
     }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -257,13 +258,12 @@ mod tests {
     }
 
     fn bound(state: StatusState, sums: &[u8]) -> CommitStatus {
-        CommitStatus {
+        status_with(
             state,
-            context: context("v1.0.0").unwrap(),
-            description: description(&sha256_hex(sums)),
-            target_url: None,
-            created: "1".into(),
-        }
+            &context("v1.0.0").unwrap(),
+            &description(&sha256_hex(sums)),
+            "1",
+        )
     }
 
     #[test]
@@ -364,13 +364,12 @@ mod tests {
     #[test]
     fn a_status_of_another_context_is_none_of_its_business() {
         let repo = RepoId::parse("o/r").unwrap();
-        let other = CommitStatus {
-            state: StatusState::Success,
-            context: "release-sums/other-v1.0.0".into(),
-            description: "sha256:0000".into(),
-            target_url: None,
-            created: "1".into(),
-        };
+        let other = status_with(
+            StatusState::Success,
+            "release-sums/other-v1.0.0",
+            "sha256:0000",
+            "1",
+        );
         let api = Listing::new(false, None, vec![other]);
         assert_eq!(
             record(&api, &repo, SHA, "v1.0.0", b"sums", None).unwrap(),
