@@ -1121,7 +1121,12 @@ build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt
         .env("NIX_CONFIG", "access-tokens = forge.example=abc")
         .env("CARGO_HOME", "/cargo")
         .env("SOURCE_DATE_EPOCH", "1")
-        .env("LC_ALL", "C");
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_SYSTEM", "/etc/runner-gitconfig")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env("GIT_CONFIG_VALUE_0", "x")
+        .env("GIT_SSH_COMMAND", "ssh");
     assert!(command.output().unwrap().status.success());
     let text = std::fs::read_to_string(PathBuf::from(repo.out()).join("files/names.txt")).unwrap();
     let seen: Vec<&str> = text.lines().collect();
@@ -1130,6 +1135,7 @@ build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt
         "CARGO_HOME",
         "SOURCE_DATE_EPOCH",
         "LC_ALL",
+        "GIT_CONFIG_SYSTEM",
         "CIDR_RELEASE_DIR",
         "CIDR_BIN",
     ] {
@@ -1142,6 +1148,10 @@ build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt
         "NPM_CONFIG_USERCONFIG",
         "NIX_CONFIG",
         "GITHUB_SERVER_URL",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_SSH_COMMAND",
     ] {
         assert!(!seen.contains(&never), "{never} leaked in {seen:?}");
     }

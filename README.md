@@ -429,7 +429,7 @@ world-writable `/tmp`.
 Removing a variable from a child's environment is not isolation: a child of the same user reads its parent's initial
 environment (`/proc/<pid>/environ`). So the process that runs repository code never holds the token, and the command it
 runs gets an **allowlisted** environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`,
-`TMPDIR`, `TMP`, `TEMP`, `SOURCE_DATE_EPOCH`, `CI`, `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT`, `CI_TIMEOUT`, `CARGO_*`, `RUSTUP_*`, `RUST_*`, `RUSTC_*`, `RUSTFLAGS`, `NIX_*`, minus any
+`TMPDIR`, `TMP`, `TEMP`, `SOURCE_DATE_EPOCH`, `CI`, `CI_CACHE_ROOT`, `CI_TOOLCHAIN_ROOT`, `CI_TIMEOUT`, `GIT_CONFIG_SYSTEM`, `CARGO_*`, `RUSTUP_*`, `RUST_*`, `RUSTC_*`, `RUSTFLAGS`, `NIX_*`, minus any
 name that contains `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY`, plus the `CIDR_RELEASE_*`
 variables and `CIDR_BIN`. The steps that run repository code refuse to start while ANY non-empty variable has a name containing `TOKEN`, `SECRET`,
 `PASSWORD`, `CREDENTIAL`, `PRIVATE_KEY` or `API_KEY` (any case): the forge and runner tokens (`CIDR_FORGE_TOKEN`,
@@ -442,6 +442,13 @@ work directories (`build.json`, `staged.json`, `ran.ok`, `sealed.ok`, ...) are c
 security boundary against hostile repository code, which could equally build hostile files. `HOME` is passed on: what
 the runner's account keeps there (`~/.netrc`, `~/.git-credentials`) is readable by a token-less step, and the reading
 credential's file must reach only the token steps (the runner's duty).
+
+`GIT_CONFIG_SYSTEM` is the one `GIT_` variable passed on: a runner that serves the forge's repositories from a copy of its
+own says so in that file (`url.<copy>.insteadOf`), and without it the build of a release with a private git dependency
+asks the forge itself, without a login, unless the Cargo home holds the revision already. Cargo obeys it only when it
+fetches with the git program (`net.git-fetch-with-cli`, which the runner's Cargo home or `CARGO_NET_GIT_FETCH_WITH_CLI`
+sets). It changes where the bytes are fetched from, not what is built: `Cargo.lock` and the paths Cargo compiles from
+keep the address as the manifest writes it. The file must hold no credential.
 
 **The checkout of the job must not keep the job's credential**: the workflow's checkout step sets
 `persist-credentials: false`; otherwise the token sits in `.git/config` of the directory the build command runs in.

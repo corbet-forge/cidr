@@ -609,8 +609,11 @@ fn kill_group(pid: u32) {
 /// `origin` text): runner paths, a number and a URL, no credential. `CCID_SCRATCH_ROOT` (the owner-only scratch root a
 /// runner slot provides, a path) reaches the checks a build runs, so ccid's job scratch lands there and not under a
 /// world-writable `/tmp`. `CCID_RUNTIME_PROVISIONED` (the publish host's provisioned runtimes, a path) reaches a wrapped
-/// spool build, whose `ccid runtime-run` then uses only what is provisioned there.
-const ALLOWED_NAMES: [&str; 24] = [
+/// spool build, whose `ccid runtime-run` then uses only what is provisioned there. `GIT_CONFIG_SYSTEM` (a path) is how a
+/// runner points git's fetches of the forge at a copy of its own, so a private git dependency of a release is fetched as
+/// in verify; no other `GIT_` name is passed on (`GIT_CONFIG_COUNT` and its keys can carry a credential header,
+/// `GIT_SSH_COMMAND` is a command).
+const ALLOWED_NAMES: [&str; 25] = [
     "PATH",
     "HOME",
     "USER",
@@ -635,6 +638,7 @@ const ALLOWED_NAMES: [&str; 24] = [
     "CIDR_CHANNEL_FILE",
     "CCID_CHANNEL_FILE",
     "CCID_FLEET_FILE",
+    "GIT_CONFIG_SYSTEM",
 ];
 const ALLOWED_PREFIXES: [&str; 6] = ["LC_", "CARGO_", "RUSTUP_", "RUST_", "RUSTC_", "NIX_"];
 
