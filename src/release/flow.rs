@@ -2269,7 +2269,11 @@ pub fn promote(
         eprintln!("cidr release: removing {name} from the draft");
         draft.delete_file(name)?;
     }
-    draft.publish(&public, &job.plan.version.to_string(), &job.notes(forge)?)?;
+    draft.publish(
+        &public,
+        &job.plan.version.to_string(),
+        &with_checksums(&job.notes(forge)?, &sums),
+    )?;
     check_public(forge, &job, &public)?;
     eprintln!("cidr release: promoted {} as {public}", job.draft_tag());
     // What the forge now serves as SHA256SUMS must be what this run wrote: that is the digest the status records.
@@ -2285,6 +2289,15 @@ pub fn promote(
 }
 
 /// The public release `tag` is public and its tag names this commit.
+/// The body of the public release: the notes, then the lines of `SHA256SUMS`. A reader of the release list alone
+/// (the dependency bot: the forge's list carries no checksum per asset) gets a version and its checksums together.
+fn with_checksums(notes: &str, sums: &str) -> String {
+    format!(
+        "{}\n\n## Checksums\n\n```text\n{sums}```\n",
+        notes.trim_end()
+    )
+}
+
 fn check_public(forge: &Forge, job: &Job, tag: &str) -> Result<()> {
     let release = forge
         .release(tag)?
@@ -2424,6 +2437,14 @@ mod tests {
     #[cfg(unix)]
     fn script(path: &Path, body: &str) {
         crate::fixture::write_executable(path, &format!("#!/bin/sh\n{body}\n"));
+    }
+
+    #[test]
+    fn the_public_body_ends_with_the_checksum_lines() {
+        assert_eq!(
+            with_checksums("notes\n\n", "aa  one\nbb  two\n"),
+            "notes\n\n## Checksums\n\n```text\naa  one\nbb  two\n```\n"
+        );
     }
 
     fn map(items: &[(&str, &str)]) -> BTreeMap<String, String> {

@@ -1597,10 +1597,13 @@ fn a_notes_file_is_the_body_and_the_security_section_can_be_turned_off() {
     std::fs::write(repo.path().join("NOTES.md"), "Hand written notes.\n").unwrap();
     repo.built_and_uploaded();
     repo.promote();
-    assert_eq!(
-        repo.fake.with(|s| s.releases[0].notes.clone()),
-        "Hand written notes.\n\nfirst release\n"
-    );
+    // the public body: the notes, then the checksum lines of what was sealed
+    let body = repo.fake.with(|s| s.releases[0].notes.clone());
+    let (notes, sums) = body
+        .split_once("\n\n## Checksums\n\n")
+        .expect("checksum lines");
+    assert_eq!(notes, "Hand written notes.\n\nfirst release");
+    assert!(sums.contains("  prog-v0.1.1-linux-x86_64\n"), "{sums}");
 }
 
 #[test]

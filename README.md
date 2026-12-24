@@ -505,7 +505,9 @@ The body of a release (binary and library programs) is, in this order:
 2. the subjects of the commits that touch the program's directory (the directory of its version file) since its own
    previous release tag, the highest lower version of the same tag form, oldest first, merge commits left aside; a
    program with no such tag says `first release`;
-3. the security and dependency section, unless `[security] notes = false`.
+3. the security and dependency section, unless `[security] notes = false`;
+4. on the public release only (added at promotion), the lines of `SHA256SUMS` in a fenced block under `## Checksums`, so that
+   a reader of the release list alone has a version and its checksums together.
 
 The commits and tags are read from the forge. The list stands in a fenced block, so a subject cannot be markup, a
 mention or a link; control and direction characters become spaces and a subject is cut at 200 characters. The notes
