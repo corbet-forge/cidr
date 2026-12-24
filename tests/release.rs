@@ -1040,12 +1040,12 @@ kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
 artifacts = { linux-x86_64 = "prog-v{version}" }
-build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ > \"$CIDR_RELEASE_DIR/parent-env.txt\"; printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
+build = ["sh", "-c", "tr '\\0' '\\n' < /proc/$PPID/environ > parent-env.txt; printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
 "#;
     let repo = repo("0.1.1", program);
     repo.build();
-    let seen =
-        std::fs::read_to_string(PathBuf::from(repo.out()).join("files/parent-env.txt")).unwrap();
+    // Written beside the sources, not among the release's files: an environment names the machine, and a release may not.
+    let seen = std::fs::read_to_string(repo.path().join("parent-env.txt")).unwrap();
     assert!(
         !seen.contains(WRITE) && !seen.contains(READ) && !seen.contains("FORGE_TOKEN"),
         "{seen}"
@@ -1232,6 +1232,35 @@ fn a_leg_of_a_version_without_that_platform_is_a_quiet_success_and_an_undeclared
 }
 
 // ---------------------------------------------------------------- the build step
+
+#[test]
+fn a_release_build_refuses_a_file_that_names_the_building_machine() {
+    let program = |text: &str| {
+        format!(
+            r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+artifacts = {{ linux-x86_64 = "prog-v{{version}}" }}
+build = ["sh", "-c", "echo {text} > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION\""]
+"#
+        )
+    };
+    let dirty = repo("0.1.1", &program("built in $PWD/src"));
+    let error = dirty.stderr_of_tokenless_failure(&["release", "build", "--out", &dirty.out()]);
+    assert!(
+        error.contains("prog-v0.1.1 holds the path of the building machine's workspace"),
+        "{error}"
+    );
+    assert!(
+        !Path::new(&dirty.out()).join("files.sums").exists(),
+        "a refused build leaves nothing to upload"
+    );
+    let clean = repo("0.1.1", &program("built in /src"));
+    clean.build();
+}
 
 #[test]
 fn a_failing_build_exits_one_and_a_build_that_leaves_nothing_or_reserved_names_is_refused() {

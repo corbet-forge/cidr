@@ -1467,6 +1467,8 @@ pub fn build_files_with(
     }
     let files = collect(&files_dir)?;
     require_built_assets(&job, &files)?;
+    let needles = super::paths::Needles::new(&job.repo, |name| std::env::var_os(name));
+    super::paths::require_no_build_paths(&files, &needles)?;
     fs::write(out.join("files.sums"), sums_text(&snapshot(&files_dir)?))?;
     write_json(
         &out.join("build.json"),
