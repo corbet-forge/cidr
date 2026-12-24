@@ -33,8 +33,11 @@ pinfile = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
 walkdir = "3"
 sha1 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+ruzstd = "0.9"
 
 [dev-dependencies]
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 tempfile = "3"
 
 [workspace]

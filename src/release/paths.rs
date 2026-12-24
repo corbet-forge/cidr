@@ -5,17 +5,22 @@
 
 use crate::Error;
 use crate::Result;
+use ruzstd::decoding::FrameDecoder;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::{self, Cursor, Read},
+    io::{self, Chain, Cursor, Read},
     path::{Path, PathBuf},
 };
 
 /// How deep an archive inside an archive is opened; anything deeper is read as plain bytes.
 const DEPTH: usize = 4;
 const CHUNK: usize = 1 << 16;
+/// What unpacking may hold in memory: the xz dictionary (`xz -9` wants 64 MiB). A zstd window is bounded by the
+/// decoder's own limit of 128 MiB. A file that wants more is one `release build` cannot read, and it is refused.
+const XZ_MEMORY_KIB: u32 = 256 * 1024;
+const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// The paths a build of this machine can leave in a file, longest first, each with the words the refusal uses.
 pub(crate) struct Needles(Vec<(Vec<u8>, &'static str)>);
@@ -117,6 +122,77 @@ fn unreadable(name: &str, error: impl std::fmt::Display) -> crate::Error {
     ))
 }
 
+/// The contents of a compressed file, then whatever its reader left of them (a tar ends before its stream does), so
+/// that damage anywhere in the stream is met.
+fn unpacked(name: &str, inner: &mut dyn Read, needles: &Needles, depth: usize) -> Result<()> {
+    look(name, inner, needles, depth + 1)?;
+    io::copy(inner, &mut io::sink()).map_err(|error| unreadable(name, error))?;
+    Ok(())
+}
+
+/// One zstd frame, its magic number handed back in front of the input it came from.
+type Frame<R> = ruzstd::decoding::StreamingDecoder<Chain<Cursor<[u8; 4]>, R>, FrameDecoder>;
+
+/// Every frame of a zstd stream, one after the other, each checked against its checksum when it carries one. Anything
+/// else after a frame is an error: it would be bytes of the file that nothing looked at.
+struct Zstd<R: Read> {
+    input: Option<R>,
+    frame: Option<Frame<R>>,
+}
+
+impl<R: Read> Zstd<R> {
+    fn new(input: R) -> Zstd<R> {
+        Zstd {
+            input: Some(input),
+            frame: None,
+        }
+    }
+}
+
+impl<R: Read> Read for Zstd<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(frame) = &mut self.frame {
+                let read = frame.read(out)?;
+                if read > 0 {
+                    return Ok(read);
+                }
+                let stored = frame.decoder.get_checksum_from_data();
+                if stored.is_some() && stored != frame.decoder.get_calculated_checksum() {
+                    return Err(io::Error::other("zstd checksum does not match"));
+                }
+                self.input = self
+                    .frame
+                    .take()
+                    .map(|frame| frame.into_inner().into_inner().1);
+            }
+            let Some(mut input) = self.input.take() else {
+                return Ok(0);
+            };
+            let mut magic = [0; 4];
+            let mut have = 0;
+            while have < magic.len() {
+                match input.read(&mut magic[have..])? {
+                    0 => break,
+                    read => have += read,
+                }
+            }
+            if have == 0 {
+                return Ok(0);
+            }
+            if magic != ZSTD {
+                return Err(io::Error::other("bytes that are no zstd frame"));
+            }
+            let source = Cursor::new(magic).chain(input);
+            self.frame =
+                Some(ruzstd::decoding::StreamingDecoder::new(source).map_err(io::Error::other)?);
+        }
+    }
+}
+
 /// One file or member: opened when its first bytes say it is an archive, read as it is otherwise.
 fn look(name: &str, reader: &mut dyn Read, needles: &Needles, depth: usize) -> Result<()> {
     let mut head = Vec::new();
@@ -126,25 +202,29 @@ fn look(name: &str, reader: &mut dyn Read, needles: &Needles, depth: usize) -> R
         .map_err(|error| unreadable(name, error))?;
     let starts = |magic: &[u8]| depth < DEPTH && head.starts_with(magic);
     let gzip = starts(&[0x1f, 0x8b]);
+    let xz = starts(b"\xfd7zXZ\0");
+    // A zstd stream may begin with a skippable frame (magic 0x184D2A50 to 5F); it is refused with its file.
+    let zstd = starts(&ZSTD)
+        || (depth < DEPTH && head.get(1..4) == Some(&[0x2a, 0x4d, 0x18]) && head[0] >> 4 == 5);
     let zip = starts(b"PK\x03\x04");
     let tar = depth < DEPTH && head.get(257..262) == Some(b"ustar".as_slice());
-    let closed = [
-        (starts(b"\xfd7zXZ\0"), "xz"),
-        (starts(&[0x28, 0xb5, 0x2f, 0xfd]), "zstd"),
-        (
-            starts(b"BZh") && head.get(4..10) == Some(b"1AY&SY".as_slice()),
-            "bzip2",
-        ),
-    ];
-    if let Some((_, format)) = closed.iter().find(|(is, _)| *is) {
+    if starts(b"BZh") && head.get(4..10) == Some(b"1AY&SY".as_slice()) {
         return Err(Error::Refused(format!(
-            "{name} is {format}-compressed: cidr cannot look inside it for build paths; pack it with gzip or zip"
+            "{name} is bzip2-compressed: cidr cannot look inside it for build paths; pack it with gzip, xz, zstd or zip"
         )));
     }
     let mut whole = Cursor::new(head.clone()).chain(reader);
     if gzip {
         let mut inner = flate2::read::MultiGzDecoder::new(whole);
-        return look(name, &mut inner, needles, depth + 1);
+        return unpacked(name, &mut inner, needles, depth);
+    }
+    if xz {
+        let mut inner = lzma_rust2::XzReader::new_mem_limit(whole, true, XZ_MEMORY_KIB);
+        return unpacked(name, &mut inner, needles, depth);
+    }
+    if zstd {
+        let mut inner = Zstd::new(whole);
+        return unpacked(name, &mut inner, needles, depth);
     }
     if tar {
         let mut archive = tar::Archive::new(whole);
@@ -278,9 +358,97 @@ mod tests {
         verdict(&zip_of("bin/tool", clean)).unwrap();
     }
 
+    fn xz(bytes: &[u8]) -> Vec<u8> {
+        let mut out =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(6)).unwrap();
+        out.write_all(bytes).unwrap();
+        out.finish().unwrap()
+    }
+
+    fn zstd(bytes: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(bytes, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    #[test]
+    fn a_path_in_a_member_of_a_tar_xz_and_a_tar_zst_is_found() {
+        let dirty = b"panic at /home/builder/.cargo/registry";
+        let tar = tar_of("bin/tool", dirty);
+        let (first, second) = tar.split_at(700);
+        for bytes in [
+            xz(&tar),
+            zstd(&tar),
+            [xz(first), xz(second)].concat(),
+            [zstd(first), zstd(second)].concat(),
+        ] {
+            let error = verdict(&bytes).unwrap_err();
+            assert!(error.contains("file: bin/tool holds the path"), "{error}");
+        }
+        let clean = tar_of("bin/tool", b"panic at /cargo/serde");
+        verdict(&xz(&clean)).unwrap();
+        verdict(&zstd(&clean)).unwrap();
+        // A second frame behind a clean one is read like the first.
+        for bytes in [
+            [xz(b"clean"), xz(dirty)].concat(),
+            [zstd(b"clean"), zstd(dirty)].concat(),
+        ] {
+            let error = verdict(&bytes).unwrap_err();
+            assert!(error.contains("CARGO_HOME"), "{error}");
+        }
+    }
+
+    #[test]
+    fn what_the_zstd_and_xz_programs_write_is_read() {
+        // Three lines naming a CARGO_HOME, packed by `zstd -19 --check` and by `xz -9`.
+        let written: [&[u8]; 2] = [
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x68, 0x85, 0x01, 0x00, 0x84, 0x02, 0x70, 0x61, 0x6e,
+                0x69, 0x63, 0x20, 0x61, 0x74, 0x20, 0x2f, 0x68, 0x6f, 0x6d, 0x65, 0x2f, 0x62, 0x75,
+                0x69, 0x6c, 0x64, 0x65, 0x72, 0x2f, 0x2e, 0x63, 0x61, 0x72, 0x67, 0x6f, 0x2f, 0x72,
+                0x65, 0x67, 0x69, 0x73, 0x74, 0x72, 0x79, 0x0a, 0x70, 0x01, 0x00, 0x50, 0x85, 0xaa,
+                0x32, 0x49, 0x0e, 0xef, 0x79,
+            ],
+            &[
+                0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04, 0xe6, 0xd6, 0xb4, 0x46, 0x04, 0xc0,
+                0x36, 0x75, 0x21, 0x01, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0xb0, 0x65, 0xb1, 0x37, 0xe0, 0x00, 0x74, 0x00, 0x2e, 0x5d, 0x00, 0x38, 0x18, 0x4a,
+                0x21, 0x63, 0x1f, 0x08, 0xe5, 0xa7, 0x88, 0x4c, 0xc9, 0x74, 0xf2, 0x8b, 0x1b, 0xa8,
+                0x6f, 0xb6, 0xdc, 0xc5, 0x2a, 0xdf, 0x1a, 0xcb, 0xcd, 0xfa, 0xa6, 0xa7, 0x73, 0x74,
+                0x52, 0xe6, 0xa6, 0x15, 0x13, 0x69, 0x78, 0xe7, 0x69, 0x2b, 0xd3, 0xb9, 0x30, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x63, 0xe5, 0xba, 0x2d, 0x7e, 0x41, 0x03, 0xc0, 0x00, 0x01,
+                0x52, 0x75, 0x4e, 0x0f, 0x64, 0x88, 0x1f, 0xb6, 0xf3, 0x7d, 0x01, 0x00, 0x00, 0x00,
+                0x00, 0x04, 0x59, 0x5a,
+            ],
+        ];
+        for bytes in written {
+            let error = verdict(bytes).unwrap_err();
+            assert!(error.contains("CARGO_HOME"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_or_cut_archive_is_refused() {
+        let clean = tar_of("bin/tool", b"panic at /cargo/serde");
+        for good in [xz(&clean), zstd(&clean), gzip(&clean)] {
+            verdict(&good).unwrap();
+            // The end holds the checksum: cut off, changed, or followed by something else.
+            let cut = &good[..good.len() - 3];
+            let mut changed = good.clone();
+            let at = changed.len() - 3;
+            changed[at] ^= 0x55;
+            let trailed = [good.as_slice(), b"/home/builder/x"].concat();
+            for bad in [cut, &changed, &trailed] {
+                let error = verdict(bad).unwrap_err();
+                assert!(error.contains("cannot read file"), "{error}");
+            }
+        }
+    }
+
     #[test]
     fn a_compression_that_cannot_be_opened_is_refused() {
-        let error = verdict(&[0xfd, b'7', b'z', b'X', b'Z', 0, 1, 2]).unwrap_err();
-        assert!(error.contains("xz-compressed"), "{error}");
+        let error = verdict(b"BZh91AY&SY and more").unwrap_err();
+        assert!(error.contains("bzip2-compressed"), "{error}");
+        let skippable = [&[0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 0][..], &zstd(b"x")].concat();
+        let error = verdict(&skippable).unwrap_err();
+        assert!(error.contains("cannot read file"), "{error}");
     }
 }

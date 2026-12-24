@@ -312,8 +312,8 @@ A `binary` program declares its own build command; what the command leaves in `$
 plain file names, no `SHA256SUMS`, no `leg-<os>.done`) is the release.
 
 `release build` refuses a finished file that holds a path of the machine that built it: the workspace, `CARGO_HOME`,
-`RUSTUP_HOME` or the home folder. It looks into gzip, tar and zip, member by member, and refuses a file compressed
-in a way it cannot open (xz, zstd, bzip2). There is no switch: map the paths in the build (`--remap-path-prefix`,
+`RUSTUP_HOME` or the home folder. It looks into gzip, xz, zstd, tar and zip, member by member, and refuses a file it
+cannot read to its end or one compressed with bzip2. There is no switch: map the paths in the build (`--remap-path-prefix`,
 `-ffile-prefix-map`, Go's `-trimpath`). Files a platform leg delivers are not read yet.
 
 ```toml
