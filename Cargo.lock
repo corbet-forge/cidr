@@ -228,7 +228,7 @@ source = "git+https://git.corbet.ch/corbet-forge/cidk?branch=main#03590d88457364
 
 [[package]]
 name = "cidr"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "cidf",
