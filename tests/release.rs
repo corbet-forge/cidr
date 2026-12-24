@@ -1122,6 +1122,7 @@ build = ["sh", "-c", "env | sed 's/=.*//' | sort > \"$CIDR_RELEASE_DIR/names.txt
         .env("CARGO_HOME", "/cargo")
         .env("SOURCE_DATE_EPOCH", "1")
         .env("LC_ALL", "C")
+        // Without it a release build cannot fetch a private dependency on a runner: it stays in the list.
         .env("GIT_CONFIG_SYSTEM", "/etc/runner-gitconfig")
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "http.extraHeader")

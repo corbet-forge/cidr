@@ -5,7 +5,7 @@
 
 use crate::Error;
 use crate::Result;
-use ruzstd::decoding::FrameDecoder;
+use ruzstd::decoding::{errors::FrameDecoderError, FrameDecoder};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -117,6 +117,14 @@ pub(crate) fn require_no_build_paths(
 }
 
 fn unreadable(name: &str, error: impl std::fmt::Display) -> crate::Error {
+    let mut error = error.to_string();
+    // The xz reader names its own setting; whoever packs the file needs the bound.
+    if error.contains("mem_limit_kb") {
+        error = format!(
+            "its xz dictionary needs more than the {} MiB cidr unpacks with",
+            XZ_MEMORY_KIB / 1024
+        );
+    }
     Error::Failed(format!(
         "cannot read {name} to look for build paths: {error}"
     ))
@@ -187,8 +195,15 @@ impl<R: Read> Read for Zstd<R> {
                 return Err(io::Error::other("bytes that are no zstd frame"));
             }
             let source = Cursor::new(magic).chain(input);
-            self.frame =
-                Some(ruzstd::decoding::StreamingDecoder::new(source).map_err(io::Error::other)?);
+            let frame =
+                ruzstd::decoding::StreamingDecoder::new(source).map_err(|error| match error {
+                    FrameDecoderError::WindowSizeTooBig { max, .. } => io::Error::other(format!(
+                        "its zstd window needs more than the {} MiB cidr unpacks with",
+                        max >> 20
+                    )),
+                    error => io::Error::other(error),
+                })?;
+            self.frame = Some(frame);
         }
     }
 }
@@ -440,6 +455,26 @@ mod tests {
                 let error = verdict(bad).unwrap_err();
                 assert!(error.contains("cannot read file"), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn a_file_that_wants_more_memory_than_the_bound_is_refused_and_says_which() {
+        // A zstd frame declaring a 256 MiB window, and a small `xz` stream declaring a 512 MiB dictionary.
+        let zstd: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x90, 0x01, 0x00, 0x00];
+        let xz: &[u8] = &[
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04, 0xe6, 0xd6, 0xb4, 0x46, 0x03, 0xc0,
+            0x09, 0x05, 0x21, 0x01, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2b, 0x9b, 0xaf, 0xc2,
+            0x01, 0x00, 0x04, 0x63, 0x6c, 0x65, 0x61, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x32, 0x1b,
+            0x17, 0xf2, 0x02, 0xd4, 0xe5, 0xb8, 0x00, 0x01, 0x21, 0x05, 0x47, 0x54, 0x73, 0xdc,
+            0x1f, 0xb6, 0xf3, 0x7d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x59, 0x5a,
+        ];
+        for (bytes, bound) in [
+            (zstd, "zstd window needs more than the 128 MiB"),
+            (xz, "xz dictionary needs more than the 256 MiB"),
+        ] {
+            let error = verdict(bytes).unwrap_err();
+            assert!(error.contains(bound), "{error}");
         }
     }
 
