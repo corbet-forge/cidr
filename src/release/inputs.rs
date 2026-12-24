@@ -5,7 +5,7 @@ use super::glob::glob_match;
 use super::Config;
 use crate::{Error, Result};
 use cidf::TreeFile;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -161,6 +161,48 @@ pub fn used(config: &Config, changed: &[String]) -> Vec<String> {
                 || declared.iter().any(|pattern| covers(pattern, path))
         })
         .cloned()
+        .collect()
+}
+
+/// Whether a changed lock file may be judged by the released packages alone: not one that `pins` or `notes` name, which
+/// cidr reads as they stand.
+pub fn judged_as_lock(config: &Config, path: &str) -> bool {
+    path.rsplit('/').next() == Some("Cargo.lock")
+        && !config
+            .pins
+            .iter()
+            .chain(config.notes.iter())
+            .any(|file| in_tree(file) == path)
+}
+
+/// The manifests of the packages whose files go into `config`'s release: the version file, and for every file a declared
+/// input covers the nearest `Cargo.toml` above it.
+pub fn released_manifests(config: &Config, tree: &[TreeFile]) -> BTreeSet<String> {
+    let manifests: BTreeSet<&str> = tree
+        .iter()
+        .map(|file| file.path.as_str())
+        .filter(|path| path.rsplit('/').next() == Some("Cargo.toml"))
+        .collect();
+    let nearest = |path: &str| {
+        let mut directory = path;
+        loop {
+            directory = directory.rsplit_once('/').map_or("", |(above, _)| above);
+            let manifest = match directory {
+                "" => "Cargo.toml".to_owned(),
+                directory => format!("{directory}/Cargo.toml"),
+            };
+            if manifests.contains(manifest.as_str()) {
+                return Some(manifest);
+            }
+            if directory.is_empty() {
+                return None;
+            }
+        }
+    };
+    tree.iter()
+        .filter(|file| config.inputs.iter().any(|input| covers(input, &file.path)))
+        .filter_map(|file| nearest(&file.path))
+        .chain([in_tree(&config.version)])
         .collect()
 }
 

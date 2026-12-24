@@ -31,6 +31,7 @@ pub mod flow;
 pub mod forge;
 mod glob;
 pub mod inputs;
+mod lock;
 mod paths;
 pub mod record;
 pub mod security;

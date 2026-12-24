@@ -654,12 +654,12 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
         ("GET", ["actions", "runs"]) => respond(&mut stream, 200, b"{\"workflow_runs\":[]}"),
         ("GET", ["contents", rest @ ..]) => {
             let file = rest.join("/");
-            match s.repo_files.get(&file) {
+            match at_ref(&s, &file, query) {
                 Some(_) => respond(&mut stream, 200, json!({"type": "file", "name": file}).to_string().as_bytes()),
                 None => respond(&mut stream, 404, b"{}"),
             }
         }
-        ("GET", ["raw", rest @ ..]) => match s.repo_files.get(&rest.join("/")) {
+        ("GET", ["raw", rest @ ..]) => match at_ref(&s, &rest.join("/"), query) {
             Some(bytes) => respond(&mut stream, 200, bytes),
             None => respond(&mut stream, 404, b""),
         },
@@ -798,6 +798,15 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
         }
         _ => respond(&mut stream, 404, b"{\"message\":\"no such route\"}"),
     }
+}
+
+/// A file of `o/r` at the commit the query names: `<commit>:<path>` where a test set one, else `<path>` at any commit.
+fn at_ref<'a>(s: &'a State, path: &str, query: &str) -> Option<&'a Vec<u8>> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("ref="))
+        .and_then(|commit| s.repo_files.get(&format!("{commit}:{path}")))
+        .or_else(|| s.repo_files.get(path))
 }
 
 /// The contents interface of the package-manager repository: read a file, create it, replace it by its blob.

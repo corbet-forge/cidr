@@ -680,7 +680,11 @@ fn a_release_is_refused_when_main_moved_inside_its_inputs_and_the_refusal_names_
             vec![(".ci/release.toml", Some("r2"))],
             "changed: .ci/release.toml",
         ),
-        (vec![("Cargo.lock", Some("l1"))], "changed: Cargo.lock"),
+        (
+            vec![("Cargo.lock", Some("l1"))],
+            // nothing of it can be read here, and what cannot be told counts
+            "changed: Cargo.lock (Cargo.toml cannot be read)",
+        ),
     ] {
         move_main(&repo, &"c".repeat(40), &edits);
         let stderr = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
@@ -688,6 +692,41 @@ fn a_release_is_refused_when_main_moved_inside_its_inputs_and_the_refusal_names_
         assert!(stderr.trim_end().ends_with(named), "{stderr}");
     }
     assert_eq!(repo.fake.count("POST"), 0);
+}
+
+#[test]
+fn a_changed_lock_file_counts_by_the_dependencies_of_the_released_package() {
+    let repo = repo("0.1.1", WITH_INPUTS);
+    repo.build();
+    let lock = |own: &str, other: &str| {
+        format!(
+            "version = 4\n[[package]]\nname = \"prog\"\nversion = \"0.1.1\"\ndependencies = [\"own\"]\n\
+             [[package]]\nname = \"own\"\nversion = \"{own}\"\n\
+             [[package]]\nname = \"other\"\nversion = \"{other}\"\n"
+        )
+        .into_bytes()
+    };
+    let head = "b".repeat(40);
+    let set = |after: Vec<u8>| {
+        move_main(&repo, &head, &[("Cargo.lock", Some("l1"))]);
+        repo.fake.with(|s| {
+            s.repo_files.insert(
+                "Cargo.toml".into(),
+                b"[package]\nname = \"prog\"\n".to_vec(),
+            );
+            s.repo_files
+                .insert(format!("{SHA}:Cargo.lock"), lock("1.0.0", "1.0.0"));
+            s.repo_files.insert(format!("{head}:Cargo.lock"), after);
+        });
+    };
+    set(lock("1.0.1", "1.0.0"));
+    let stderr = repo.stderr_of_failure(&["release", "upload", "--from", &repo.out()]);
+    assert!(
+        stderr.contains("changed: Cargo.lock (own 1.0.0 differs"),
+        "{stderr}"
+    );
+    set(lock("1.0.0", "1.0.1"));
+    repo.ok(&["release", "upload", "--from", &repo.out()]);
 }
 
 #[test]

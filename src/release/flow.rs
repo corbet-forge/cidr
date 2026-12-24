@@ -8,6 +8,7 @@ use super::binding;
 use super::changes;
 use super::forge::{require_tokenless, Forge};
 use super::inputs;
+use super::lock;
 use super::settle::settle_existing;
 use super::{
     entry_name, package_file, record, security, version, Config, Plan, RECORD, SUMS, TOOLCHAIN_FILE,
@@ -726,10 +727,23 @@ fn require_current(forge: &Forge, job: &Job) -> Result<()> {
             "{moved}: `inputs` names {input:?}, which is no file of the source"
         )));
     }
-    let used = inputs::used(&job.config, &changed);
+    let mut used = inputs::used(&job.config, &changed);
+    // A lock file holds the whole workspace's dependencies. When nothing but lock files changed, what counts of them is
+    // the tree of the released packages.
+    let mut why = String::new();
+    if !used.is_empty()
+        && used
+            .iter()
+            .all(|path| inputs::judged_as_lock(&job.config, path))
+    {
+        match lock_difference(forge, job, &built, &head, &used)? {
+            Some(reason) => why = format!(" ({reason})"),
+            None => used.clear(),
+        }
+    }
     if !used.is_empty() {
         return Err(refused(format!(
-            "{moved}: what goes into the release changed: {}",
+            "{moved}: what goes into the release changed: {}{why}",
             inputs::listed(&used)
         )));
     }
@@ -738,6 +752,55 @@ fn require_current(forge: &Forge, job: &Job) -> Result<()> {
         job.sha
     );
     Ok(())
+}
+
+/// Why the changed lock files `locks` change what the released packages are built from, `None` when they do not.
+fn lock_difference(
+    forge: &Forge,
+    job: &Job,
+    built: &[cidf::TreeFile],
+    head: &str,
+    locks: &[String],
+) -> Result<Option<String>> {
+    let read = |path: &str, commit: &str| forge.api.file(&forge.repo, path, commit);
+    let version = job.config.version.trim_start_matches("./");
+    let mut roots = std::collections::BTreeSet::new();
+    for manifest in inputs::released_manifests(&job.config, built) {
+        let Some(text) = read(&manifest, &job.sha)? else {
+            return Ok(Some(format!("{manifest} cannot be read")));
+        };
+        let Some(table) = std::str::from_utf8(&text)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(text).ok())
+        else {
+            return Ok(Some(format!("{manifest} is no manifest")));
+        };
+        match table
+            .get("package")
+            .and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str)
+        {
+            Some(name) => {
+                roots.insert(name.to_owned());
+            }
+            // A virtual manifest names no package; the version file has to.
+            None if manifest != version && table.get("package").is_none() => {}
+            None => return Ok(Some(format!("{manifest} names no package"))),
+        }
+    }
+    for path in locks {
+        let (Some(before), Some(after)) = (read(path, &job.sha)?, read(path, head)?) else {
+            return Ok(Some(format!("{path} was added or removed")));
+        };
+        if let Some(reason) = lock::difference(&before, &after, &roots) {
+            return Ok(Some(reason));
+        }
+    }
+    eprintln!(
+        "cidr release: the dependencies of {} are the same under the changed lock file",
+        roots.into_iter().collect::<Vec<_>>().join(", ")
+    );
+    Ok(None)
 }
 
 /// Refuse a release that must not start: a source that is no longer what `main` holds, a version already released, a red

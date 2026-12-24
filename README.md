@@ -537,6 +537,12 @@ the `artifacts` entries name, and every `Cargo.toml`, `Cargo.lock`, `rust-toolch
 the version file and in the directories above it (an inherited version, `[profile]`, `[patch]` and workspace
 dependencies stand there). So `inputs` must name everything else the build reads (sources, patches, scripts).
 
+A `Cargo.lock` holds the dependencies of a whole workspace. When lock files are all that changed of those paths, each is
+compared by the released packages alone: the package of the version file and of every file `inputs` covers, with
+everything they reach (name, version, source, checksum; build, development and platform dependencies included). Equal
+trees let the step go on. A version file that names no package, a lock file added or removed, or a lock that cannot be
+read as format 3 or 4 counts as changed.
+
 The step refuses, naming what changed, when one of those paths changed; when the program declares no `inputs` (then every
 file counts); when `main` no longer contains the commit; when an entry of `inputs` is no file of the commit (a misspelling
 would hide every change; the checkout is looked at on the first run too); and when the repository holds submodules, whose changes the forge's file listing does not show.
