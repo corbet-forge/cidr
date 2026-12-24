@@ -559,7 +559,7 @@ fn resolve_upstreams(
             let refuse = |error: pinfile::Error| {
                 Error::Refused(format!("program {program}: artifacts.{platform}: {error}"))
             };
-            *name = pin_values.resolve(name).map_err(&refuse)?;
+            *name = pin_values.resolve(name).map_err(refuse)?;
         }
     }
     binary.pins = texts.into_keys().collect();
