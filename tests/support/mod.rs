@@ -32,7 +32,7 @@ pub type Files = Vec<(String, Vec<u8>)>;
 pub fn write_executable(path: &std::path::Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut child = std::process::Command::new("sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .args(["-c", "cat > \"$1\" && chmod -- 755 \"$1\"", "sh"])
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .spawn()

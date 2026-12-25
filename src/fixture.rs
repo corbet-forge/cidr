@@ -46,12 +46,12 @@ const WORKER_CONFIG: &str = r#"{
 /// the file then makes exec answer `ETXTBSY` ("text file busy"), which a probing caller reads as "not there".
 /// A child that writes and exits leaves no descriptor of ours on the file, so it can be run at once. This is the
 /// `cfg(test)` twin of `tests/support::write_executable`, which unit tests cannot reach.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub fn write_executable(path: &Path, body: &str) {
     use std::io::Write;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut child = std::process::Command::new("sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .args(["-c", "cat > \"$1\" && chmod -- 755 \"$1\"", "sh"])
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .spawn()
