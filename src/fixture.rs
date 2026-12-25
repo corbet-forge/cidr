@@ -39,6 +39,32 @@ const WORKER_CONFIG: &str = r#"{
 }
 "#;
 
+/// Write `body` as an executable file at `path` (creating its parent directory), for a test to run.
+///
+/// A child writes it, never this process: while a thread of this test binary forks (another test probing a tool),
+/// the child briefly inherits this process's descriptors before it execs, and a descriptor open for writing on
+/// the file then makes exec answer `ETXTBSY` ("text file busy"), which a probing caller reads as "not there".
+/// A child that writes and exits leaves no descriptor of ours on the file, so it can be run at once. This is the
+/// `cfg(test)` twin of `tests/support::write_executable`, which unit tests cannot reach.
+#[cfg(unix)]
+pub fn write_executable(path: &Path, body: &str) {
+    use std::io::Write;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 /// Write the fixture repository under `root`: `.ci/release.toml` and the output of the build at `ui/.cloudflare/output/v1`.
 pub fn write_repository(root: &Path) -> Result<()> {
     let put = |path: &str, text: &str| -> Result<()> {
