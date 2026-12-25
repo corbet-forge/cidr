@@ -2418,6 +2418,29 @@ pub fn describe_version(repo: &Path, program: Option<&str>, platforms: bool) -> 
 mod tests {
     use super::*;
 
+    /// Write an executable shell script at `path` for the probes to run, via a child that writes it: while a
+    /// sibling test thread is in fork, the child briefly inherits this process's descriptors, and one held open
+    /// for writing on the script then makes exec answer `ETXTBSY`, which a probe reads as "not there". A thread
+    /// of this process must therefore never hold the script open for writing.
+    #[cfg(unix)]
+    fn script(path: &Path, body: &str) {
+        use std::io::Write;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
     fn map(items: &[(&str, &str)]) -> BTreeMap<String, String> {
         items
             .iter()
@@ -2615,22 +2638,10 @@ mod tests {
         let p = provisioned_dir.to_str();
         // The ccid on PATH, asked through `ccid capabilities`: fakes that stand for no ccid, a ccid older than the
         // subcommand (it fails), one without the offline mode, and one with it.
-        let fake = |name: &str, script: &str| {
+        let fake = |name: &str, body: &str| {
             let bin = dir.path().join(name);
-            std::fs::create_dir_all(&bin).unwrap();
-            let ccid = bin.join("ccid");
-            std::fs::write(&ccid, format!("#!/bin/sh\n{script}\n")).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&ccid, std::fs::Permissions::from_mode(0o755)).unwrap();
-            // A test running in parallel may fork while the script is still open for writing here: the start then
-            // fails with ETXTBSY until that child execs, so a fake that cannot start yet is asked again.
-            (0..100).find_map(|_| {
-                let answer = ccid_capabilities(Some(bin.as_os_str()));
-                if answer.is_none() {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                answer
-            })
+            crate::fixture::write_executable(&bin.join("ccid"), &format!("#!/bin/sh\n{body}\n"));
+            ccid_capabilities(Some(bin.as_os_str()))
         };
         let empty = dir.path().join("no-ccid");
         std::fs::create_dir_all(&empty).unwrap();
@@ -2707,7 +2718,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_wrapped_librarys_toolchain_is_probed_inside_the_runtime() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let runtime_tools = dir.path().join("runtime-tools");
@@ -2715,10 +2725,6 @@ mod tests {
         for d in [&bin, &runtime_tools, &repo] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let script = |path: &Path, body: &str| {
-            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
         // Stub npm and rustc exist only where the fake ccid's runtime puts it; the fake ccid implements
         // `runtime-run --repo . -- argv` by running argv with that directory first on PATH, and logs the call.
         script(
@@ -2788,7 +2794,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_host_toolchain_probes_where_each_tool_can_be_provided_from() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let store = dir.path().join("store");
@@ -2798,10 +2803,6 @@ mod tests {
         for d in [&bin, &node_bin, &python_bin, &repo] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let script = |path: &Path, body: &str| {
-            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
         // A fake rustup proxy: cargo and rustc reach it, it dispatches on argv[0] for --version/-vV and
         // answers `which` and `show active-toolchain`; the active toolchain is a stable release.
         let rustup_body = "case \"$1\" in\n  which) echo \"$HOME/toolchains/1.98.0/bin/$2\" ;;\n  show) echo \"1.98.0-x86_64-unknown-linux-gnu\" ;;\n  -vV) printf 'rustc 1.98.0 (abc 2026-01-01)\\nbinary: rustc\\nhost: x86_64-unknown-linux-gnu\\nrelease: 1.98.0\\n' ;;\n  --version) echo \"rustc 1.98.0 (abc 2026-01-01)\" ;;\n  *) echo \"cargo 1.98.0 (abc 2026-01-01)\" ;;\nesac";
@@ -2863,17 +2864,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_host_program_records_no_provision_source() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let repo = dir.path().join("repo");
         for d in [&bin, &repo] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let script = |path: &Path, body: &str| {
-            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
         script(&bin.join("cargo"), "echo \"cargo 1.0.0 (host)\"");
         script(&bin.join("rustc"), "echo \"rustc 1.0.0 (host)\"");
         script(&bin.join("npm"), "echo \"1.0.0\"");
@@ -2895,7 +2891,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_wrapped_toolchain_probes_provision_inside_the_runtime() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         let runtime_tools = dir.path().join("runtime-tools");
@@ -2905,10 +2900,6 @@ mod tests {
         for d in [&bin, &runtime_tools, &node_bin, &repo] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let script = |path: &Path, body: &str| {
-            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
         // The runtime's rustup (a stable toolchain) and a store npm; the fake ccid puts both on PATH.
         let rustup_body = "case \"$1\" in\n  which) echo \"/toolchains/stable/bin/$2\" ;;\n  show) echo \"1.98.0-x86_64-unknown-linux-gnu\" ;;\n  -vV) printf 'rustc 1.98.0 (abc 2026-01-01)\\nrelease: 1.98.0\\n' ;;\n  --version) echo \"rustc 1.98.0\" ;;\n  *) echo \"cargo 1.98.0\" ;;\nesac";
         script(&runtime_tools.join("rustup"), rustup_body);
