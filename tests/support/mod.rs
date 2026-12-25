@@ -491,7 +491,13 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
         };
     }
     if let Some(rest) = path.strip_prefix("/api/packages/o/generic/") {
-        if auth != format!("Bearer {WRITE}") && auth != format!("Bearer {READ}") {
+        // A package of a public owner is read without a login; writing needs the token.
+        let anonymous_read = auth.is_empty() && method == "GET" && !s.private;
+        if auth != format!("Bearer {WRITE}")
+            && auth != format!("token {WRITE}")
+            && auth != format!("Bearer {READ}")
+            && !anonymous_read
+        {
             return respond(&mut stream, 401, b"");
         }
         return match method.as_str() {

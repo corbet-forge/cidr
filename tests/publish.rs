@@ -506,6 +506,74 @@ fn a_release_is_published_to_every_channel_it_declares_and_a_second_start_change
 }
 
 #[test]
+fn the_generic_channel_holds_the_assets_and_the_sums_once_and_never_replaces_a_file() {
+    let table = TABLE.replace(
+        "channels = [\"crates\", \"homebrew\", \"deb\"]",
+        "channels = [\"crates\", \"generic\"]",
+    );
+    let permit = PERMIT.replace(
+        "channels = [\"crates\", \"homebrew\", \"deb\"]",
+        "channels = [\"crates\", \"generic\"]",
+    );
+    let rig = Rig::with(&table, &permit, true);
+    let out = rig.ok(&[]);
+    let files = [
+        "prog-v1.2.0-linux-x86_64",
+        "prog-v1.2.0-macos-arm64",
+        "SHA256SUMS",
+    ];
+    for file in files {
+        assert!(
+            line_of(&out, &format!("generic:prog:{file}")).contains("\tcomplete\tpublished"),
+            "{out}"
+        );
+    }
+    let held = |rig: &Rig| {
+        rig.fake.with(|s| {
+            s.packages
+                .iter()
+                .filter(|(name, _)| name.starts_with("prog/"))
+                .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let first = held(&rig);
+    // The release's assets and its sums: not the record, not the crate or the deb file that are no assets.
+    assert_eq!(
+        first.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        [
+            "prog/1.2.0/SHA256SUMS",
+            "prog/1.2.0/prog-v1.2.0-linux-x86_64",
+            "prog/1.2.0/prog-v1.2.0-macos-arm64",
+        ]
+    );
+    assert_eq!(first[1].1, b"linux-binary");
+    let again = rig.ok(&[]);
+    for file in files {
+        assert!(
+            line_of(&again, &format!("generic:prog:{file}")).contains("already there, same bytes"),
+            "{again}"
+        );
+    }
+    assert_eq!(held(&rig), first);
+    // Other bytes under a name: that file stops and stays as it is.
+    rig.fake.with(|s| {
+        s.packages.insert(
+            "prog/1.2.0/prog-v1.2.0-linux-x86_64".into(),
+            b"other".to_vec(),
+        );
+    });
+    let other = rig.run(&[]);
+    assert_eq!(other.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&other.stdout)
+            .contains("generic:prog:prog-v1.2.0-linux-x86_64\tstopped"),
+        "{other:?}"
+    );
+    assert_eq!(held(&rig)[1].1, b"other");
+}
+
+#[test]
 fn the_gates_refuse_before_any_publication_credential_is_read() {
     // Only the forge's own credential is present: a gate that passed and reached a channel would fail on the missing file, so
     // the message names the gate.

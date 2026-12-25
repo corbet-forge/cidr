@@ -5,6 +5,7 @@
 pub mod aur;
 pub mod crates;
 pub mod deb;
+pub mod generic;
 pub mod jsr;
 pub mod npm;
 pub mod pypi;

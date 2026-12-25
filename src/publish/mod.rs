@@ -39,7 +39,7 @@ use crate::release::record::Record;
 use crate::{Error, Result};
 use cidf::http::Http;
 use cidf::{RepoId, StatusState};
-use dest::{aur, crates, deb, jsr, npm, pypi, tap, Endpoints};
+use dest::{aur, crates, deb, generic, jsr, npm, pypi, tap, Endpoints};
 use engine::{Context, Destination, Env, Outcome};
 use journal::{Brain, ForgeJournal, Sink};
 use secret::{Credentials, FORGE_WRITE};
@@ -48,10 +48,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The channels whose bytes are the release's own assets (a Homebrew formula and a Scoop manifest name their digests, the
-/// Debian registry takes the file): they require the commit status `release-sums/<tag>` to agree with the `SHA256SUMS`
+/// Debian registry takes the file, the generic package registry takes every asset and `SHA256SUMS`): they require the commit status `release-sums/<tag>` to agree with the `SHA256SUMS`
 /// fetched ([`crate::release::binding::check`]). The package channels (crates, npm, PyPI, the AUR) take their bytes from
 /// the build unit's spool instead.
-pub const BINARY_CHANNELS: [&str; 3] = ["homebrew", "scoop", "deb"];
+pub const BINARY_CHANNELS: [&str; 4] = ["homebrew", "scoop", "deb", "generic"];
 
 /// The Unix second now.
 pub fn unix_now() -> u64 {
@@ -240,6 +240,7 @@ fn plan_channel<'a>(
     entry: &permit::Entry,
     work: &std::path::Path,
     spool: Option<&spool::PackageSpool>,
+    sums: &[u8],
 ) -> Vec<Planned<'a>> {
     let fail = |text: String| vec![Planned::Done(channel.to_owned(), Outcome::Failed(text))];
     let endpoints = options.endpoints.clone();
@@ -352,6 +353,35 @@ fn plan_channel<'a>(
                     }
                 };
                 out.push(Planned::Destination(destination));
+            }
+            out
+        }
+        "generic" => {
+            // Every asset of the release, then SHA256SUMS. Each file is its own destination: one that fails does not hold back
+            // the others, so a reader checks each file it takes against the sums.
+            let mut files: Vec<(&str, Result<Vec<u8>>)> = record
+                .assets
+                .iter()
+                .map(|asset| (asset.name.as_str(), fetch(&asset.name)))
+                .collect();
+            files.push((crate::release::SUMS, Ok(sums.to_vec())));
+            let mut out = Vec::new();
+            for (file, bytes) in files {
+                let made = bytes.and_then(|bytes| {
+                    generic::Generic::new(
+                        http.clone(),
+                        &options.forge,
+                        &options.repo.owner,
+                        &config.name,
+                        &record.version,
+                        file,
+                        bytes,
+                    )
+                });
+                match made {
+                    Ok(destination) => out.push(Planned::Destination(Box::new(destination))),
+                    Err(error) => return fail(format!("{file}: {error}")),
+                }
             }
             out
         }
@@ -723,6 +753,7 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             &entry,
             work.path(),
             spool.as_ref(),
+            &verified.sums,
         ));
     }
     // A forge-only package is planned like any other, in declaration order, but it is published nowhere: its

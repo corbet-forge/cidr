@@ -58,8 +58,8 @@ fn refused(message: impl Into<String>) -> Error {
 }
 
 /// The channels a release can go to besides the forge.
-pub const CHANNELS: [&str; 9] = [
-    "crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst", "deb",
+pub const CHANNELS: [&str; 10] = [
+    "crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst", "deb", "generic",
 ];
 
 /// The name of the machine-readable record of a release, written by `promote` into the release.

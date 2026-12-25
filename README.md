@@ -594,7 +594,13 @@ because a release asset is a file any workflow run of the repository can replace
 | Channels | Bytes from | Who can replace them | What binds them |
 | --- | --- | --- | --- |
 | `crates`, `npm`, `pypi`, `jsr`, `aur` (the package channels) | the build unit's spool, `--from DIR`: `packages.json` and the files it names, written by the credential-less build unit (`cidr release spool`) | only the build unit's account and root: the unit refuses a node owned by anybody else, writable by group or others, a symlink anywhere on the path, a file with more than one link | the manifest's digests, and the manifest's repository, program, version, tag and commit against the gated release |
-| `homebrew`, `scoop`, `deb` (the binary channels) | the release's assets (a formula and a manifest name their digests; the Debian registry takes the file) | any job token of the repository, so the next column is required | the commit status `release-sums/<tag>` must carry the digest of the `SHA256SUMS` fetched (every status of that context, at least one `success`) |
+| `homebrew`, `scoop`, `deb`, `generic` (the binary channels) | the release's assets (a formula and a manifest name their digests; the Debian and the generic registry take the files) | any job token of the repository, so the next column is required | the commit status `release-sums/<tag>` must carry the digest of the `SHA256SUMS` fetched (every status of that context, at least one `success`) |
+
+`generic` is for a program that is fetched without a login while its repository stays private: only the release's own files
+become readable. A registry file is never replaced: the same bytes are done, other bytes stop that file. What the registry
+holds is read without a credential, so an owner whose packages an anonymous reader cannot see never completes: a refusal to
+read stops the file before anything is uploaded, and a registry that answers `not found` leaves it deferred. Before a
+release is published there, its files are looked through for strings that must not become public; `cidr` does not do that.
 
 A package channel in the plan with no `--from` refuses the run before any credential is read; a binary channel with no or a
 conflicting `release-sums/<tag>` status does the same.
@@ -690,6 +696,7 @@ own assets in the pipeline; this unit makes the registries' bytes itself and doe
 | `aur` | `git` over ssh (the key is a credential file, copied to the unit's scratch with the newline ssh wants and removed) | the recipe at the head of the AUR repository |
 | `homebrew`, `scoop` | the generators and `write_file`, with the rules of `cidr release tap` | the file in the tap |
 | `deb` | the forge's Debian registry (`PUT .../pool/<distribution>/<component>/upload`) | the served file |
+| `generic` | the forge's generic package registry, package = program, version = release version: every asset of the release, then `SHA256SUMS` (which also lists `release-record.json`; that file is not published) (`PUT .../api/packages/<owner>/generic/<program>/<version>/<file>`, with `forge-write`) | the file as a reader without a login gets it |
 | `jsr` | `POST /scopes/<scope>/packages/<package>/versions/<version>?config=/<config>` on the API host with the tarball (`Authorization: Bearer`, `Content-Encoding: gzip`), then the publishing task polled to success | the version's per-file `sha256-<hex>` checksums in its version metadata (`/@<scope>/<package>/<version>_meta.json` on the registry host) |
 | `typst` | no publisher yet: the outcome is `unsupported` (a repair item), nothing is published to it | |
 
