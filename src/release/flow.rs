@@ -2418,27 +2418,12 @@ pub fn describe_version(repo: &Path, program: Option<&str>, platforms: bool) -> 
 mod tests {
     use super::*;
 
-    /// Write an executable shell script at `path` for the probes to run, via a child that writes it: while a
-    /// sibling test thread is in fork, the child briefly inherits this process's descriptors, and one held open
-    /// for writing on the script then makes exec answer `ETXTBSY`, which a probe reads as "not there". A thread
-    /// of this process must therefore never hold the script open for writing.
+    /// Write an executable shell script at `path` for the probes to run (see
+    /// `crate::fixture::write_executable`: a child writes it, never this process, so no fork of a sibling
+    /// test thread can inherit a descriptor open for writing on it and make exec answer `ETXTBSY`).
     #[cfg(unix)]
     fn script(path: &Path, body: &str) {
-        use std::io::Write;
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-            .arg(path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
+        crate::fixture::write_executable(path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     fn map(items: &[(&str, &str)]) -> BTreeMap<String, String> {
