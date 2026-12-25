@@ -1,19 +1,13 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 
 use cidr::decl;
 use cidr::worker::resolve;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+mod support;
 
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
-}
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn fixture(root: &Path, node_json: &str) -> decl::WorkerDecl {
     fs::create_dir_all(root.join(".ci")).unwrap();
@@ -31,7 +25,7 @@ dir = "apps/site"
     )
     .unwrap();
     let fake_node = root.join("bin/fake-node");
-    write_executable(
+    support::write_executable(
         &fake_node,
         &format!("#!/bin/sh\ncat <<'JSON'\n{node_json}\nJSON\n"),
     );

@@ -916,23 +916,9 @@ build = ["true"]
 
 // ---------------------------------------------------------------- secret isolation
 
-/// Write an executable stub (a child process writes it, so no test process holds its descriptor).
+/// Write an executable stub ending in a newline (see `support::write_executable`).
 fn stub(path: &Path, body: &str) {
-    use std::io::Write;
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut child = std::process::Command::new("sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
-        .unwrap();
-    assert!(child.wait().unwrap().success());
+    support::write_executable(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
 #[test]

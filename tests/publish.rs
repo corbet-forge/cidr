@@ -2576,9 +2576,7 @@ fn fake_ccid(dir: &std::path::Path, capabilities: &str) -> PathBuf {
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\ncapabilities) printf '%s\\n' '{quoted}' ;;\nruntime-run) shift 4; exec \"$@\" ;;\n*) exit 9 ;;\nesac\n"
     );
-    std::fs::write(&ccid, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&ccid, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(&ccid, &script);
     bin
 }
 

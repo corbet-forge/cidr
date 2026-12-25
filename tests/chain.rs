@@ -8,6 +8,8 @@
 //! result and refuses a hard-linked file or a missing manifest, and a sealed result is reused by the unit's command.
 #![cfg(unix)]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -231,12 +233,10 @@ fn fixture() -> Fixture {
     .unwrap();
     // The recording stand-in for cidr: appends its arguments to $CALLS.
     let stub = root.path().join("cidr-stub");
-    std::fs::write(
+    support::write_executable(
         &stub,
         "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"${CALLS:?}\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let calls = root.path().join("calls");
     std::fs::write(&calls, "").unwrap();
     // The credential the failure handler posts with (assembled from pieces on separate lines).
@@ -273,9 +273,7 @@ fn fixture() -> Fixture {
 }
 
 fn write_systemctl(fx: &Fixture, body: &str) {
-    let stub = fx.path("bin/systemctl");
-    std::fs::write(&stub, body).unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(&fx.path("bin/systemctl"), body);
 }
 
 #[test]

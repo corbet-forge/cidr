@@ -23,6 +23,29 @@ pub const DEB: &str = "deb-tok-1";
 /// The files of a release: name and bytes.
 pub type Files = Vec<(String, Vec<u8>)>;
 
+/// Write `body` as an executable file at `path` (creating its parent directory), for a test to run.
+///
+/// A child writes it, never this process: while a thread of this test binary forks (another test probing a tool),
+/// the child briefly inherits this process's descriptors before it execs, and a descriptor open for writing on
+/// the file then makes exec answer `ETXTBSY` ("text file busy"), which a probing caller reads as "not there".
+/// A child that writes and exits leaves no descriptor of ours on the file, so it can be run at once.
+pub fn write_executable(path: &std::path::Path, body: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 pub struct StoredFile {
     pub id: u64,
     pub name: String,

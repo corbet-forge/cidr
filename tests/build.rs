@@ -1,22 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use cidr::worker::pack::sha256_hex;
 use cidr::worker::{build, BuildOptions, Release};
 
+mod support;
+
 /// The tests set process-wide environment variables (the fake node): one at a time.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
-}
 
 fn shell_quote(path: &Path) -> String {
     let text = path.to_string_lossy();
@@ -45,7 +39,7 @@ fn fixture_repo(root: &Path) -> (PathBuf, PathBuf) {
     let args_dump = root.join("wrangler-args.txt");
 
     let fake_node = root.join("bin/fake-node");
-    write_executable(
+    support::write_executable(
         &fake_node,
         r#"#!/bin/sh
 cat <<'JSON'
@@ -104,7 +98,7 @@ exit 2
         args = shell_quote(&args_dump),
         env = shell_quote(&env_dump),
     );
-    write_executable(&fake_wrangler, &body);
+    support::write_executable(&fake_wrangler, &body);
 
     fs::write(
         root.join(".ci/release.toml"),
