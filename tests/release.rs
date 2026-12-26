@@ -1257,6 +1257,42 @@ fn a_leg_of_a_version_without_that_platform_is_a_quiet_success_and_an_undeclared
     assert!(error.contains("there is no draft"), "{error}");
 }
 
+#[test]
+fn the_windows_leg_alone_sees_the_vm_share_and_never_the_unit_name() {
+    let program = r#"
+[[program]]
+name = "prog"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64", "windows-x86_64", "macos-arm64"]
+artifacts = { linux-x86_64 = "prog-v{version}-linux", windows-x86_64 = "prog-v{version}.exe", macos-arm64 = "prog-v{version}-macos" }
+build = ["sh", "-c", "printf '%s %s' \"${VM_WIN_SHARE-unset}\" \"${VM_WIN_UNIT-unset}\" > seen-build.txt; for f in linux .exe macos; do case $f in .exe) n=$f;; *) n=-$f;; esac; printf x > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION$n\"; done"]
+legs = { windows = ["sh", "-c", "printf '%s %s' \"${VM_WIN_SHARE-unset}\" \"${VM_WIN_UNIT-unset}\" > seen-windows.txt"], macos = ["sh", "-c", "printf '%s %s' \"${VM_WIN_SHARE-unset}\" \"${VM_WIN_UNIT-unset}\" > seen-macos.txt"] }
+"#;
+    let repo = repo("0.2.0", program);
+    let with_vm = |args: &[&str]| {
+        let out = repo
+            .tokenless(args)
+            .env("VM_WIN_SHARE", "a-share")
+            .env("VM_WIN_UNIT", "a-unit")
+            .output()
+            .unwrap();
+        Repo::succeeded(args, out);
+    };
+    with_vm(&["release", "build", "--out", &repo.out()]);
+    repo.upload();
+    for os in ["windows", "macos"] {
+        let work = repo.work(os);
+        repo.ok(&["release", "leg", "fetch", os, "--work", &work]);
+        with_vm(&["release", "leg", "run", os, "--work", &work]);
+    }
+    let seen =
+        |step: &str| std::fs::read_to_string(repo.path().join(format!("seen-{step}.txt"))).unwrap();
+    assert_eq!(seen("windows"), "a-share unset");
+    assert_eq!(seen("macos"), "unset unset");
+    assert_eq!(seen("build"), "unset unset");
+}
+
 // ---------------------------------------------------------------- the build step
 
 #[test]

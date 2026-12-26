@@ -1758,6 +1758,13 @@ pub fn leg_run(repo: &Path, program: Option<&str>, os: &str, work: &Path) -> Res
         "CIDR_RELEASE_IN".into(),
         work.join("in").display().to_string(),
     ));
+    // A Windows leg hands `vm-win` the share of its offline machine. This one name, on this one leg, and no `VM_WIN_`
+    // prefix: `VM_WIN_UNIT` chooses the systemd unit and is not the repository's to choose.
+    if os == "windows" {
+        if let Ok(share) = std::env::var("VM_WIN_SHARE") {
+            extra.push(("VM_WIN_SHARE".into(), share));
+        }
+    }
     if !job.run_build_command(&argv, &extra)? {
         return Ok(ExitCode::from(1));
     }
