@@ -114,7 +114,7 @@ pub(crate) fn os_of(platform: &str) -> &str {
 fn plain_platform(platform: &str) -> bool {
     let mut parts = platform.splitn(2, '-');
     let (os, arch) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    ["linux", "windows", "macos"].contains(&os)
+    ["linux", "freebsd", "windows", "macos"].contains(&os)
         && !arch.is_empty()
         && arch
             .bytes()
@@ -214,7 +214,7 @@ pub fn validate(config: &Config) -> Result<()> {
     for platform in &all {
         if !plain_platform(platform) || seen.contains(&platform) {
             return Err(refused(format!(
-                "program {name}: platforms: {platform:?} is not a platform (<linux|windows|macos>-<arch>) or is listed twice"
+                "program {name}: platforms: {platform:?} is not a platform (<linux|freebsd|windows|macos>-<arch>) or is listed twice"
             )));
         }
         seen.push(platform);
@@ -875,9 +875,18 @@ mod tests {
         ))
         .is_err());
         assert!(validate(&config(
-            "platforms = [\"linux-x86_64\", \"freebsd-x86_64\"]\n"
+            "platforms = [\"linux-x86_64\", \"netbsd-x86_64\"]\n"
         ))
         .is_err());
+        // FreeBSD is a platform without a leg: the build step makes its files
+        assert!(validate(&config(
+            "platforms = [\"linux-x86_64\", \"freebsd-x86_64\", \"freebsd-aarch64\"]\n"
+        ))
+        .is_ok());
+        let leg = config(
+            "platforms = [\"linux-x86_64\", \"freebsd-x86_64\"]\nlegs = { freebsd = [\"x\"] }\n",
+        );
+        assert!(validate(&leg).is_err());
         assert!(validate(&config("")).is_err());
         let odd = config("platforms = [\"linux-x86_64\"]\nlegs = { bsd = [\"x\"] }\n");
         assert!(validate(&odd).is_err());

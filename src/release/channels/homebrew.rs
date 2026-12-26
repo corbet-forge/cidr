@@ -285,6 +285,18 @@ mod tests {
     }
 
     #[test]
+    fn freebsd_files_are_skipped() {
+        let mut assets = four();
+        let without = formula(&record(assets.clone()), &decl(), "careervector-cli").unwrap();
+        assets.push(asset("cv-freebsd-aarch64", Some("freebsd-aarch64"), 0xb1));
+        assets.push(asset("cv-freebsd-x86_64", Some("freebsd-x86_64"), 0xb2));
+        assert_eq!(
+            formula(&record(assets), &decl(), "careervector-cli").unwrap(),
+            without
+        );
+    }
+
+    #[test]
     fn the_name_class_path_and_test_follow_the_declaration() {
         let mut d = decl();
         d.formula = Some("cv_tool".into());

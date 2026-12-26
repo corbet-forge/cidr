@@ -392,6 +392,37 @@ mod tests {
     }
 
     #[test]
+    fn a_package_manager_never_waits_for_a_freebsd_file() {
+        let config: BinaryDecl = crate::decl::parse(
+            "schema = 1\n[[program]]\nname = \"cv\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\", \"freebsd-aarch64\"]\nbuild = [\"true\"]\nartifacts = { linux-x86_64 = \"cv-{version}-l\", freebsd-aarch64 = \"cv-{version}-f\" }\n",
+        )
+        .unwrap()
+        .programs[0]
+        .binary
+        .clone()
+        .unwrap();
+        let record = Record {
+            schema: 1,
+            program: "cv".into(),
+            product: None,
+            repository: "team/cv".into(),
+            version: "0.2.0".into(),
+            class: "minor".into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            tag: "v0.2.0".into(),
+            release_url: "https://forge.example/team/cv/releases/tag/v0.2.0".into(),
+            assets: Vec::new(),
+            packages: Vec::new(),
+            toolchain: Default::default(),
+        };
+        assert_eq!(
+            missing_platforms(Manager::Homebrew, &config, &record),
+            ["linux-x86_64"]
+        );
+        assert!(missing_platforms(Manager::Scoop, &config, &record).is_empty());
+    }
+
+    #[test]
     fn only_a_file_generated_for_this_repository_counts_as_generated() {
         let formula = format!(
             "{}\nclass X < Formula\nend\n",

@@ -167,6 +167,14 @@ mod tests {
     }
 
     #[test]
+    fn freebsd_files_are_skipped() {
+        let mut assets = vec![asset("cdct.exe", Some("windows-x86_64"), 1)];
+        let without = manifest(&record(assets.clone()), &decl(), "cdct").unwrap();
+        assets.push(asset("cdct-freebsd-x86_64", Some("freebsd-x86_64"), 2));
+        assert_eq!(manifest(&record(assets), &decl(), "cdct").unwrap(), without);
+    }
+
+    #[test]
     fn the_manifest_of_a_windows_release_is_the_expected_file() {
         let text = manifest(
             &record(vec![
