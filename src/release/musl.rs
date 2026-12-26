@@ -3,11 +3,13 @@
 //! repository's runtime when it declares one), and it does what each repository's own script did:
 //!
 //! - builds an export of the commit (`git archive HEAD`), never the working tree;
-//! - takes zig, cargo-zigbuild and cmake from a pinned nixpkgs (the C code of a dependency needs a musl C compiler);
+//! - takes zig, cargo-zigbuild and cmake from a pinned nixpkgs (the C code of a dependency needs a musl C compiler), and
+//!   starts those programs and no others of the same name that lie around on the machine;
 //! - fetches the locked sources first, so that every directory the build reads from exists when its path prefix is mapped;
 //! - no compiler wrapper, no incremental build, no `RUSTFLAGS` or release profile setting of the job's environment;
 //! - maps the export, the toolchain and the cargo home to neutral prefixes, in Rust and in C;
-//! - refuses a program that asks for an interpreter or a shared library, or that holds a path of this machine.
+//! - refuses a program that asks for an interpreter or a shared library, or that holds a path of this machine;
+//! - starts the program once with the arguments of `[program.cargo] probe`, when the table names them.
 
 use crate::release::paths::{require_no_build_paths, Needles};
 use crate::{Error, Result};
@@ -16,14 +18,18 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 /// The platform the built-in builds, and the Rust target it builds it with.
 pub const PLATFORM: &str = "linux-x86_64";
 const TARGET: &str = "x86_64-unknown-linux-musl";
-/// The nixpkgs the C toolchain comes from: substituted, never built.
-const NIXPKGS: &str = "github:NixOS/nixpkgs/ffb3c9b700e759be2ef13237c9d8f953b32a1e46";
+/// The one place that pins the nixpkgs of the C toolchain (substituted, never built): the lock beside `flake.nix`, which
+/// Renovate moves. A new pin changes the bytes of every program built with it.
+const LOCK: &str = include_str!("musl-tools/flake.lock");
+/// How long the started program may take: the limit the release flow gives its requests to the forge.
+const PROBE_LIMIT: Duration = Duration::from_secs(20);
 const TOOLS: [&str; 3] = ["zig", "cargo-zigbuild", "cmake"];
 
 /// What one build takes: the arguments of `release builtin-cargo-musl`.
@@ -36,6 +42,8 @@ pub struct Request {
     pub features: Vec<String>,
     /// The file name of the released program.
     pub artifact: String,
+    /// The arguments the built program is started with once; `None`: it is never started.
+    pub probe: Option<Vec<String>>,
 }
 
 fn failed(message: impl Into<String>) -> Error {
@@ -231,6 +239,85 @@ fn require_static(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The flake reference of the pinned nixpkgs in `lock`.
+fn nixpkgs(lock: &str) -> Result<String> {
+    let document: serde_json::Value = serde_json::from_str(lock)
+        .map_err(|error| failed(format!("the flake.lock of cargo-musl is not JSON: {error}")))?;
+    let locked = &document["nodes"]["nixpkgs"]["locked"];
+    let (Some(revision), Some(hash)) = (locked["rev"].as_str(), locked["narHash"].as_str()) else {
+        return Err(failed("the flake.lock of cargo-musl pins no nixpkgs"));
+    };
+    // A hash in base64 holds characters a query must escape.
+    let hash = hash.replace('+', "%2B").replace('=', "%3D");
+    Ok(format!("github:NixOS/nixpkgs/{revision}?narHash={hash}"))
+}
+
+/// The program `name` of one of the built tools.
+fn tool(directories: &[PathBuf], name: &str) -> Result<PathBuf> {
+    directories
+        .iter()
+        .map(|directory| directory.join(name))
+        .find(|file| file.is_file())
+        .ok_or_else(|| failed(format!("the pinned nixpkgs gave no {name}")))
+}
+
+/// Start `program` once with `arguments`, with no variable of this process: it must end with 0 within `limit`, and where
+/// all it is asked is `--version`, say the released version.
+fn probe(
+    program: &Path,
+    folder: &Path,
+    arguments: &[String],
+    version: &str,
+    limit: Duration,
+) -> Result<()> {
+    let asked = format!("the built program, started with {arguments:?},");
+    let said = tempfile::NamedTempFile::new_in(folder)?;
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .current_dir(folder)
+        .env_clear()
+        .stdin(Stdio::null())
+        // A file, not a pipe: nothing it leaves running can hold the build.
+        .stdout(said.reopen()?);
+    crate::release::flow::own_group(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| failed(format!("{asked} does not start: {error}")))?;
+    let end = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= end {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    crate::release::flow::kill_group(child.id());
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(refused(format!(
+            "{asked} did not end within {} seconds",
+            limit.as_secs()
+        )));
+    };
+    if !status.success() {
+        return Err(refused(format!("{asked} ended with {status}")));
+    }
+    if arguments == ["--version"] {
+        let said = String::from_utf8_lossy(&fs::read(said.path())?).into_owned();
+        if !said.contains(version) {
+            return Err(refused(format!(
+                "{asked} does not say the released version {version}: {:?}",
+                said.lines().next().unwrap_or_default()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn variable(name: &str) -> Result<String> {
     std::env::var(name)
         .ok()
@@ -265,12 +352,21 @@ pub fn build(repo: &Path, request: &Request) -> Result<()> {
     let found = output(
         Command::new("nix")
             .args(["build", "--no-link", "--print-out-paths"])
-            .args(TOOLS.map(|tool| format!("{NIXPKGS}#{tool}"))),
+            .args({
+                let source = nixpkgs(LOCK)?;
+                TOOLS.map(|tool| format!("{source}#{tool}"))
+            }),
     )?;
-    let mut path: Vec<PathBuf> = String::from_utf8_lossy(&found)
+    let tools: Vec<PathBuf> = String::from_utf8_lossy(&found)
         .lines()
         .map(|line| Path::new(line).join("bin"))
         .collect();
+    // Named to the build as well: cargo and rustup put `$CARGO_HOME/bin` in front of a PATH that does not list it, so a
+    // name alone could start whatever lies there.
+    let zigbuild = tool(&tools, "cargo-zigbuild")?;
+    let zig = tool(&tools, "zig")?;
+    let cmake = tool(&tools, "cmake")?;
+    let mut path = tools;
     path.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
@@ -280,6 +376,8 @@ pub fn build(repo: &Path, request: &Request) -> Result<()> {
     let target_dir = export.join("target");
     let settings: BTreeMap<&str, OsString> = [
         ("PATH", path),
+        ("CARGO_ZIGBUILD_ZIG_PATH", zig.into()),
+        ("CMAKE", cmake.into()),
         ("CARGO_TARGET_DIR", target_dir.clone().into()),
         ("CARGO_NET_GIT_FETCH_WITH_CLI", "true".into()),
         ("CARGO_INCREMENTAL", "0".into()),
@@ -301,8 +399,11 @@ pub fn build(repo: &Path, request: &Request) -> Result<()> {
             })
         })
         .collect();
-    let program = |name: &str| {
-        // Looked up on the PATH given here, not this process's.
+    fn named(name: &(impl AsRef<std::ffi::OsStr> + ?Sized)) -> &std::ffi::OsStr {
+        name.as_ref()
+    }
+    let program = |name: &std::ffi::OsStr| {
+        // A bare name is looked up on the PATH given here, not this process's.
         let mut command = Command::new(name);
         command.current_dir(&export).envs(&settings);
         for name in &foreign {
@@ -311,7 +412,7 @@ pub fn build(repo: &Path, request: &Request) -> Result<()> {
         command
     };
     let cargo = |words: &[&str]| {
-        let mut command = program("cargo");
+        let mut command = program(named("cargo"));
         command
             .args(words)
             .arg("--manifest-path")
@@ -329,7 +430,7 @@ pub fn build(repo: &Path, request: &Request) -> Result<()> {
         &version,
     )?;
     run(&mut cargo(&["fetch", "--locked", "--target", TARGET]))?;
-    let sysroot = output(program("rustc").args(["--print", "sysroot"]))?;
+    let sysroot = output(program(named("rustc")).args(["--print", "sysroot"]))?;
     let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot).trim());
     let cargo_home = std::env::var_os("CARGO_HOME")
         .filter(|value| !value.is_empty())
@@ -338,9 +439,12 @@ pub fn build(repo: &Path, request: &Request) -> Result<()> {
         .ok_or_else(|| refused("neither CARGO_HOME nor HOME is set"))?;
     let (rust, c) = flags(&export, &sysroot, &source_roots(&cargo_home))?;
     // The toolchain is part of what the checksum means: say which one made this file.
-    run(program("rustc").arg("-vV"))?;
-    let mut build = cargo(&["zigbuild", "--locked", "--release", "--target", TARGET]);
+    run(program(named("rustc")).arg("-vV"))?;
+    let mut build = program(named(&zigbuild));
     build
+        .args(["zigbuild", "--locked", "--release", "--target", TARGET])
+        .arg("--manifest-path")
+        .arg(export.join(&request.manifest))
         .args(["--package", &request.package, "--bin", &binary])
         .env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS", rust)
         .env("CFLAGS_x86_64_unknown_linux_musl", c);
@@ -362,7 +466,20 @@ pub fn build(repo: &Path, request: &Request) -> Result<()> {
     let mut needles = Needles::new(&export, |name| std::env::var_os(name));
     needles.also(&sysroot, "Rust toolchain");
     needles.also(&cargo_home, "CARGO_HOME");
-    require_no_build_paths(&[(request.artifact.clone(), released)].into(), &needles)
+    require_no_build_paths(
+        &[(request.artifact.clone(), released.clone())].into(),
+        &needles,
+    )?;
+    match &request.probe {
+        None => eprintln!("cidr release: built, never started (no [program.cargo] probe)"),
+        Some(arguments) => {
+            probe(&released, work.path(), arguments, &version, PROBE_LIMIT)?;
+            eprintln!(
+                "cidr release: the built program started with {arguments:?} and ended with 0"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -376,6 +493,7 @@ mod tests {
             package: package.into(),
             features: Vec::new(),
             artifact: "tool-linux".into(),
+            probe: None,
         }
     }
 
@@ -401,6 +519,60 @@ mod tests {
         assert!(of(&[], "p", "0.1.0").is_err());
         assert!(of(&["tool"], "p", "0.1.1").is_err());
         assert!(of(&["tool"], "q", "0.1.0").is_err());
+    }
+
+    #[test]
+    fn the_pin_is_read_from_the_lock() {
+        let source = nixpkgs(LOCK).unwrap();
+        let revision = source
+            .strip_prefix("github:NixOS/nixpkgs/")
+            .and_then(|rest| rest.split_once("?narHash=sha256-"))
+            .unwrap()
+            .0;
+        assert!(revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(nixpkgs("{}").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_needs_a_clean_end_and_the_version_when_that_is_the_question() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("tool");
+        // The probe clears PATH: the script names the sleeper by its path.
+        let sleep = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|directory| directory.join("sleep"))
+            .find(|file| file.is_file())
+            .unwrap();
+        fs::write(
+            &file,
+            "#!/bin/sh\n[ -z \"${HOME:-}\" ] || exit 9\ncase $1 in --version) echo tool 1.2.3 ;; ok) ;; hang) exec SLEEP 30 ;; *) exit 3 ;; esac\n"
+                .replace("SLEEP", &sleep.display().to_string()),
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        let ask = |words: &[&str], version: &str, seconds: u64| {
+            let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            // Another test of this process may hold the script open for writing while it forks.
+            loop {
+                match probe(
+                    &file,
+                    folder.path(),
+                    &words,
+                    version,
+                    Duration::from_secs(seconds),
+                ) {
+                    Err(error) if error.to_string().contains("Text file busy") => {}
+                    other => return other,
+                }
+            }
+        };
+        ask(&["--version"], "1.2.3", 20).unwrap();
+        ask(&["ok"], "1.2.3", 20).unwrap();
+        assert!(ask(&["--version"], "1.2.4", 20).is_err());
+        assert!(ask(&["no"], "1.2.3", 20).is_err());
+        let late = ask(&["hang"], "1.2.3", 1).unwrap_err();
+        assert!(late.to_string().contains("within 1 seconds"), "{late}");
     }
 
     #[test]

@@ -133,6 +133,10 @@ pub struct CargoBuild {
     /// Features beyond the default ones.
     #[serde(default)]
     pub features: Vec<String>,
+    /// The arguments the built program is started with once, without any variable of the job: it must end with 0, and
+    /// where they are `--version` alone, print the released version. Absent: it is never started.
+    #[serde(default)]
+    pub probe: Option<Vec<String>>,
 }
 
 /// The declaration of one `binary` program: executables for the declared platforms, released by the release flow

@@ -570,7 +570,7 @@ fn runtime_run_argv(argv: &[String]) -> Vec<String> {
 
 /// The command leads a process group of its own (Unix), so that what it starts can be stopped with it.
 #[cfg(unix)]
-fn own_group(command: &mut Command) {
+pub(crate) fn own_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
 }
@@ -580,7 +580,7 @@ fn own_group(_command: &mut Command) {}
 
 /// Stop every process of a process group.
 #[cfg(unix)]
-fn kill_group(group: u32) {
+pub(crate) fn kill_group(group: u32) {
     let _ = Command::new("kill")
         .args(["-KILL", "--"])
         .arg(format!("-{group}"))
@@ -591,7 +591,7 @@ fn kill_group(group: u32) {
 
 /// Stop a command and everything it started (Windows: the tree under its id, while the command still runs).
 #[cfg(not(unix))]
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     let _ = Command::new("taskkill")
         .args(["/T", "/F", "/PID"])
         .arg(pid.to_string())
@@ -1577,6 +1577,11 @@ fn build_argv(job: &Job) -> Result<Vec<String>> {
     ];
     for feature in cargo.features {
         argv.extend(["--feature".into(), feature]);
+    }
+    if let Some(probe) = cargo.probe {
+        let words = serde_json::to_string(&probe)
+            .map_err(|error| failed(format!("cannot write the probe: {error}")))?;
+        argv.push(format!("--probe={words}"));
     }
     Ok(argv)
 }

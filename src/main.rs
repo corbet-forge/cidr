@@ -85,6 +85,9 @@ enum ReleaseCommands {
         artifact: String,
         #[arg(long = "feature")]
         features: Vec<String>,
+        /// The probe's arguments as a JSON list.
+        #[arg(long)]
+        probe: Option<String>,
     },
     /// Preflight, then the draft with every file of a build (token). The only code that runs is cidr's own.
     Upload {
@@ -577,17 +580,25 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
             package,
             artifact,
             features,
-        } => cidr::release::musl::build(
-            std::path::Path::new("."),
-            &cidr::release::musl::Request {
-                manifest,
-                program,
-                package,
-                features,
-                artifact,
-            },
-        )
-        .map(|()| std::process::ExitCode::SUCCESS),
+            probe,
+        } => probe
+            .map(|words| serde_json::from_str(&words))
+            .transpose()
+            .map_err(|error| cidr::Error::Refused(format!("--probe is not a JSON list: {error}")))
+            .and_then(|probe| {
+                cidr::release::musl::build(
+                    std::path::Path::new("."),
+                    &cidr::release::musl::Request {
+                        manifest,
+                        program,
+                        package,
+                        features,
+                        artifact,
+                        probe,
+                    },
+                )
+            })
+            .map(|()| std::process::ExitCode::SUCCESS),
         C::Leg { step } => match step {
             LegSteps::Run { os, which, work } => {
                 flow::leg_run(&which.repo, which.program.as_deref(), &os, &work)

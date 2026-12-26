@@ -406,13 +406,15 @@ build = "cargo-musl"
 [program.cargo]          # optional, only with a built-in
 package = "prog"         # default: the program's name
 features = ["x"]         # default: none beyond the default features
+probe = ["--version"]    # default: the built program is never started
 ```
 
 One static Linux x86_64 program from the Cargo manifest `version` names, the same bytes from the same commit. It takes
 `platforms` (or `supported`) of `linux-x86_64` alone and one own file in `artifacts`. It runs like a declared command
 (in the repository's `[runtime]` when it declares one) and
 
-- builds an export of the commit, with zig, cargo-zigbuild and cmake from a pinned nixpkgs;
+- builds an export of the commit, with zig, cargo-zigbuild and cmake from the nixpkgs pinned in
+  `src/release/musl-tools/flake.lock` (a new pin changes the bytes), started by their own paths;
 - fetches the locked sources first, then builds `--locked --release` for `x86_64-unknown-linux-musl`;
 - allows no compiler wrapper, no incremental build, no `RUSTFLAGS` or `CARGO_PROFILE_RELEASE_*` of the job;
 - maps the export, the toolchain and the cargo home to neutral prefixes, in Rust and in C, and strips symbols;
@@ -420,7 +422,9 @@ One static Linux x86_64 program from the Cargo manifest `version` names, the sam
 - refuses a package whose version is not the released one, and a `CHANGELOG.md` (beside the manifest, else at the root)
   without a heading `## <version>`; a repository without the file is not asked for one.
 
-The binary is the package's only one, else the one named as the program.
+The binary is the package's only one, else the one named as the program. With `probe` the built file is started once with
+those arguments, with no variable of the job and for at most 20 seconds: it must end with 0, and when the only argument is
+`--version` its output must hold the released version. Without it the log says `built, never started`.
 
 ### Where the token lives
 
