@@ -644,15 +644,7 @@ impl Config {
             let tiers = tiers.ok_or_else(|| {
                 refused("a program that declares `supported` needs the release-platforms catalog")
             })?;
-            let chosen = tiers.select(version.class(), &self.declared_platforms());
-            if chosen.is_empty() {
-                return Err(refused(format!(
-                    "a {} release of {} builds no platform of the catalog's tiers",
-                    version.class(),
-                    self.name
-                )));
-            }
-            chosen
+            tiers.select(version.class(), &self.declared_platforms())
         } else if version.full_set() {
             self.platforms.clone()
         } else {
@@ -783,6 +775,35 @@ mod tests {
             .plan(version::Version::parse("0.3.0").unwrap(), None)
             .is_err());
         validate(&c).unwrap();
+    }
+
+    #[test]
+    fn a_tiered_program_without_a_platform_of_the_level_releases_its_highest_tier() {
+        let tiers = tiers::Tiers::parse(
+            "schema = 1\n[tier.vip]\nreleases = [\"patch\", \"minor\", \"major\"]\nplatforms = [\"linux-x64\"]\n[tier.major]\nreleases = [\"major\"]\nplatforms = [\"macos-arm64\"]\n[tier.minor]\nreleases = [\"major\"]\n",
+        )
+        .unwrap();
+        let plan = |config: &Config, version: &str| {
+            config
+                .plan(version::Version::parse(version).unwrap(), Some(&tiers))
+                .unwrap()
+        };
+        let freebsd = config("supported = [\"freebsd-aarch64\"]\n");
+        for version in ["0.2.1", "0.3.0", "1.0.0"] {
+            let plan = plan(&freebsd, version);
+            assert_eq!(plan.platforms, vec!["freebsd-aarch64"], "{version}");
+            assert!(plan.legs.is_empty(), "{version}");
+        }
+        // The leg follows the selection: macOS stands higher than the unlisted platform, so it alone is built.
+        let both = config(
+            "supported = [\"freebsd-aarch64\", \"macos-arm64\"]\nlegs = { macos = [\"m\"] }\n",
+        );
+        for version in ["0.2.1", "0.3.0"] {
+            let plan = plan(&both, version);
+            assert_eq!(plan.platforms, vec!["macos-arm64"], "{version}");
+            assert_eq!(plan.legs, vec!["macos"], "{version}");
+        }
+        assert_eq!(plan(&both, "1.0.0").platforms.len(), 2);
     }
 
     #[test]

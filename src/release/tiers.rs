@@ -3,7 +3,8 @@
 //! The catalog names tiers (`vip`, `major`, `minor`). A tier lists the release levels it is built for and the platforms
 //! it holds. A platform's tier is the HIGHEST tier that lists it; a platform no tier lists belongs to the lowest tier
 //! (`minor`). A release of a level builds every platform of the product whose tier is built for that level:
-//! a patch builds `vip`, a minor `vip` and `major`, a major every supported platform.
+//! a patch builds `vip`, a minor `vip` and `major`, a major every supported platform. A product that has no platform in
+//! any of those builds its platforms of the highest tier it has.
 //!
 //! Where the catalog comes from: a release job reads the `release_platforms` member of the release channel
 //! (`channel.json`, the file the runner names in `CIDR_CHANNEL_FILE` or `CCID_CHANNEL_FILE`, else the shim's last fetched
@@ -163,22 +164,34 @@ impl Tiers {
         Tiers::from_channel(&bytes)
     }
 
-    /// The platforms of `supported` (cidr vocabulary) that a release of `class` builds, in `supported`'s order.
+    /// The platforms of `supported` (cidr vocabulary) that a release of `class` builds, in `supported`'s order. A
+    /// product with no platform in a tier built for `class` builds those of its platforms that stand in the highest
+    /// tier it has, so a release of any level holds a file; empty only when `supported` is.
     pub fn select(&self, class: Class, supported: &[String]) -> Vec<String> {
-        let lowest = self.tiers.first();
-        supported
-            .iter()
-            .filter(|platform| {
-                let tier = self
-                    .tiers
-                    .iter()
-                    .rev()
-                    .find(|(_, _, held)| held.contains(platform))
-                    .or(lowest);
-                tier.is_some_and(|(_, levels, _)| levels.contains(&class))
-            })
-            .cloned()
-            .collect()
+        // The rank of a platform's tier, the lowest (0) for one no tier lists.
+        let rank = |platform: &String| {
+            self.tiers
+                .iter()
+                .rposition(|(_, _, held)| held.contains(platform))
+                .unwrap_or(0)
+        };
+        let keep = |wanted: &dyn Fn(usize) -> bool| -> Vec<String> {
+            supported
+                .iter()
+                .filter(|platform| wanted(rank(platform)))
+                .cloned()
+                .collect()
+        };
+        let chosen = keep(&|rank| {
+            self.tiers
+                .get(rank)
+                .is_some_and(|(_, levels, _)| levels.contains(&class))
+        });
+        if !chosen.is_empty() {
+            return chosen;
+        }
+        let highest = supported.iter().map(&rank).max();
+        keep(&|rank| Some(rank) == highest)
     }
 }
 
@@ -242,15 +255,41 @@ mod tests {
     fn a_platform_keeps_its_highest_tier_and_an_unlisted_one_is_minor() {
         let tiers = Tiers::parse(CATALOG).unwrap();
         // linux-x64 is in vip and major: vip wins, so a patch builds it. linux-arm64 is unlisted: minor, major only.
-        assert!(tiers
-            .select(Class::Minor, &["linux-arm64".to_owned()])
-            .is_empty());
+        let with_linux = ["linux-x86_64".to_owned(), "linux-arm64".to_owned()];
+        assert_eq!(tiers.select(Class::Minor, &with_linux), ["linux-x86_64"]);
         assert_eq!(
             tiers
                 .select(Class::Major, &["linux-arm64".to_owned()])
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_product_without_a_platform_of_the_level_builds_its_highest_tier() {
+        let tiers = Tiers::parse(CATALOG).unwrap();
+        let select = |class, supported: &[&str]| {
+            let supported: Vec<String> = supported.iter().map(|p| (*p).to_owned()).collect();
+            tiers.select(class, &supported)
+        };
+        // Unlisted, so of the lowest tier, at every level.
+        for class in [Class::Patch, Class::Minor, Class::Major] {
+            assert_eq!(select(class, &["freebsd-aarch64"]), ["freebsd-aarch64"]);
+        }
+        // One platform of `major` and one unlisted: a patch builds the first alone, as a minor does.
+        let two = ["freebsd-aarch64", "windows-x86_64"];
+        assert_eq!(select(Class::Patch, &two), ["windows-x86_64"]);
+        assert_eq!(select(Class::Minor, &two), ["windows-x86_64"]);
+        assert_eq!(select(Class::Major, &two), two);
+        // A product with a `vip` platform is as before.
+        let with_linux = ["linux-x86_64", "windows-x86_64", "freebsd-aarch64"];
+        assert_eq!(select(Class::Patch, &with_linux), ["linux-x86_64"]);
+        assert_eq!(
+            select(Class::Minor, &with_linux),
+            ["linux-x86_64", "windows-x86_64"]
+        );
+        assert_eq!(select(Class::Major, &with_linux), with_linux);
+        assert!(select(Class::Patch, &[]).is_empty());
     }
 
     #[test]
