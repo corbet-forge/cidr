@@ -8,7 +8,7 @@
 //! * Optionally the owner's journal repository (`releases/journal.jsonl`): one line per upload, appended through the forge's
 //!   contents interface by the blob that was read.
 use crate::{Error, Result};
-use cidf::{Api, NewFile, PackageFile, RepoId};
+use cidf::{Api, Change, Identity, NewCommit, NewFile, PackageFile, RepoId};
 use serde::Serialize;
 use std::io::Write;
 use std::path::PathBuf;
@@ -108,26 +108,56 @@ impl ForgeJournal {
 
     fn append_brain(&self, brain: &Brain, line: &str) -> Result<()> {
         for attempt in 1..=5 {
-            let held = self.api.file(&brain.repo, &brain.path, "main")?;
+            // The head is read first and the commit lands only on it: a line another run appends in between is
+            // never written over.
+            let head = self.api.branch_head(&brain.repo, "main")?;
+            let rev = head.as_deref().unwrap_or("main");
+            let held = self.api.file(&brain.repo, &brain.path, rev)?;
             let mut text = held.unwrap_or_default();
             text.extend_from_slice(line.as_bytes());
             text.push(b'\n');
-            let written = self.api.write_file(
-                &brain.repo,
-                &NewFile {
-                    path: brain.path.clone(),
-                    content: text,
-                    message: "releases: one upload".to_owned(),
-                    branch: Some("main".to_owned()),
-                    author: brain.author.clone(),
-                },
-            );
+            let message = "releases: one upload".to_owned();
+            let written = match head {
+                Some(head) => {
+                    let identity = brain
+                        .author
+                        .clone()
+                        .map(|(name, email)| Identity { name, email });
+                    let commit = NewCommit {
+                        branch: "main".to_owned(),
+                        base_if_absent: None,
+                        message,
+                        author: identity.clone(),
+                        committer: identity,
+                        expected_head: Some(head),
+                        changes: vec![Change::Write {
+                            path: brain.path.clone(),
+                            content: text,
+                            expected: None,
+                        }],
+                    };
+                    self.api.commit_files(&brain.repo, &commit).map(|_| ())
+                }
+                // No branch yet: the first file makes it.
+                None => {
+                    let file = NewFile {
+                        path: brain.path.clone(),
+                        content: text,
+                        message,
+                        branch: Some("main".to_owned()),
+                        author: brain.author.clone(),
+                    };
+                    self.api.write_file(&brain.repo, &file).map(|_| ())
+                }
+            };
             match written {
-                Ok(_) => return Ok(()),
-                // A concurrent change: read again.
-                Err(cidf::Error::Status {
-                    status: 409 | 422, ..
-                }) if attempt < 5 => continue,
+                Ok(()) => return Ok(()),
+                Err(
+                    cidf::Error::Conflict(_)
+                    | cidf::Error::Status {
+                        status: 409 | 422, ..
+                    },
+                ) if attempt < 5 => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -205,6 +235,75 @@ impl Sink for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cidf::http::{Http, Request, Response};
+    use cidf::testing::FakeForgejo;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // Another run appends right after the journal is read for the first time. The fake has no `raw` route and reads
+    // a branch by its name only, so both are answered here.
+    struct Racing {
+        fake: Arc<FakeForgejo>,
+        done: AtomicBool,
+    }
+
+    impl Http for Racing {
+        fn send(&self, request: &Request) -> cidf::Result<Response> {
+            let mut request = request.clone();
+            for head in ["1", "2"] {
+                let by_head = format!("ref={}", head.repeat(40));
+                request.url = request.url.replace(&by_head, "ref=main");
+            }
+            if !request.url.contains("/raw/log") {
+                return self.fake.send(&request);
+            }
+            let body = self
+                .fake
+                .stored_branch_file("o/brain", "main", "log")
+                .unwrap();
+            if !self.done.swap(true, Ordering::SeqCst) {
+                self.fake
+                    .edit_branch_file("o/brain", "main", "log", b"old\ntheirs\n")
+                    .branch("o/brain", "main", &"2".repeat(40), "2026-01-02T03:04:05Z");
+            }
+            Ok(Response {
+                status: 200,
+                headers: Vec::new(),
+                body,
+                url: request.url,
+            })
+        }
+    }
+
+    #[test]
+    fn a_line_appended_by_another_run_is_kept() {
+        let fake = Arc::new(FakeForgejo::new());
+        fake.repo(serde_json::json!({"full_name": "o/brain", "default_branch": "main"}));
+        fake.branch("o/brain", "main", &"1".repeat(40), "2026-01-02T03:04:05Z");
+        fake.branch_file("o/brain", "main", "log", b"old\n");
+        let http = Arc::new(Racing {
+            fake: fake.clone(),
+            done: AtomicBool::new(false),
+        });
+        let api = || {
+            cidf::connect(
+                cidf::Forge::new(cidf::Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+                http.clone(),
+                Some(cidf::Token::new("t0k")),
+            )
+        };
+        let brain = Brain {
+            repo: cidf::RepoId::parse("o/brain").unwrap(),
+            path: "log".to_owned(),
+            author: None,
+        };
+        let journal = ForgeJournal::new(api(), "o", "tool", "v1", None, None);
+        journal.append_brain(&brain, "ours").unwrap();
+        assert_eq!(
+            fake.stored_branch_file("o/brain", "main", "log").unwrap(),
+            b"old\ntheirs\nours\n"
+        );
+    }
 
     #[test]
     fn a_destination_is_a_plain_file_stem() {

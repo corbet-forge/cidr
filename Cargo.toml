@@ -37,6 +37,7 @@ lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "x
 ruzstd = "0.9"
 
 [dev-dependencies]
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main", features = ["testing"] }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 tempfile = "3"
 
