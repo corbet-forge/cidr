@@ -306,7 +306,7 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
         let crate_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
         let bytes = &rest[4..4 + crate_len];
         use sha2::{Digest, Sha256};
-        let sum = format!("{:x}", Sha256::digest(bytes));
+        let sum = hex::encode(Sha256::digest(bytes));
         s.crates.insert(
             (
                 meta["name"].as_str().unwrap().to_owned(),
@@ -376,7 +376,7 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
                                     .unwrap_or_default();
                                 if !path.is_empty() && !path.ends_with('/') {
                                     use sha2::{Digest, Sha256};
-                                    files.insert(path, format!("{:x}", Sha256::digest(&contents)));
+                                    files.insert(path, hex::encode(Sha256::digest(&contents)));
                                 }
                             }
                         }

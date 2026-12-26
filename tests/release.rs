@@ -20,7 +20,7 @@ struct Repo {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// A repository whose version file says `version` and whose declaration is `programs` (TOML of the programs).

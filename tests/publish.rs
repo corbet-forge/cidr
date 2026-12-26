@@ -15,7 +15,7 @@ const TAG: &str = "v1.2.0";
 const TAG_OBJECT: &str = "9999999999999999999999999999999999999999";
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// A `.crate` of the crate `thing` at 1.2.0.

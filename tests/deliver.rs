@@ -10,7 +10,7 @@ use support::{Fake, SHA, WRITE};
 const TAG: &str = "delivery-ui-0123456789abcdef0123456789abcdef01234567";
 
 fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// A built release in `dir`: the three files `cidr worker build` writes.
