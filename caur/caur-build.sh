@@ -18,8 +18,8 @@
 #      published tree, so a client never sees a database naming a file that is not there yet.
 #
 # Anything that fails is named and skipped; the run exits non-zero at the end so the caller shows up red and the next run retries the
-# same packages. Idle priority is the caller's job, not this script's. Every network operation is bounded: a host clone/fetch by
-# FETCH_TIMEOUT, one package's whole fetch + dependency install + build by PACKAGE_TIMEOUT, and the caller's own timeout. A dead source can therefore cost one package its slot, never the whole run.
+# same packages. Idle priority is the caller's job, not this script's. The host's clones and fetches are bounded by
+# FETCH_TIMEOUT, and the chroot's creation and the repository's rebuild by their own. A package's fetch, dependency install and build have no time limit: a build may take as long as it takes.
 #
 # Configuration is by environment (see README.md). The signing key is taken from CAUR_KEY_FILE if set, otherwise decrypted from the sops file named by CAUR_SOPS_FILE, into a tmpfs GNUPGHOME for the duration of the run; it is shredded on exit and never enters the chroot.
 set -euo pipefail
@@ -51,9 +51,8 @@ AUR_RPC=https://aur.archlinux.org/rpc/v5/info
 CHROOT_MIRROR=${CAUR_MIRROR:-https://geo.mirror.pkgbuild.com/\$repo/os/\$arch}
 # nspawn starts the chroot's /bin/bash without the image's profile; the Arch tools live in the usual absolute paths
 CHROOT_PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin
-# Every network path is bounded, generously enough for the largest legitimate package and short enough that a dead source is reported by the same run.
+# Bounds of what waits for the network, short enough that a dead source is reported by the same run.
 FETCH_TIMEOUT=${CAUR_FETCH_TIMEOUT:-600}       # one AUR clone/fetch, seconds
-PACKAGE_TIMEOUT=${CAUR_PACKAGE_TIMEOUT:-7200} # one package: source fetch + build deps + makepkg, seconds
 SETUP_TIMEOUT=${CAUR_SETUP_TIMEOUT:-1800}     # chroot creation and base install, seconds
 REPO_TIMEOUT=${CAUR_REPO_TIMEOUT:-600}        # repo-add over the published tree, seconds
 # A recipe may name a former location of a repository, or assume a warm user cache the clean chroot does not have (offline build). Each line here is a literal replacement applied to one package's
@@ -596,8 +595,7 @@ for p in "${need[@]}"; do
 
   rc=0
   # shellcheck disable=SC2016 # the body runs INSIDE the chroot; its $1, ${deps[@]} must not expand here
-  timeout --signal=TERM --kill-after=60 "$PACKAGE_TIMEOUT" \
-    systemd-nspawn -q -D "$ROOT" --setenv=PATH="$CHROOT_PATH" --setenv=GIT_TERMINAL_PROMPT=0 --bind="$pkg_srcdest:/srcdest" --bind-ro="$X86:/repo" \
+  systemd-nspawn -q -D "$ROOT" --setenv=PATH="$CHROOT_PATH" --setenv=GIT_TERMINAL_PROMPT=0 --bind="$pkg_srcdest:/srcdest" --bind-ro="$X86:/repo" \
       --setenv=PKGDEST=/out --setenv=SRCDEST=/srcdest /bin/bash -euc '
         cd "/build/$1"
         # build dependencies declared by the PKGBUILD, installed as root before makepkg runs unprivileged. .SRCINFO indents
@@ -612,10 +610,7 @@ for p in "${need[@]}"; do
           makepkg --noconfirm --cleanbuild --clean
       ' _ "$p" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    case "$rc" in
-      124|137) log "FAILED: $p — fetch + build exceeded ${PACKAGE_TIMEOUT}s and was killed" ;;
-      *) log "FAILED: $p — makepkg refused or the build broke (exit $rc; see the journal above)" ;;
-    esac
+    log "FAILED: $p — makepkg refused or the build broke (exit $rc; see the journal above)"
     built_failures+=("$p")
     reset_deps
     continue
