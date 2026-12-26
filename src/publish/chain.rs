@@ -11,7 +11,7 @@
 //! With `$RC_CIDR` set, that program is spawned with those arguments and its exit code is propagated. Without it, the same
 //! commands run in-process (`fetch::run`, `build::run`, `publish::run`), including publish's deferred code 75.
 //!
-//! The environment is the unit's declaration (`hosts/srv/release-chain.nix` in the infrastructure tree):
+//! The environment is what the unit that runs a step declares:
 //! `RC_REQUESTS`, `RC_PERMIT`, `RC_FORGE`, `RC_SIGNER`, `RC_SIGNATURE` always; `RC_SOURCE` and `RC_SOURCE_OWNER` for the
 //! fetch and build units; `RC_SPOOL` and `RC_SPOOL_OWNER` for the build and publish units; `RC_GROUP` and `RC_SEAL_UID`
 //! (default 0) for the root steps; `RC_STATE` for the publish unit; the journal variables when `RC_JOURNAL_REPO` is set;
