@@ -173,7 +173,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cfrgf"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#22605d8c69dcb8126a62bc61c1461f8b1af18a7d"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#dbe17ce5177304ecc0cdfb8d9810ddda57fd86b6"
 dependencies = [
  "cfrgl",
  "cidf",
@@ -210,7 +210,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#22605d8c69dcb8126a62bc61c1461f8b1af18a7d"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#dbe17ce5177304ecc0cdfb8d9810ddda57fd86b6"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -352,7 +352,7 @@ dependencies = [
 [[package]]
 name = "cqlt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#ce3c91946b0dc2e0d1273d0f287dbbdedbac8483"
+source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#7d4879910941363b5ebf08a02553eb1664d4a41a"
 dependencies = [
  "serde",
  "serde_json",
@@ -845,9 +845,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.108"
+version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1963008aae6e8f70ab88410a96388f7c8b11b0e49e6bc8f346fbb2fb4f25985c"
+checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
 dependencies = [
  "unicode-ident",
 ]
