@@ -32,7 +32,7 @@ cidk = { git = "https://git.corbet.ch/corbet-forge/cidk", branch = "main", defau
 pinfile = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
 walkdir = "3"
 sha1 = "0.11"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 ruzstd = "0.9"
 
