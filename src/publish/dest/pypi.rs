@@ -58,7 +58,7 @@ pub fn core_of(file: &str, bytes: &[u8]) -> Result<Core> {
             let mut entry = archive
                 .by_index(index)
                 .map_err(|e| Error::Refused(format!("{file}: {e}")))?;
-            let name = entry.name().to_owned();
+            let name = String::from_utf8_lossy(entry.name_raw()).into_owned();
             if name.ends_with(".dist-info/METADATA") && name.matches('/').count() == 1 {
                 let mut text = String::new();
                 entry.read_to_string(&mut text)?;

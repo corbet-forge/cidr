@@ -279,7 +279,7 @@ fn look(name: &str, reader: &mut dyn Read, needles: &Needles, depth: usize) -> R
             let mut entry = archive
                 .by_index(index)
                 .map_err(|error| unreadable(name, error))?;
-            let member = format!("{name}: {}", entry.name());
+            let member = format!("{name}: {}", String::from_utf8_lossy(entry.name_raw()));
             look(&member, &mut entry, needles, depth + 1)?;
         }
         return Ok(());
