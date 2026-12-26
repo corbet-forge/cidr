@@ -327,4 +327,27 @@ grep -q 'vcs_fingerprint' "$script" || fail "invariant: vcs_fingerprint missing"
 grep -q 'vcs-rev' "$script" || fail "invariant: vcs-rev missing"
 grep -qF -- '--setenv=REPO_NAME="$REPO_NAME"' "$script" || fail "invariant: REPO_NAME not passed into nspawn"
 
+# ── a source download that stands still is ended, one that moves is not limited ──────────────────────────────────────────────────────
+printf '%s\n' "DLAGENTS=('file::/usr/bin/curl -qgC - -o %o %u'" \
+  "          'ftp::/usr/bin/curl -qgfC - --ftp-pasv --retry 3 -o %o %u'" \
+  "          'http::/usr/bin/curl -qgb \"\" -fLC - --retry 3 -o %o %u'" \
+  "          'https::/usr/bin/curl -qgb \"\" -fLC - --retry 3 -o %o %u'" \
+  "          'rsync::/usr/bin/rsync --no-motd -z %u %o'" \
+  "          'scp::/usr/bin/scp -C %u %o')" > "$t/makepkg.conf"
+stall=$(sed -n '/^ *# STALL-BEGIN/,/^ *# STALL-END/p' "$script")
+[ -n "$stall" ] || fail "the markers of the stall limit were not found in $script"
+CAUR_MAKEPKG_CONF=$t/makepkg.conf bash -euc "$stall"
+# shellcheck disable=SC1091 # the fixture just written
+mapfile -t agents < <(. "$t/makepkg.conf" && printf '%s\n' "${DLAGENTS[@]}")
+[ "${#agents[@]}" -eq 6 ] || fail "stall limit: the download agents are no longer six: ${agents[*]}"
+for agent in "${agents[@]}"; do
+  case $agent in
+    *bin/curl*) [[ $agent == *" --speed-limit 1 --speed-time 900 %u" && $agent == *"bin/curl -q"* ]] || fail "stall limit: $agent" ;;
+    rsync::*) [[ $agent == *"bin/rsync --timeout=900 "* ]] || fail "stall limit: $agent" ;;
+  esac
+done
+printf 'DLAGENTS=()\n' > "$t/makepkg.conf"
+if CAUR_MAKEPKG_CONF=$t/makepkg.conf bash -euc "$stall" 2>/dev/null; then fail "stall limit: a makepkg.conf without the agents passed"; fi
+grep -qF 'lowSpeedLimit = 1\n\tlowSpeedTime = 900' "$script" || fail "invariant: the chroot's git stall limit is missing"
+
 echo "caur-build repository-move, version, override and invariant tests passed"

@@ -14,7 +14,7 @@ Existing Arch-host repository builders such as `aurutils` require an Arch Linux 
 4. Sign the package files on the host; the signing key never enters the build root.
 5. Rebuild the repository database fresh in a stage directory (`repo-add --include-sigs`), sign the two canonical archives by exact name (`$REPO_NAME.db.tar.zst`, `$REPO_NAME.files.tar.zst` — never a glob, because `repo-add` leaves `.old` backups), and move packages first and the database last, so a client never sees a database naming a file that is not there yet.
 
-Anything that fails is named and skipped; the run exits non-zero at the end so the caller shows up red and the next run retries the same packages. Clones and fetches, the chroot's creation and the repository's rebuild are bounded (`CAUR_FETCH_TIMEOUT`, `CAUR_SETUP_TIMEOUT`, `CAUR_REPO_TIMEOUT`); a package's build is not.
+Anything that fails is named and skipped; the run exits non-zero at the end so the caller shows up red and the next run retries the same packages. Clones and fetches, the chroot's creation and the repository's rebuild are bounded (`CAUR_FETCH_TIMEOUT`, `CAUR_SETUP_TIMEOUT`, `CAUR_REPO_TIMEOUT`); a package's fetch, dependency install and build are not: a source download (curl, ftp, rsync, git) ends only when it moves no byte for 15 minutes.
 
 ### Signing and failure model
 

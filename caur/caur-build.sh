@@ -512,10 +512,19 @@ timeout "$SETUP_TIMEOUT" systemd-nspawn -q -D "$ROOT" --setenv=PATH="$CHROOT_PAT
   # no -debug packages: clients install the binary, not a debug tree. Arch enables
   # `debug` in makepkg.conf by default, which would double the repository with debug splits nobody consumes.
   sed -i "/^OPTIONS=/s/ debug/ !debug/" /etc/makepkg.conf
-  # every git in the chroot, including makepkg sources: no credential prompt, and abort a transfer that stalls below the floor.
+  # A source download has no limit on its whole time; what ends it is that it moves no byte for 15 minutes (below one byte
+  # per second for 900s). makepkg reads these download agents from makepkg.conf; its git follows the gitconfig below.
+  # STALL-BEGIN
+  conf=${CAUR_MAKEPKG_CONF:-/etc/makepkg.conf}
+  sed -i -e "/::\/usr\/bin\/curl /s| %u| --speed-limit 1 --speed-time 900 %u|" -e "s|::/usr/bin/rsync |::/usr/bin/rsync --timeout=900 |" "$conf"
+  for agent in http https ftp; do
+    grep -q "$agent::.*--speed-time 900" "$conf" || { echo "makepkg.conf: the $agent download agent did not take the stall limit" >&2; exit 1; }
+  done
+  # STALL-END
+  # every git in the chroot, including makepkg sources: no credential prompt, and the same end for a transfer that stands still.
   # makepkg runs git with GIT_CONFIG_SYSTEM=/etc/makepkg.d/gitconfig, so the settings must be there too (plain /etc/gitconfig
   # would only cover a hand-run git).
-  printf "[http]\n\tlowSpeedLimit = 1000\n\tlowSpeedTime = 60\n[credential]\n\thelper =\n" >/etc/gitconfig
+  printf "[http]\n\tlowSpeedLimit = 1\n\tlowSpeedTime = 900\n[credential]\n\thelper =\n" >/etc/gitconfig
   install -d -m 0755 /etc/makepkg.d
   cp /etc/gitconfig /etc/makepkg.d/gitconfig
   id builder >/dev/null 2>&1 || useradd -m -u 1000 -s /bin/bash builder
