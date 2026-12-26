@@ -71,6 +71,20 @@ impl Needles {
         Needles(needles)
     }
 
+    /// Another path no released file may hold.
+    pub(crate) fn also(&mut self, path: &Path, kind: &'static str) {
+        let bytes = path
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_owned()
+            .into_bytes();
+        if bytes.len() > 1 && path.is_absolute() && !self.0.iter().any(|(have, _)| *have == bytes) {
+            self.0.push((bytes, kind));
+            self.0
+                .sort_by_key(|(bytes, _)| std::cmp::Reverse(bytes.len()));
+        }
+    }
+
     /// The first path in `reader`. A match counts only where the name ends: `/home/a` is not in `/home/abc`.
     fn find(&self, reader: &mut dyn Read) -> io::Result<Option<&'static str>> {
         let longest = self.0.first().map_or(0, |(bytes, _)| bytes.len());

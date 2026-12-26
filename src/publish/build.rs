@@ -396,7 +396,7 @@ pub fn run(options: &Options, http: Arc<dyn Http>) -> Result<Built> {
                 record.tag, record.assets, wanted
             )));
         }
-        check_toolchain(&record.toolchain, &source, &config.build, &runtime)?;
+        check_toolchain(&record.toolchain, &source, config.build.command(), &runtime)?;
     }
 
     // The program's own build, on exactly this commit, in a scratch directory, with the allowlisted environment and no credential.

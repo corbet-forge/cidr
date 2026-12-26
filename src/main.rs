@@ -72,6 +72,20 @@ enum ReleaseCommands {
         #[arg(long)]
         out: PathBuf,
     },
+    /// The built-in `build = "cargo-musl"`, run by `build` as a declared command is.
+    #[command(name = "builtin-cargo-musl", hide = true)]
+    BuiltinCargoMusl {
+        #[arg(long)]
+        manifest: String,
+        #[arg(long)]
+        program: String,
+        #[arg(long)]
+        package: String,
+        #[arg(long)]
+        artifact: String,
+        #[arg(long = "feature")]
+        features: Vec<String>,
+    },
     /// Preflight, then the draft with every file of a build (token). The only code that runs is cidr's own.
     Upload {
         #[command(flatten)]
@@ -557,6 +571,23 @@ fn run_release(command: ReleaseCommands) -> cidr::Result<std::process::ExitCode>
         }
         C::Sums { dir } => flow::sums(&dir),
         C::Build { which, out } => flow::build(&which.repo, which.program.as_deref(), &out),
+        C::BuiltinCargoMusl {
+            manifest,
+            program,
+            package,
+            artifact,
+            features,
+        } => cidr::release::musl::build(
+            std::path::Path::new("."),
+            &cidr::release::musl::Request {
+                manifest,
+                program,
+                package,
+                features,
+                artifact,
+            },
+        )
+        .map(|()| std::process::ExitCode::SUCCESS),
         C::Leg { step } => match step {
             LegSteps::Run { os, which, work } => {
                 flow::leg_run(&which.repo, which.program.as_deref(), &os, &work)

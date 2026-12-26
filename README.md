@@ -359,7 +359,7 @@ notes = true                       # the release notes end with "Security and de
 | `version` | yes | The file the version is read from (a literal version; workspace inheritance is followed; dynamic versions are refused). |
 | `platforms` or `supported` | one of them | `platforms` lists every platform of a full release (`linux-x86_64` required): a patch builds `linux-x86_64` alone, a minor or major every platform. A platform is `<linux|freebsd|windows|macos>-<arch>`; `linux` and `freebsd` have no leg, so the `build` step makes their files (FreeBSD: cross-built). `supported` lists catalog ids (`linux-x64`, `macos-arm64`) and the release-platforms catalog decides which a release builds: a patch builds tier `vip`, a minor `vip` and `major`, a major everything. A program with no platform in a tier of the level builds its platforms of the highest tier it has (FreeBSD alone: at every level). |
 | `artifacts` | yes | The files a user installs on each declared platform: platform to one name, or to a list of entries. An own entry is a name with `{version}` for the version and no other placeholder (a forgotten `{version}` is refused); an `{ upstream = "<name>" }` entry pins an upstream bundle under its plain name, with no placeholder at all, and one that also names `pin = "<file>"` takes each `{key}` of its name from that pin file when the table is read (see "An upstream bundle from its pin file" below), so the pin file is the one place the bundle's version lives. A platform with no entry (or an empty list) is refused when the program is read, and a name may appear only once in the whole program; a release whose plan holds a platform without all of its entries is refused at `stage` and `promote`. |
-| `build` | yes | The build command (argv). |
+| `build` | yes | The build command (argv), or the built-in `"cargo-musl"` (below). |
 | `legs` | per `windows` and `macos` OS of `platforms` | The command each platform leg runs on its label (`windows`, `macos`). The `windows` leg also sees the job's `VM_WIN_SHARE`, for `vm-win`; no other step and no other `VM_WIN_` name. |
 | `inputs` | no | Every path that goes into the release: globs (`*`, `?`, `**`); a directory's name covers what is below it. See "A moved `main`". |
 | `seal`, `manifests` | together | The seal runs on the downloaded draft at promotion and may only replace the declared manifests. |
@@ -398,6 +398,29 @@ and a pin file line that is not `key=value`, or a key written twice. An `{ upstr
 `pin` and without placeholders keeps working unchanged. The resolved name is checked like any other asset name (a
 plain name cidr does not keep for itself, and no two entries name the same file), so a pin value that would make
 the bundle's name unplain is refused when the table is read.
+
+### The built-in build: `build = "cargo-musl"`
+
+```toml
+build = "cargo-musl"
+[program.cargo]          # optional, only with a built-in
+package = "prog"         # default: the program's name
+features = ["x"]         # default: none beyond the default features
+```
+
+One static Linux x86_64 program from the Cargo manifest `version` names, the same bytes from the same commit. It takes
+`platforms` (or `supported`) of `linux-x86_64` alone and one own file in `artifacts`. It runs like a declared command
+(in the repository's `[runtime]` when it declares one) and
+
+- builds an export of the commit, with zig, cargo-zigbuild and cmake from a pinned nixpkgs;
+- fetches the locked sources first, then builds `--locked --release` for `x86_64-unknown-linux-musl`;
+- allows no compiler wrapper, no incremental build, no `RUSTFLAGS` or `CARGO_PROFILE_RELEASE_*` of the job;
+- maps the export, the toolchain and the cargo home to neutral prefixes, in Rust and in C, and strips symbols;
+- refuses a program that is not static, or that holds a path of the machine;
+- refuses a package whose version is not the released one, and a `CHANGELOG.md` (beside the manifest, else at the root)
+  without a heading `## <version>`; a repository without the file is not asked for one.
+
+The binary is the package's only one, else the one named as the program.
 
 ### Where the token lives
 

@@ -72,6 +72,69 @@ fn default_wrangler() -> Vec<String> {
     vec!["bunx".to_owned(), "wrangler".to_owned()]
 }
 
+/// How a binary program's release files are made: its own command, or a built-in named by a string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Build {
+    Command(Vec<String>),
+    /// `build = "cargo-musl"`: see [`crate::release::musl`].
+    CargoMusl,
+}
+
+impl Build {
+    /// The declared argv; none for a built-in. A library's build is always a command.
+    pub fn command(&self) -> &[String] {
+        match self {
+            Build::Command(argv) => argv,
+            Build::CargoMusl => &[],
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Build {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Build;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a command (a list) or the name of a built-in")
+            }
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> std::result::Result<Build, E> {
+                match name {
+                    "cargo-musl" => Ok(Build::CargoMusl),
+                    other => Err(E::custom(format!(
+                        "build: {other:?} is not a built-in (cargo-musl); a command is a list"
+                    ))),
+                }
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut list: A,
+            ) -> std::result::Result<Build, A::Error> {
+                let mut argv = Vec::new();
+                while let Some(word) = list.next_element()? {
+                    argv.push(word);
+                }
+                Ok(Build::Command(argv))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// `[program.cargo]` of a program built by `cargo-musl`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CargoBuild {
+    /// The package (default: the program's name).
+    #[serde(default)]
+    pub package: Option<String>,
+    /// Features beyond the default ones.
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
 /// The declaration of one `binary` program: executables for the declared platforms, released by the release flow
 /// (`cidr release`). The program declares its own `build` argv; what it leaves in `$CIDR_RELEASE_DIR` is the release.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -90,8 +153,12 @@ pub struct BinaryDecl {
     /// which of them a release builds follows from the version's level and the catalog's tiers.
     #[serde(default)]
     pub supported: Vec<String>,
-    /// The command (argv, no shell) of the release job; it leaves the release's files in `$CIDR_RELEASE_DIR`.
-    pub build: Vec<String>,
+    /// The command (argv, no shell) of the release job, or the name of a built-in; it leaves the release's files in
+    /// `$CIDR_RELEASE_DIR`.
+    pub build: Build,
+    /// `[program.cargo]`: what the built-in `cargo-musl` builds.
+    #[serde(default)]
+    pub cargo: Option<CargoBuild>,
     /// The command each platform leg runs on its label, `windows` and `macos`.
     #[serde(default)]
     pub legs: std::collections::BTreeMap<String, Vec<String>>,
@@ -650,7 +717,8 @@ fn build_with_pins(
                 version: library.version.clone(),
                 platforms: Vec::new(),
                 supported: Vec::new(),
-                build: library.build.clone(),
+                build: Build::Command(library.build.clone()),
+                cargo: None,
                 legs: Default::default(),
                 seal: None,
                 manifests: Vec::new(),
@@ -853,7 +921,8 @@ fn validate_library(library: &LibraryDecl) -> Result<()> {
         version: library.version.clone(),
         platforms: Vec::new(),
         supported: Vec::new(),
-        build: library.build.clone(),
+        build: Build::Command(library.build.clone()),
+        cargo: None,
         legs: Default::default(),
         seal: None,
         manifests: Vec::new(),
@@ -1121,7 +1190,7 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
         );
         let release = load(tmp.path()).unwrap();
         let binary = release.programs[0].binary.as_ref().unwrap();
-        assert_eq!(binary.build, vec!["sh", "-c", "true"]);
+        assert_eq!(binary.build.command(), ["sh", "-c", "true"]);
         assert_eq!(
             binary.product, None,
             "a single binary program is no product"

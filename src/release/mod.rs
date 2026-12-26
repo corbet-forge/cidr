@@ -32,6 +32,7 @@ pub mod forge;
 mod glob;
 pub mod inputs;
 mod lock;
+pub mod musl;
 mod paths;
 pub mod record;
 pub mod security;
@@ -39,7 +40,7 @@ pub mod settle;
 pub mod tiers;
 pub mod version;
 
-use crate::decl::{ArtifactEntry, BinaryDecl};
+use crate::decl::{ArtifactEntry, BinaryDecl, Build};
 use crate::{Error, Result};
 pub use cidf::draft::{plain_asset_name, SUMS};
 
@@ -79,6 +80,60 @@ pub fn entry_name(entry: &ArtifactEntry, version: &str) -> String {
     match entry {
         ArtifactEntry::Own(template) => artifact_name(template, version),
         ArtifactEntry::Upstream { name, .. } => name.clone(),
+    }
+}
+
+/// A declared command is checked as every command is. A built-in takes a `Cargo.toml`, `linux-x86_64` alone and one own
+/// file of it; `[program.cargo]` belongs to a built-in.
+fn check_build(config: &Config) -> Result<()> {
+    let name = &config.name;
+    let refuse = |why: &str| {
+        Err(refused(format!(
+            "program {name}: build = \"cargo-musl\" {why}"
+        )))
+    };
+    match &config.build {
+        Build::Command(argv) => {
+            if config.cargo.is_some() {
+                return Err(refused(format!(
+                    "program {name}: [program.cargo] goes with a built-in build, not with a command"
+                )));
+            }
+            crate::decl::check_argv(argv, "build", name)
+        }
+        Build::CargoMusl => {
+            if !config.version.ends_with("Cargo.toml") {
+                return refuse("builds the manifest `version` names: it must be a Cargo.toml");
+            }
+            if config
+                .declared_platforms()
+                .iter()
+                .any(|platform| platform != musl::PLATFORM)
+            {
+                return refuse("builds linux-x86_64 only for now");
+            }
+            let entries = config.artifacts.get(musl::PLATFORM);
+            if !matches!(entries.map(Vec::as_slice), Some([ArtifactEntry::Own(_)])) {
+                return refuse("makes one file: artifacts.linux-x86_64 names one, of its own");
+            }
+            let cargo = config.cargo.clone().unwrap_or_default();
+            let plain = |word: &str| {
+                !word.is_empty()
+                    && !word.starts_with('-')
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-+./".contains(&byte))
+            };
+            if cargo
+                .package
+                .iter()
+                .chain(&cargo.features)
+                .any(|word| !plain(word))
+            {
+                return refuse("takes plain package and feature names in [program.cargo]");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -144,7 +199,7 @@ pub fn validate(config: &Config) -> Result<()> {
     }
     version::check_file(&config.version)?;
     inputs::check_declared(&config.inputs, name)?;
-    crate::decl::check_argv(&config.build, "build", name)?;
+    check_build(config)?;
     if let Some(seal) = &config.seal {
         crate::decl::check_argv(seal, "seal", name)?;
     }
@@ -1032,10 +1087,49 @@ mod tests {
         c.name = "a b".into();
         assert!(validate(&c).is_err());
         let mut c = binary();
-        c.build = vec![];
+        c.build = Build::Command(vec![]);
         assert!(validate(&c).is_err());
         let mut c = binary();
-        c.build = vec!["".into()];
+        c.build = Build::Command(vec!["".into()]);
         assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn a_built_in_build_is_a_string_with_its_own_table() {
+        let declare = |platforms: &str, rest: &str| {
+            toml::from_str::<Config>(&format!(
+                "name = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = \"cargo-musl\"\n{platforms}\nartifacts = {{ linux-x86_64 = \"p-v{{version}}\" }}\n{rest}"
+            ))
+        };
+        let linux = "platforms = [\"linux-x86_64\"]";
+        let plain = declare(linux, "").unwrap();
+        assert_eq!(plain.build, Build::CargoMusl);
+        validate(&plain).unwrap();
+        let full = declare(linux, "[cargo]\npackage = \"q\"\nfeatures = [\"x\"]\n").unwrap();
+        validate(&full).unwrap();
+        assert_eq!(full.cargo.unwrap().package.as_deref(), Some("q"));
+        validate(&declare("supported = [\"linux-x64\"]", "").unwrap()).unwrap();
+        for platforms in [
+            "platforms = [\"linux-x86_64\", \"linux-aarch64\"]",
+            "supported = [\"linux-x64\", \"freebsd-aarch64\"]",
+        ] {
+            let refused = validate(&declare(platforms, "").unwrap()).unwrap_err();
+            assert!(refused.to_string().contains("linux-x86_64"), "{refused}");
+        }
+        assert!(validate(&declare(linux, "[cargo]\npackage = \"--config\"\n").unwrap()).is_err());
+        assert!(declare(linux, "[cargo]\nbin = \"q\"\n").is_err());
+        let mut command = binary();
+        command.cargo = Some(Default::default());
+        assert!(validate(&command).is_err());
+        let unknown = toml::from_str::<Config>(
+            "name = \"p\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nbuild = \"cargo-gnu\"\nartifacts = {}\n",
+        );
+        assert!(unknown.unwrap_err().to_string().contains("not a built-in"));
+        let mut two = declare(linux, "").unwrap();
+        two.artifacts
+            .get_mut("linux-x86_64")
+            .unwrap()
+            .push(crate::decl::ArtifactEntry::Own("other".into()));
+        assert!(validate(&two).is_err());
     }
 }

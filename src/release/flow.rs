@@ -1518,11 +1518,12 @@ pub fn build_files_with(
     let extra = job.environment(&files_dir);
     // A library's toolchain is taken before its build runs, as the build sees it (inside the runtime when the build
     // is wrapped), so the record can name it.
+    let argv = build_argv(&job)?;
     let toolchain = job
         .config
         .library
-        .then(|| toolchain_of(&job.repo, &job.config.build, &job.runtime));
-    if !job.run_build_command(&job.config.build, &extra)? {
+        .then(|| toolchain_of(&job.repo, &argv, &job.runtime));
+    if !job.run_build_command(&argv, &extra)? {
         return Ok(false);
     }
     if let Some(toolchain) = &toolchain {
@@ -1547,6 +1548,37 @@ pub fn build_files_with(
         out.display()
     );
     Ok(true)
+}
+
+/// The argv of the program's build: the declared command, or this cidr with the built-in's arguments.
+fn build_argv(job: &Job) -> Result<Vec<String>> {
+    let config = &job.config;
+    if let crate::decl::Build::Command(argv) = &config.build {
+        return Ok(argv.clone());
+    }
+    let cargo = config.cargo.clone().unwrap_or_default();
+    let artifact = config
+        .artifact_names(super::musl::PLATFORM, &job.plan.version.to_string())
+        .and_then(|names| names.into_iter().next())
+        .ok_or_else(|| refused("cargo-musl: artifacts names no linux-x86_64 file"))?;
+    let exe = std::env::current_exe()?.display().to_string();
+    let mut argv = vec![
+        exe,
+        "release".into(),
+        "builtin-cargo-musl".into(),
+        "--manifest".into(),
+        config.version.clone(),
+        "--program".into(),
+        config.name.clone(),
+        "--package".into(),
+        cargo.package.unwrap_or_else(|| config.name.clone()),
+        "--artifact".into(),
+        artifact,
+    ];
+    for feature in cargo.features {
+        argv.extend(["--feature".into(), feature]);
+    }
+    Ok(argv)
 }
 
 /// The files of a build directory, after checking that they are what `build` left: the commit, the program and the
