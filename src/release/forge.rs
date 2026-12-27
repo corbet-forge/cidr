@@ -122,7 +122,7 @@ impl Forge {
         let delay = variable("CIDR_RELEASE_RETRY_DELAY")
             .and_then(|value| value.parse().ok())
             .map_or(Duration::from_secs(20), Duration::from_secs);
-        let http = crate::net::transport(delay);
+        let http = crate::net::of_forge(&server, delay);
         Forge::with_http(
             &server,
             &repository,

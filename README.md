@@ -431,7 +431,8 @@ those arguments, with no variable of the job and for at most 20 seconds: it must
 No transfer has a limit on how long it takes, only on silence. A connection attempt has 30 s. A read which gets no byte
 for 60 s is given up and asked again on a new connection, from the start. An exchange which sends gets 300 s, for what
 is written and not yet gone over the line looks like silence; an upload looks whether the file is there before it sends
-it again. After five attempts the command ends with the failure.
+it again. After five attempts the command ends with the failure. While our forge does not answer at all, the release
+commands wait for it instead, with no attempt used up.
 
 ### Where the token lives
 
