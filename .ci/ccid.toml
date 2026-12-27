@@ -38,3 +38,6 @@ cache = false
 tools = []
 
 [toolchain]
+
+[surface]
+keep = { ".forgejo/workflows/queue.yml" = "the landing queue (cidq run), hand written until ccid renders one" }

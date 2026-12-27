@@ -1,0 +1,69 @@
+# The landing queue of this repository (`cidq run`, the released program of corbet-forge/cidq; the runner provides it).
+# Push queue/<lane>/<topic> instead of main: the queue merges what waits onto main as one batch, dispatches ci.yml on the
+# batch ref and, when that is green, hands the batch to the lander. A push to main made with the job token starts no
+# workflow, so each commit is checked once.
+# The lander is a fast-forward push with the job token. It refuses when main is not the commit the batch was built on (exit 3:
+# the queue builds the batch again).
+# Written by hand for the trial: ccid renders no queue workflow yet.
+name: queue
+on:
+  push:
+    branches: ["queue/**"]
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: passed by the queue to its one follow-up run; a person leaves it at 1
+        required: false
+        default: '1'
+        type: string
+# No concurrency group: a run takes the queue lock, and one that finds another at work ends at once.
+concurrency:
+  cancel-in-progress: false
+jobs:
+  queue:
+    runs-on: linux
+    steps:
+      - name: Clone
+        env:
+          CCID_FORGE_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git init --quiet .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          n=0
+          # the token goes to git in the environment, never in its arguments
+          until GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: token $CCID_FORGE_TOKEN" git fetch --quiet origin '+refs/heads/*:refs/remotes/origin/*'; do
+            n=$((n + 1)); [ "$n" -lt 5 ] || { echo "queue: the fetch failed 5 times" >&2; exit 1; }
+            sleep 10
+          done
+          git checkout --quiet --detach origin/main
+      - name: Run the queue
+        env:
+          QUEUE_FORGE: ${{ github.server_url }}
+          QUEUE_REPO: ${{ github.repository }}
+          QUEUE_TOKEN: ${{ github.token }}
+          QUEUE_RUN_ID: ${{ github.run_id }}
+          QUEUE_ATTEMPT: ${{ inputs.attempt }}
+          QUEUE_GIT_NAME: "Julian Y. Richard Corbet"
+          QUEUE_GIT_EMAIL: "48553615+julian-corbet@users.noreply.github.com"
+          QUEUE_CI_WORKFLOWS: "ci.yml"
+          # after 90 minutes no new batch is started; the waiting refs go to a fresh run
+          QUEUE_HOLD_MAX: "5400"
+        run: |
+          set -eu
+          export GIT_CONFIG_COUNT=0 GIT_CONFIG_SYSTEM=/dev/null
+          cat > .git/queue-land <<'EOF'
+          sha=$1
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader "GIT_CONFIG_VALUE_0=Authorization: token $QUEUE_TOKEN"
+          git fetch --quiet origin "+refs/heads/main:refs/queue-land/main" "+refs/queue-batches/$QUEUE_BATCH_REF:refs/queue-land/record" || exit 4
+          base=$(git rev-parse --verify "refs/queue-land/record^") || exit 4
+          [ "$(git rev-parse refs/queue-land/main)" = "$base" ] || { echo "queue: main is no longer the commit the batch was built on"; exit 3; }
+          git merge-base --is-ancestor "$base" "$sha" || { echo "queue: $sha is not a fast-forward of $base" >&2; exit 1; }
+          if ! git push --quiet --force-with-lease="refs/heads/main:$base" origin "$sha:refs/heads/main"; then
+            now=$(git ls-remote origin refs/heads/main | cut -f1)
+            [ -n "$now" ] && [ "$now" != "$base" ] && exit 3
+            exit 1
+          fi
+          echo "queue-land: main is now $sha"
+          EOF
+          QUEUE_LAND_CMD="sh $PWD/.git/queue-land" cidq run
