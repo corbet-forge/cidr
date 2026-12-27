@@ -326,7 +326,9 @@ impl Uploader for Curl {
             Auth::Bearer => "Authorization: Bearer {{CFRG_NATIVE_TOKEN}}",
         };
         let output = tempfile::NamedTempFile::new()?;
-        let runner = Runner::new(std::env::current_dir()?, env, Duration::from_secs(900))?
+        // the runner wants a deadline and an upload has none: only silence ends it (curl's own bound below)
+        let never = Duration::from_secs(u64::from(u32::MAX));
+        let runner = Runner::new(std::env::current_dir()?, env, never)?
             .with_stderr_events()
             .without_child_stderr();
         let mut args: Vec<String> = [
@@ -336,11 +338,12 @@ impl Uploader for Curl {
             "--globoff",
             "--connect-timeout",
             "10",
-            // no byte for 60 s: given up; bytes which move may take as long as they need
+            // no byte for 300 s: given up (the wait for the answer counts, while the socket still empties); bytes
+            // which move may take as long as they need
             "--speed-limit",
             "1",
             "--speed-time",
-            "60",
+            "300",
             "--proto",
             "=https",
             "--variable",
