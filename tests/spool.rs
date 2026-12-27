@@ -117,7 +117,7 @@ fn the_command_writes_the_spool_into_the_directory_it_is_given() {
 #[test]
 fn worker_build_refuses_the_whole_table_when_a_binary_sibling_is_a_bad_product_name() {
     // The release table holds the valid worker `ui` this command builds, a valid binary `prog`, and a
-    // second binary `bad-name`: with several binary programs each is a product, and a hyphenated product
+    // second binary `bad_name`: with several binary programs each is a product, and a malformed product
     // name is refused. `worker build` loads the whole table through `decl::load` (via `load_worker`), so
     // it refuses with the product-name message before anything is built, as preflight does.
     let tmp = tempfile::tempdir().unwrap();
@@ -137,7 +137,7 @@ platforms = ["linux-x86_64"]
 artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
 build = ["true"]
 [[program]]
-name = "bad-name"
+name = "bad_name"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
@@ -165,7 +165,7 @@ build = ["true"]
         "worker build must refuse: stderr: {stderr} stdout: {stdout}"
     );
     assert!(stderr.contains("product name"), "{stderr}");
-    assert!(stderr.contains("bad-name"), "{stderr}");
+    assert!(stderr.contains("bad_name"), "{stderr}");
     let left: Vec<String> = fs::read_dir(&out)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

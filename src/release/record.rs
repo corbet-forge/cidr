@@ -226,6 +226,26 @@ impl Record {
         Ok(text)
     }
 
+    /// The record is a file of the release, which a job of the repository can write. Its version and product are bound
+    /// to the release's tag (checked to be the record's own before) by the table's program: the tag must be exactly what
+    /// that program makes of that version, so no program can publish under another's tag (`a` never for `a-b`).
+    pub fn bound_to_table(&self, config: &Config) -> Result<()> {
+        let public_tag = config.public_tag(&self.version);
+        if self.tag != public_tag {
+            return Err(refused(format!(
+                "the release record says version {} for the tag {}; the table makes the tag of that version {public_tag}",
+                self.version, self.tag
+            )));
+        }
+        if self.product != config.product {
+            return Err(refused(format!(
+                "the release record names the product {:?}, the table {:?}",
+                self.product, config.product
+            )));
+        }
+        Ok(())
+    }
+
     /// A record read back and checked: the schema, the commit, the names, the digests, the addresses.
     pub fn parse(bytes: &[u8]) -> Result<Record> {
         let record: Record = serde_json::from_slice(bytes)
@@ -554,6 +574,45 @@ mod tests {
         .unwrap();
         assert_eq!(record.assets.len(), 1);
         assert_eq!(record.class, "patch");
+    }
+
+    #[test]
+    fn a_program_is_bound_to_its_own_products_tag_alone() {
+        let made_by = |product: &str| {
+            let mut config = config("");
+            config.product = Some(product.into());
+            let plan = config.plan(Version::parse("1.2.1").unwrap(), None).unwrap();
+            let files = files(&["cdct-v1.2.1-linux-x86_64"]);
+            let record = build(
+                &config,
+                &plan,
+                SHA,
+                "https://forge.example",
+                "team/cdct",
+                &files,
+            );
+            (config, record.unwrap())
+        };
+        let names = ["a", "a-b", "a-v1"];
+        for owner in names {
+            let (_, record) = made_by(owner);
+            record
+                .to_json()
+                .map(|t| Record::parse(t.as_bytes()))
+                .unwrap()
+                .unwrap();
+            for other in names {
+                let (config, mut forged) = (made_by(other).0, record.clone());
+                assert_eq!(forged.bound_to_table(&config).is_ok(), owner == other);
+                // The other product's name in the record does not help: the tag stays the owner's.
+                forged.product = config.product.clone();
+                assert_eq!(forged.bound_to_table(&config).is_ok(), owner == other);
+            }
+        }
+        // `a` + the "version" `1-v1.2.1` would spell the tag of `a-v1`: a record holds three plain numbers only.
+        let (_, mut forged) = made_by("a-v1");
+        forged.version = "1-v1.2.1".into();
+        assert!(Record::parse(forged.to_json().unwrap().as_bytes()).is_err());
     }
 
     #[test]

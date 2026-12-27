@@ -635,22 +635,9 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             )));
         }
     }
-    // The record is a file of the release, which a job of the repository can write: the version that goes to a registry is
-    // the one in the name of the tag the owner signed (the gate above), by the table's own rule for a tag, and the product is
-    // the table's.
-    let public_tag = config.public_tag(&record.version);
-    if record.tag != public_tag {
-        return Err(refused(format!(
-            "the release record says version {} for the tag {}; the table makes the tag of that version {public_tag}",
-            record.version, record.tag
-        )));
-    }
-    if record.product != config.product {
-        return Err(refused(format!(
-            "the release record names the product {:?}, the table {:?}",
-            record.product, config.product
-        )));
-    }
+    // The version that goes to a registry is the one in the name of the tag the owner signed (the gate above), by the
+    // table's own rule for a tag, and the product is the table's.
+    record.bound_to_table(&config)?;
     let channels = permit::effective(&entry, &config.channels)?;
     // A forge-only package has no channel in the plan (its registry is none), but its bytes are part of what was
     // built: the spool's byte check covers them too, so a forge package alone still opens the spool.

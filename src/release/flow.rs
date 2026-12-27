@@ -282,7 +282,7 @@ fn git_head(repo: &Path) -> Result<String> {
 /// describes anything: [`preflight_command`] (through [`Job::load`]), [`build_files_with`],
 /// [`describe_version`] (`release platforms` and `release version`) and `worker build` (through
 /// [`crate::decl::load_worker`]) all read the table through [`crate::decl::load`], so a bad program
-/// other than the one named — a hyphenated product name in another program of the table, say — refuses
+/// other than the one named — a malformed product name in another program of the table, say — refuses
 /// everywhere with preflight's message, not only at preflight. The table is read whole, never only the
 /// named program.
 pub fn load_release_table(repo: &Path) -> Result<crate::decl::ReleaseDecl> {

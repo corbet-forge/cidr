@@ -140,15 +140,32 @@ fn check_build(config: &Config) -> Result<()> {
 /// The product names that would make a leg's name ambiguous.
 const RESERVED_PRODUCTS: [&str; 3] = ["promote", "windows", "macos"];
 
-/// A product name: lowercase letters and digits, starting with a letter, and not a word of the release's steps.
+/// The shape of a product name: words of lowercase letters and digits joined by single hyphens, starting with a letter.
+pub fn product_shape(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.split('-').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+/// A product's tag `<product>-v<version>` cut into the product and what follows it (`v<version>...`), at the LAST `-v`
+/// followed by a digit: a product may hold hyphens (`git-lfs`) and may itself end in `-v1`. `None` when there is no such
+/// cut or what stands before it has not the shape of a product name. What follows is the caller's to judge.
+pub fn split_public_tag(tag: &str) -> Option<(&str, &str)> {
+    let at = tag
+        .as_bytes()
+        .windows(3)
+        .rposition(|w| w[0] == b'-' && w[1] == b'v' && w[2].is_ascii_digit())?;
+    let (product, rest) = (&tag[..at], &tag[at + 1..]);
+    product_shape(product).then_some((product, rest))
+}
+
+/// A product name: [`product_shape`], short enough, and not a word of the release's steps.
 pub fn plain_product(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-        && name.len() <= 24
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && !RESERVED_PRODUCTS.contains(&name)
+    name.len() <= 24 && product_shape(name) && !RESERVED_PRODUCTS.contains(&name)
 }
 
 /// What one version of one program releases.
@@ -807,7 +824,46 @@ mod tests {
         assert_eq!(cli.public_tag(&"0.3.0"), "cli-v0.3.0");
         assert!(!plain_product("windows") && !plain_product("Cli") && plain_product("cli2"));
         assert!(!plain_product("promote") && !plain_product("macos") && !plain_product("2cli"));
-        assert!(!plain_product("cdct-tray"));
+        assert!(plain_product("cdct-tray") && plain_product("git-lfs"));
+        for bad in [
+            "cdct-",
+            "-tray",
+            "cdct--tray",
+            "cdct_tray",
+            "2-cli",
+            "../x",
+            "a/b",
+            "a..b",
+            "",
+        ] {
+            assert!(!plain_product(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_tag_is_cut_at_its_last_version_and_only_after_a_product_name() {
+        for (tag, product, rest) in [
+            ("tray-v1.2.3-rc.1", "tray", "v1.2.3-rc.1"),
+            ("cdct-tray-v1.0.0", "cdct-tray", "v1.0.0"),
+            ("git-lfs-v3.8.1", "git-lfs", "v3.8.1"),
+            ("a-v1-v2.0.0", "a-v1", "v2.0.0"),
+            ("a-b-v1.0.0", "a-b", "v1.0.0"),
+        ] {
+            assert_eq!(split_public_tag(tag), Some((product, rest)), "{tag}");
+        }
+        for tag in [
+            "-v1.0.0",
+            "v1.0.0",
+            "tray-v",
+            "tray-v-1.0.0",
+            "a-v1.0.0-v2.0.0",
+            "../x-v1.0.0",
+            "a/b-v1.0.0",
+            "a..b-v1.0.0",
+            "a--b-v1.0.0",
+        ] {
+            assert_eq!(split_public_tag(tag), None, "{tag}");
+        }
     }
 
     #[test]

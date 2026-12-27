@@ -756,8 +756,8 @@ fn a_moved_main_is_refused_without_inputs_without_the_source_or_with_an_input_th
         .contains("is not a path or glob inside the repository"));
 }
 
-/// Two binary programs: the good one the build names, and a second whose product name is hyphenated.
-const GOOD_AND_HYPHENATED: &str = r#"
+/// Two binary programs: the good one the build names, and a second whose product name is malformed.
+const GOOD_AND_MALFORMED: &str = r#"
 [[program]]
 name = "prog"
 kind = "binary"
@@ -766,7 +766,7 @@ platforms = ["linux-x86_64"]
 artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
 build = ["sh", "-c", "printf 'binary-bytes' > \"$CIDR_RELEASE_DIR/prog-v$CIDR_RELEASE_VERSION-linux-x86_64\""]
 [[program]]
-name = "drbd-init"
+name = "drbd_init"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]
@@ -800,12 +800,12 @@ fn out_is_absent_or_empty(repo: &Repo) -> bool {
 }
 
 #[test]
-fn release_build_refuses_a_hyphenated_product_in_another_program_and_builds_nothing() {
-    let repo = repo("0.1.1", GOOD_AND_HYPHENATED);
+fn release_build_refuses_a_malformed_product_in_another_program_and_builds_nothing() {
+    let repo = repo("0.1.1", GOOD_AND_MALFORMED);
     // Preflight refuses the whole table with the product-name message.
     let preflight_err = repo.stderr_of_failure(&["release", "preflight", "--program", "prog"]);
     assert!(preflight_err.contains("product name"), "{preflight_err}");
-    assert!(preflight_err.contains("drbd-init"), "{preflight_err}");
+    assert!(preflight_err.contains("drbd_init"), "{preflight_err}");
     // `release build --program prog` refuses with the same message and builds nothing.
     let build_err = repo.stderr_of_tokenless_failure(&[
         "release",
@@ -816,7 +816,7 @@ fn release_build_refuses_a_hyphenated_product_in_another_program_and_builds_noth
         &repo.out(),
     ]);
     assert!(build_err.contains("product name"), "{build_err}");
-    assert!(build_err.contains("drbd-init"), "{build_err}");
+    assert!(build_err.contains("drbd_init"), "{build_err}");
     assert!(out_is_absent_or_empty(&repo), "nothing may reach --out");
     // `release platforms` refuses the same way.
     let platforms_err = repo.stderr_of_failure(&["release", "platforms", "--program", "prog"]);
@@ -843,12 +843,12 @@ fn preflight_and_release_build_refuse_every_bad_table_the_same_way() {
     // table through the one shared loader, before anything is built.
     let bad_tables: [(&str, &str, &str); 3] = [
         (
-            "a hyphenated product name in another program",
-            GOOD_AND_HYPHENATED,
+            "a malformed product name in another program",
+            GOOD_AND_MALFORMED,
             "product name",
         ),
         (
-            "a hyphenated product name in the named program itself, beside several programs",
+            "a malformed product name in the named program itself, beside several programs",
             r#"
 [[program]]
 name = "prog"
@@ -858,7 +858,7 @@ platforms = ["linux-x86_64"]
 artifacts = { linux-x86_64 = "prog-v{version}-linux-x86_64" }
 build = ["true"]
 [[program]]
-name = "bad-name"
+name = "bad_name"
 kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64"]

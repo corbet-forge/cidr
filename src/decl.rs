@@ -769,7 +769,7 @@ fn build_with_pins(
             if several || binary.declared_product == Some(true) {
                 if !crate::release::plain_product(&binary.name) {
                     return Err(Error::Refused(format!(
-                        "{what} program {}: with several such programs each is a product, and a product name is lowercase letters and digits, starting with a letter (not promote, windows or macos)",
+                        "{what} program {}: with several such programs each is a product, and a product name is lowercase letters and digits joined by single hyphens, starting with a letter (not promote, windows or macos)",
                         binary.name
                     )));
                 }
@@ -787,7 +787,7 @@ fn build_with_pins(
 /// Read `<repo_root>/.ci/release.toml` and return the named `worker` program.
 ///
 /// The whole table is loaded and validated exactly as [`load`] validates it — the same code path
-/// `release preflight` takes through `select_program` — so a bad program of another kind (a hyphenated
+/// `release preflight` takes through `select_program` — so a bad program of another kind (a malformed
 /// product name beside several binary programs, say) refuses here too, before anything is built, with
 /// the same message preflight gives. Programs of other kinds are otherwise ignored and reported in
 /// [`Loaded::skipped`]. A missing program or a program of another kind is an error.
@@ -1139,19 +1139,19 @@ schema = 1
 
     #[test]
     fn load_worker_refuses_a_bad_binary_sibling_as_preflight_does() {
-        // The whole table is validated through the one shared loader: a hyphenated product name in a
+        // The whole table is validated through the one shared loader: a malformed product name in a
         // binary program beside the worker refuses `load_worker` with preflight's message, before
         // anything is built, while a plain sibling loads and is reported skipped.
         let tmp = tempfile::tempdir().unwrap();
         write_release(
             tmp.path(),
             &format!(
-                "schema = 1\n{BINARY}[[program]]\nname = \"bad-name\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = \"x-v{{version}}-linux\" }}\n[[program]]\nname = \"site\"\nkind = \"worker\"\ndir = \"apps/site\"\n"
+                "schema = 1\n{BINARY}[[program]]\nname = \"bad_name\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nartifacts = {{ linux-x86_64 = \"x-v{{version}}-linux\" }}\n[[program]]\nname = \"site\"\nkind = \"worker\"\ndir = \"apps/site\"\n"
             ),
         );
         let err = load_worker(tmp.path(), "site").unwrap_err();
         assert!(err.to_string().contains("product name"), "{err}");
-        assert!(err.to_string().contains("bad-name"), "{err}");
+        assert!(err.to_string().contains("bad_name"), "{err}");
         // Preflight's loader gives the same refusal for the same text (via `load`).
         let preflight_path = load(tmp.path()).unwrap_err();
         assert_eq!(err.to_string(), preflight_path.to_string());
@@ -1222,8 +1222,8 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
             products,
             vec![Some("prog".to_owned()), Some("tui".to_owned())]
         );
-        let hyphen = BINARY.replace("\"prog\"", "\"cdct-tray\"");
-        write_release(tmp.path(), &format!("schema = 1\n{BINARY}{hyphen}"));
+        let malformed = BINARY.replace("\"prog\"", "\"cdct_tray\"");
+        write_release(tmp.path(), &format!("schema = 1\n{BINARY}{malformed}"));
         let err = load(tmp.path()).unwrap_err();
         assert!(err.to_string().contains("product name"), "{err}");
     }
@@ -1276,7 +1276,7 @@ artifacts = { linux-x86_64 = "prog-v{version}-linux" }
             .unwrap_err()
             .to_string()
             .contains("product = false"));
-        let bad_name = "schema = 1\n[[program]]\nname = \"cdct-tray\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nproduct = true\nartifacts = { linux-x86_64 = \"tray-v{version}-linux\" }\n";
+        let bad_name = "schema = 1\n[[program]]\nname = \"cdct_tray\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\nplatforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nproduct = true\nartifacts = { linux-x86_64 = \"tray-v{version}-linux\" }\n";
         assert!(parse(bad_name)
             .unwrap_err()
             .to_string()

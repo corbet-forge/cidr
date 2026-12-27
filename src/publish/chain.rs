@@ -19,6 +19,7 @@
 //! failure handler. No variable carries a secret.
 use super::permit::Permit;
 use super::secret::{Credentials, FORGE_WRITE};
+use crate::release::split_public_tag;
 use cidf::http::{Http, Method, Request};
 use cidf::RepoId;
 use std::path::{Path, PathBuf};
@@ -101,25 +102,10 @@ fn is_version_tag(tag: &str) -> bool {
         })
 }
 
-/// A code release tag: `vX.Y.Z[-pre]` for one program, `<product>-vX.Y.Z[-pre]` for several (a product is lowercase
-/// letters and digits, starting with a letter — the first `-` separates it, and what follows must be the version tag).
+/// A code release tag: `vX.Y.Z[-pre]` for one program, `<product>-vX.Y.Z[-pre]` for several, the product cut off by
+/// [`split_public_tag`].
 fn valid_tag(tag: &str) -> bool {
-    if is_version_tag(tag) {
-        return true;
-    }
-    match tag.split_once('-') {
-        Some((product, rest)) => {
-            product
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_lowercase())
-                && product
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && is_version_tag(rest)
-        }
-        None => false,
-    }
+    is_version_tag(tag) || split_public_tag(tag).is_some_and(|(_, rest)| is_version_tag(rest))
 }
 
 /// The first `KEY=value` line of the request (a file with two `REPO` lines is read by its first).
@@ -1339,6 +1325,12 @@ mod tests {
             "tray-v1.2.3-rc.1",
             "netipv6-v0.1.1",
             "netevents-v0.1.1",
+            // a hyphenated product is read whole: the split is not at the first hyphen
+            "cdct-tray-v1.0.0",
+            "git-lfs-v3.8.1",
+            "forgejo-runner-v13.3.0",
+            "ip-v6-v1.0.0",
+            "a-v1-v2.0.0",
             "v10.20.30-alpha.1",
         ] {
             assert!(valid_tag(ok), "{ok}");
@@ -1351,6 +1343,16 @@ mod tests {
             "v1.0.0-",
             "V1.0.0",
             "tray-1.2.3",
+            "git-lfs-3.8.1",
+            "git--lfs-v3.8.1",
+            "git-lfs--v3.8.1",
+            "cdct-tray-v1",
+            "a-v1.0.0-v2.0.0",
+            "../x-v1.0.0",
+            "a/b-v1.0.0",
+            "a..b-v1.0.0",
+            "tray-v1.0.0/..",
+            "tray-v",
             "-v1.2.3",
             "Tray-v1.2.3",
             "v1.2",
