@@ -59,8 +59,8 @@ fn refused(message: impl Into<String>) -> Error {
 }
 
 /// The channels a release can go to besides the forge.
-pub const CHANNELS: [&str; 10] = [
-    "crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst", "deb", "generic",
+pub const CHANNELS: [&str; 11] = [
+    "crates", "npm", "pypi", "jsr", "aur", "homebrew", "scoop", "typst", "deb", "generic", "image",
 ];
 
 /// The name of the machine-readable record of a release, written by `promote` into the release.
@@ -93,6 +93,8 @@ fn check_build(config: &Config) -> Result<()> {
         )))
     };
     match &config.build {
+        // Only the reader sets it, for an `image` program; that program's own rules are `crate::image::validate`.
+        Build::Image => Ok(()),
         Build::Command(argv) => {
             if config.cargo.is_some() {
                 return Err(refused(format!(
@@ -272,12 +274,15 @@ pub fn validate(config: &Config) -> Result<()> {
         )));
     }
     let all = config.declared_platforms();
-    if all.is_empty() && !config.library {
+    if all.is_empty() && config.has_platforms() {
         return Err(refused(format!(
             "program {name} declares no platform (platforms or supported)"
         )));
     }
-    if config.supported.is_empty() && !config.library && !all.iter().any(|p| p == BASE_PLATFORM) {
+    if config.supported.is_empty()
+        && config.has_platforms()
+        && !all.iter().any(|p| p == BASE_PLATFORM)
+    {
         return Err(refused(format!(
             "program {name}: platforms must list {BASE_PLATFORM}: every release holds it"
         )));
@@ -378,6 +383,13 @@ fn validate_channels(config: &Config) -> Result<()> {
             )));
         }
         seen.push(channel);
+    }
+    // An image is all an image program releases, and nothing else can fill the registry of images.
+    let image_alone = config.channels == ["image"];
+    if config.image.is_some() != image_alone || (!image_alone && seen.contains(&"image")) {
+        return Err(refused(format!(
+            "program {name}: the channel image belongs to an image program (kind = \"image\"), and it is that program's only one"
+        )));
     }
     if config.channels.iter().any(|c| c == "homebrew") && config.homebrew.is_none() {
         return Err(refused(format!(
@@ -703,8 +715,8 @@ impl Config {
     /// What `version` releases. A program with `supported` follows the release-platforms catalog (`tiers`); one with
     /// `platforms` keeps the older rule (a patch is `linux-x86_64` alone, every other version all platforms).
     pub fn plan(&self, version: version::Version, tiers: Option<&tiers::Tiers>) -> Result<Plan> {
-        // A library holds no platform and runs no leg: one build, its package files are the release.
-        if self.library {
+        // A library and an image hold no platform and run no leg: one build, its files are the release.
+        if !self.has_platforms() {
             return Ok(Plan {
                 class: version.class(),
                 version,

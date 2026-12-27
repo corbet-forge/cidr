@@ -4,6 +4,7 @@
 pub mod decl;
 pub mod deliver;
 pub mod fixture;
+pub mod image;
 pub mod net;
 pub mod publish;
 pub mod release;
@@ -11,8 +12,8 @@ pub mod store;
 pub mod worker;
 
 pub use decl::{
-    load, parse_with, ArtifactEntry, BinaryDecl, LibraryDecl, ProgramDecl, ReleaseDecl,
-    SecurityDecl, WorkerDecl, WorkerSource,
+    load, parse_with, ArtifactEntry, BinaryDecl, ImageDecl, ImageFile, LibraryDecl, ProgramDecl,
+    ReleaseDecl, SecurityDecl, WorkerDecl, WorkerSource,
 };
 
 /// Errors produced by the library.

@@ -6,6 +6,7 @@ pub mod aur;
 pub mod crates;
 pub mod deb;
 pub mod generic;
+pub mod image;
 pub mod jsr;
 pub mod npm;
 pub mod pypi;
@@ -66,13 +67,18 @@ pub fn get(http: &dyn Http, url: &str, headers: &[(&str, String)]) -> Result<Res
 /// What a failed exchange of an upload means: a refusal that never left (a connection that was not made) is a refusal, anything
 /// that may have reached the registry is an outcome nobody knows.
 pub fn upload_exchange(http: &dyn Http, request: &Request) -> Result<Response, UploadError> {
-    http.send(request).map_err(|error| match error {
+    http.send(request).map_err(upload_error)
+}
+
+/// The same judgement for a failed exchange made another way (a client that logs in by itself).
+pub fn upload_error(error: ForgeError) -> UploadError {
+    match error {
         ForgeError::Transport {
             kind: TransportKind::Connect | TransportKind::Certificate | TransportKind::Limit,
             detail,
         } => UploadError::Refused(format!("the request was not made: {detail}")),
         other => UploadError::Unknown(other.to_string()),
-    })
+    }
 }
 
 /// The seconds a `Retry-After` header asks for.

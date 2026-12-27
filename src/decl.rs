@@ -1,7 +1,7 @@
 //! Reader for the using repository's `.ci/release.toml`.
 //!
-//! The `worker`, `binary` and `library` program kinds are understood by this version. Programs of any other kind are
-//! skipped and reported; unknown keys inside a `worker`, `binary` or `library` program are refused.
+//! The `worker`, `binary`, `library` and `image` program kinds are understood by this version. Programs of any other kind
+//! are skipped and reported; unknown keys inside a program of an understood kind are refused.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path};
@@ -78,6 +78,8 @@ pub enum Build {
     Command(Vec<String>),
     /// `build = "cargo-musl"`: see [`crate::release::musl`].
     CargoMusl,
+    /// The build of an `image` program: cidr's own, see [`crate::image::build`]. Never written in a table.
+    Image,
 }
 
 impl Build {
@@ -85,7 +87,7 @@ impl Build {
     pub fn command(&self) -> &[String] {
         match self {
             Build::Command(argv) => argv,
-            Build::CargoMusl => &[],
+            Build::CargoMusl | Build::Image => &[],
         }
     }
 }
@@ -231,6 +233,126 @@ pub struct BinaryDecl {
     /// platforms and its only files are the declared `packages`.
     #[serde(skip)]
     pub library: bool,
+    /// The declaration this was written as when it is an `image` program (set by the reader, never declared): it has no
+    /// platforms, its build is cidr's own and its channel is `image`.
+    #[serde(skip)]
+    pub image: Option<ImageDecl>,
+}
+
+/// The declaration of one `image` program: released files put on a named base, released as a container image and pushed
+/// to the forge's registry. The reader turns it into a [`BinaryDecl`], as it does a library.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageDecl {
+    /// The image's name on the registry, `<owner>/<name>`.
+    pub name: String,
+    /// Program kind; always `"image"` here.
+    pub kind: String,
+    /// The version file, as a binary program's: the version is the image's tag.
+    pub version: String,
+    /// The image the files are put on: `<host>/<repository>@sha256:<hex>`.
+    pub base: String,
+    /// The processor the image is for: `linux-x86_64` or `linux-arm64`.
+    #[serde(default = "default_platform")]
+    pub platform: String,
+    /// What a container starts, as an argv list; no shell reads it.
+    pub command: Vec<String>,
+    /// Who the container runs as, `user` or `user:group`.
+    pub user: String,
+    /// The released files that go into the image.
+    pub files: Vec<ImageFile>,
+    /// A file of the repository whose text is the body of the release, as a binary program's `notes`.
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// Every path of the repository that goes into the release, as a binary program's `inputs`.
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    /// As a binary program's `product`.
+    #[serde(default, rename = "product")]
+    pub declared_product: Option<bool>,
+}
+
+/// One released file of an image.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageFile {
+    /// Where the released file is read without a login; `{version}` stands for `version` below.
+    pub url: String,
+    /// The released version of the file.
+    pub version: String,
+    /// What its bytes must hash to, 64 lower-case hex digits.
+    pub sha256: String,
+    /// Its absolute path inside the image.
+    pub path: String,
+    /// Mode 0755 when true, else 0644.
+    #[serde(default)]
+    pub executable: bool,
+}
+
+fn default_platform() -> String {
+    "linux-x86_64".to_owned()
+}
+
+/// The declaration without platforms, artifacts, legs or packages that a `library` and an `image` are read into, so that
+/// the release flow and publication need no second shape.
+fn without_platforms(name: &str, version: &str, build: Build) -> BinaryDecl {
+    BinaryDecl {
+        name: name.to_owned(),
+        kind: "binary".to_owned(),
+        version: version.to_owned(),
+        platforms: Vec::new(),
+        supported: Vec::new(),
+        build,
+        cargo: None,
+        legs: Default::default(),
+        seal: None,
+        manifests: Vec::new(),
+        scratch: Vec::new(),
+        receipts: Vec::new(),
+        receipt_identity: Vec::new(),
+        notes: None,
+        inputs: Vec::new(),
+        pins: Vec::new(),
+        artifacts: Default::default(),
+        channels: Vec::new(),
+        packages: Vec::new(),
+        homebrew: None,
+        scoop: None,
+        declared_product: None,
+        product: None,
+        library: false,
+        image: None,
+    }
+}
+
+fn of_library(library: &LibraryDecl) -> BinaryDecl {
+    BinaryDecl {
+        // The toolchain file is a draft-only asset: it rides from build to promote and leaves before the sums.
+        scratch: vec![crate::release::TOOLCHAIN_FILE.to_owned()],
+        notes: library.notes.clone(),
+        inputs: library.inputs.clone(),
+        channels: library.channels.clone(),
+        packages: library.packages.clone(),
+        declared_product: library.declared_product,
+        library: true,
+        ..without_platforms(
+            &library.name,
+            &library.version,
+            Build::Command(library.build.clone()),
+        )
+    }
+}
+
+fn of_image(image: ImageDecl) -> BinaryDecl {
+    BinaryDecl {
+        notes: image.notes.clone(),
+        inputs: image.inputs.clone(),
+        // The forge's registry is where an image goes: the table does not say it, the permit still has to allow it.
+        channels: vec!["image".to_owned()],
+        declared_product: image.declared_product,
+        ..without_platforms(&image.name, &image.version, Build::Image)
+    }
+    .with_image(image)
 }
 
 /// The declaration of one `library` program: one build, and the package files it leaves are the release. The reader
@@ -282,6 +404,29 @@ pub enum ArtifactEntry {
         /// The pin file the placeholders come from, until the table is read and they are replaced.
         pin: Option<String>,
     },
+}
+
+impl BinaryDecl {
+    /// The kind the table wrote, for messages.
+    fn kind_word(&self) -> &'static str {
+        if self.library {
+            "library"
+        } else if self.image.is_some() {
+            "image"
+        } else {
+            "binary"
+        }
+    }
+
+    /// Whether the release has platforms: a library and an image have none, and no leg.
+    pub fn has_platforms(&self) -> bool {
+        !self.library && self.image.is_none()
+    }
+
+    fn with_image(mut self, image: ImageDecl) -> Self {
+        self.image = Some(image);
+        self
+    }
 }
 
 impl ArtifactEntry {
@@ -712,39 +857,22 @@ fn build_with_pins(
         } else {
             None
         };
-        // A library becomes a binary declaration with no platforms, the only files its packages: the release flow,
-        // the spool and publication then need no second shape. The library text itself is kept for the refusals above.
-        let binary = if let Some(library) = &library {
-            Some(BinaryDecl {
-                name: library.name.clone(),
-                kind: "binary".to_owned(),
-                version: library.version.clone(),
-                platforms: Vec::new(),
-                supported: Vec::new(),
-                build: Build::Command(library.build.clone()),
-                cargo: None,
-                legs: Default::default(),
-                seal: None,
-                manifests: Vec::new(),
-                // The toolchain file is a draft-only asset: it rides from build to promote and leaves before the sums.
-                scratch: vec![crate::release::TOOLCHAIN_FILE.to_owned()],
-                receipts: Vec::new(),
-                receipt_identity: Vec::new(),
-                notes: library.notes.clone(),
-                inputs: library.inputs.clone(),
-                pins: Vec::new(),
-                artifacts: Default::default(),
-                channels: library.channels.clone(),
-                packages: library.packages.clone(),
-                homebrew: None,
-                scoop: None,
-                declared_product: library.declared_product,
-                product: None,
-                library: true,
-            })
+        let image = if kind == "image" {
+            let image: ImageDecl = value.clone().try_into().map_err(|err| {
+                Error::Refused(format!(
+                    "invalid image program {name} in release.toml: {err}"
+                ))
+            })?;
+            crate::image::validate(&image)?;
+            let image = of_image(image);
+            validate_binary(&image)?;
+            Some(image)
         } else {
-            binary
+            None
         };
+        // A library or an image becomes a binary declaration with no platforms: the release flow and publication then
+        // need no second shape. The library text itself is kept for the refusals above.
+        let binary = library.as_ref().map(of_library).or(image).or(binary);
         programs.push(ProgramDecl {
             name: name.to_owned(),
             kind: kind.to_owned(),
@@ -759,7 +887,7 @@ fn build_with_pins(
     let several = programs.iter().filter(|p| p.binary.is_some()).count() > 1;
     for program in &mut programs {
         if let Some(binary) = &mut program.binary {
-            let what = if binary.library { "library" } else { "binary" };
+            let what = binary.kind_word();
             if several && binary.declared_product == Some(false) {
                 return Err(Error::Refused(format!(
                     "{what} program {}: product = false cannot be honoured beside several such programs: each is a product",
@@ -919,33 +1047,7 @@ fn validate_library(library: &LibraryDecl) -> Result<()> {
         )));
     }
     // The synthesized binary declaration is validated by the same channel and package rules as a binary's.
-    let synthesized = BinaryDecl {
-        name: name.clone(),
-        kind: "binary".to_owned(),
-        version: library.version.clone(),
-        platforms: Vec::new(),
-        supported: Vec::new(),
-        build: Build::Command(library.build.clone()),
-        cargo: None,
-        legs: Default::default(),
-        seal: None,
-        manifests: Vec::new(),
-        scratch: vec![crate::release::TOOLCHAIN_FILE.to_owned()],
-        receipts: Vec::new(),
-        receipt_identity: Vec::new(),
-        notes: library.notes.clone(),
-        inputs: library.inputs.clone(),
-        pins: Vec::new(),
-        artifacts: Default::default(),
-        channels: library.channels.clone(),
-        packages: library.packages.clone(),
-        homebrew: None,
-        scoop: None,
-        declared_product: library.declared_product,
-        product: None,
-        library: true,
-    };
-    crate::release::validate_library(&synthesized)
+    crate::release::validate_library(&of_library(library))
 }
 
 pub(crate) fn check_argv(argv: &[String], key: &str, name: &str) -> Result<()> {

@@ -3,6 +3,8 @@
 //! token only (the write token gets a 404, as on the real forge). An upload can be made to break off half way.
 #![allow(dead_code)]
 
+pub mod oci;
+
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -92,6 +94,8 @@ pub struct State {
     pub trees: BTreeMap<String, BTreeMap<String, String>>,
     /// Files of the repository `o/r` read as data (`.ci/release.toml`).
     pub repo_files: BTreeMap<String, Vec<u8>>,
+    /// Released files and the container registry (see [`oci`]).
+    pub oci: oci::Oci,
     /// Generic packages: `pkg/version/file` -> bytes.
     pub packages: BTreeMap<String, Vec<u8>>,
     /// crates.io: (name, version) -> sha256 of the .crate; and the uploads that were made.
@@ -265,6 +269,18 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
     let mut s = state.lock().unwrap();
     s.log.push(format!("{method} {path}"));
     let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if oci::serve(
+        &mut stream,
+        &mut s,
+        port,
+        &method,
+        path,
+        query,
+        &auth,
+        &body,
+    ) {
+        return;
+    }
     // The registries the fake serves besides the forge: their own credentials, their own paths.
     if let Some(rest) = path.strip_prefix("/crates-index/") {
         let lines: Vec<String> = s

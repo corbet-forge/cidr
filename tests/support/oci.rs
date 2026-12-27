@@ -1,0 +1,125 @@
+//! A stand-in container registry on the fake's socket: the base's repository (`base/...`, pulled by anybody) and the
+//! forge's own (`o/...`, pushed with the forge's token), each behind the token exchange a real registry asks for.
+//! `GET /files/<name>` serves the released files an image is made of. It only knows what the tests need.
+
+use super::{queried, respond, respond_with, State, WRITE};
+use std::net::TcpStream;
+
+/// The manifest and blobs of the registry, by `(repository, digest or tag)`.
+#[derive(Default)]
+pub struct Oci {
+    pub files: std::collections::BTreeMap<String, Vec<u8>>,
+    pub blobs: std::collections::BTreeMap<(String, String), Vec<u8>>,
+    pub manifests: std::collections::BTreeMap<(String, String), Vec<u8>>,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+fn status(stream: &mut TcpStream, code: u16, headers: &[(&str, String)]) {
+    respond_with(stream, code, headers, b"")
+}
+
+/// Answer a request for a released file or for the registry; `false` when the path is neither.
+#[allow(clippy::too_many_arguments)]
+pub fn serve(
+    stream: &mut TcpStream,
+    s: &mut State,
+    port: u16,
+    method: &str,
+    path: &str,
+    query: &str,
+    auth: &str,
+    body: &[u8],
+) -> bool {
+    if let Some(name) = path.strip_prefix("/files/") {
+        match s.oci.files.get(name) {
+            Some(bytes) => respond(stream, 200, bytes),
+            None => respond(stream, 404, b""),
+        }
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/v2/") else {
+        return false;
+    };
+    // `user:token` of the forge, as the `Basic` header carries it.
+    let login = format!(
+        "Basic {}",
+        cidf::url::base64(format!("o:{WRITE}").as_bytes())
+    );
+    if rest == "token" {
+        let scope = queried(query, "scope");
+        let repository = scope.split(':').nth(1).unwrap_or("").to_owned();
+        if repository.starts_with("o/") && auth != login {
+            status(stream, 401, &[]);
+        } else {
+            let token = format!("{{\"token\":\"t:{repository}\"}}");
+            respond(stream, 200, token.as_bytes());
+        }
+        return true;
+    }
+    let (repository, what, reference) = if let Some(at) = rest.find("/blobs/uploads/") {
+        (
+            &rest[..at],
+            "uploads",
+            &rest[at + "/blobs/uploads/".len()..],
+        )
+    } else if let Some((repository, reference)) = rest.split_once("/blobs/") {
+        (repository, "blobs", reference)
+    } else if let Some((repository, reference)) = rest.split_once("/manifests/") {
+        (repository, "manifests", reference)
+    } else {
+        respond(stream, 404, b"");
+        return true;
+    };
+    if auth != format!("Bearer t:{repository}") {
+        let challenge = format!(
+            "Bearer realm=\"http://127.0.0.1:{port}/v2/token\",service=\"fake\",scope=\"repository:{repository}:pull\""
+        );
+        status(stream, 401, &[("WWW-Authenticate", challenge)]);
+        return true;
+    }
+    let key = (repository.to_owned(), reference.to_owned());
+    match (method, what) {
+        ("GET", "blobs") => match s.oci.blobs.get(&key) {
+            Some(bytes) => respond(stream, 200, bytes),
+            None => respond(stream, 404, b""),
+        },
+        ("HEAD", "blobs") => {
+            let code = if s.oci.blobs.contains_key(&key) {
+                200
+            } else {
+                404
+            };
+            status(stream, code, &[]);
+        }
+        ("POST", "uploads") => {
+            s.next += 1;
+            let location = format!("/v2/{repository}/blobs/uploads/{}?state=x", s.next);
+            status(stream, 202, &[("Location", location)]);
+        }
+        ("PUT", "uploads") => {
+            let wanted = queried(query, "digest");
+            if digest(body) == wanted {
+                s.oci
+                    .blobs
+                    .insert((repository.to_owned(), wanted), body.to_vec());
+                status(stream, 201, &[]);
+            } else {
+                status(stream, 400, &[]);
+            }
+        }
+        ("GET", "manifests") => match s.oci.manifests.get(&key) {
+            Some(bytes) => respond(stream, 200, bytes),
+            None => respond(stream, 404, b""),
+        },
+        ("PUT", "manifests") => {
+            s.oci.manifests.insert(key, body.to_vec());
+            status(stream, 201, &[]);
+        }
+        _ => respond(stream, 405, b""),
+    }
+    true
+}

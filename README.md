@@ -49,7 +49,7 @@ Keys of `kind = "worker"`:
 | `output` | no | `.cloudflare/output/v1` | `build-output` only: the output directory, relative to `dir`. |
 | `output_worker` | no | `default` | `build-output` only: which Worker of the output (`workers/<name>`). |
 
-Unknown keys inside a `worker` program are refused. Programs of the `binary` and `library` kinds are described
+Unknown keys inside a `worker` program are refused. Programs of the `binary`, `library` and `image` kinds are described
 below and are not built by `cidr worker`; programs of any other kind are ignored and reported as
 `skipped: kind <kind> is not built by this version`. Schema must be `1`.
 
@@ -633,7 +633,7 @@ because a release asset is a file any workflow run of the repository can replace
 | Channels | Bytes from | Who can replace them | What binds them |
 | --- | --- | --- | --- |
 | `crates`, `npm`, `pypi`, `jsr`, `aur` (the package channels) | the build unit's spool, `--from DIR`: `packages.json` and the files it names, written by the credential-less build unit (`cidr release spool`) | only the build unit's account and root: the unit refuses a node owned by anybody else, writable by group or others, a symlink anywhere on the path, a file with more than one link | the manifest's digests, and the manifest's repository, program, version, tag and commit against the gated release |
-| `homebrew`, `scoop`, `deb`, `generic` (the binary channels) | the release's assets (a formula and a manifest name their digests; the Debian and the generic registry take the files) | any job token of the repository, so the next column is required | the commit status `release-sums/<tag>` must carry the digest of the `SHA256SUMS` fetched (every status of that context, at least one `success`) |
+| `homebrew`, `scoop`, `deb`, `generic`, `image` (the binary channels) | the release's assets (a formula and a manifest name their digests; the Debian and the generic registry take the files) | any job token of the repository, so the next column is required | the commit status `release-sums/<tag>` must carry the digest of the `SHA256SUMS` fetched (every status of that context, at least one `success`) |
 
 `generic` is for a program that is fetched without a login while its repository stays private: only the release's own files
 become readable. A registry file is never replaced: the same bytes are done, other bytes stop that file. What the registry
@@ -937,6 +937,54 @@ all, and the journal records each attempt that was made. Already-published packa
 (the crates index `cksum`, npm's `dist.integrity`): the same bytes are "already there, same bytes". Publication uses only
 the credential files the publish unit reads today (`crates-io`, `npm`, `pypi`, `jsr`, `aur-push`); no new credential is
 introduced.
+
+## Image programs: `cidr release` with `kind = "image"`
+
+An `image` program puts files that are already released on top of a named base and releases the result as a container
+image in the OCI format, pushed to the forge's own registry. There is no Dockerfile, no container engine, no build
+command and no shell: `cidr release build` writes the image itself, so the same table gives the same digest.
+
+```toml
+schema = 1
+
+[[program]]
+name = "server"                    # the image: <forge>/<owner>/server:<version>
+kind = "image"
+version = "Cargo.toml"             # as a binary's; the version is the tag
+base = "registry.example.org/distroless/cc@sha256:<64 hex>"   # by digest only
+platform = "linux-x86_64"          # optional; or linux-arm64
+command = ["/usr/bin/server"]      # the start command (argv)
+user = "65532:65532"               # who the container runs as
+files = [
+  { url = "https://forge.example.org/o/r/releases/download/v{version}/server-v{version}-linux-x86_64",
+    version = "1.2.0", sha256 = "<64 hex>", path = "/usr/bin/server", executable = true },
+]
+# notes, inputs and product as for a binary program
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `name`, `kind` | yes | The image's name on the registry (lower-case letters and digits, joined by `.`, `_`, `-`); `kind = "image"`. |
+| `version` | yes | The version file, as for a binary. |
+| `base` | yes | `<host>/<repository>@sha256:<hex>`: an image, or an index of which the `platform`'s image is taken. |
+| `platform` | no | `linux-x86_64` (default) or `linux-arm64`. |
+| `command`, `user` | yes | The image's entry point (the base's default arguments are removed) and user. Its environment and working directory stay. |
+| `files` | yes | Each file: `url` (`{version}` is the file's own `version`), `version`, `sha256`, `path` in the image, `executable` (mode 0755, else 0644). |
+
+* The files and the base are read **without a login**: the files must be public releases, the base a registry that hands
+  anybody a pull token. A file whose bytes do not have the named `sha256` is refused.
+* The release's assets are `image-manifest.json`, `image-config.json` and `image-layer.tar.gz`, beside
+  `release-record.json` and `SHA256SUMS`. **The image digest is the line of `image-manifest.json` in `SHA256SUMS`.** The
+  base's layers are not in the release.
+* The one layer holds the files only, sorted by path, with time 0, owner 0 and no directory entries (missing
+  directories are made when the layer is unpacked, so the base's own directory modes stay). A path twice, a path that is
+  also a directory of another, and a `.wh.` name (a deletion in a layer) are refused.
+* `cidr release publish` pushes it (the channel `image`, implied by the kind): the permit must list `image` for the
+  repository, the credential is `forge-write`, and the commit status `release-sums/<tag>` must cover the release's
+  files, as for the other binary channels. The base's layers are copied from the base's registry by digest. The tag is
+  the version and is never moved: the same manifest under it is done, another one stops the destination. A blob the
+  registry holds is not sent again, so a push that stopped half way is completed by the next start. `--forge` must be
+  the address the forge calls itself: its token is given to no other one.
 
 ## The release chain on a host: `cidr release chain`
 

@@ -1435,6 +1435,23 @@ pub fn library_files(job: &Job) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// The files a release holds when its program names them all: a library's packages (and cidr's draft-only toolchain
+/// file), an image's three. `None` for a binary, whose build may leave more than its artifacts.
+fn exact_files(job: &Job) -> Result<Option<Vec<String>>> {
+    Ok(if job.config.library {
+        Some(library_files(job)?)
+    } else if job.config.image.is_some() {
+        Some(
+            crate::image::ASSETS
+                .iter()
+                .map(|n| (*n).to_owned())
+                .collect(),
+        )
+    } else {
+        None
+    })
+}
+
 /// [`library_files`]' check on what `collect` found: exactly the declared package files and the toolchain file.
 fn require_library_files(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<()> {
     let expected = library_files(job)?;
@@ -1461,6 +1478,16 @@ fn require_library_files(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result
 fn require_built_assets(job: &Job, files: &BTreeMap<String, PathBuf>) -> Result<()> {
     if job.config.library {
         return require_library_files(job, files);
+    }
+    if job.config.image.is_some() {
+        let held: Vec<&str> = files.keys().map(String::as_str).collect();
+        if held != crate::image::ASSETS {
+            return Err(refused(format!(
+                "an image release holds exactly {}, the build left {}",
+                crate::image::ASSETS.join(", "),
+                held.join(", ")
+            )));
+        }
     }
     for platform in &job.plan.platforms {
         if job.config.legs.contains_key(super::os_of(platform)) {
@@ -1523,16 +1550,25 @@ pub fn build_files_with(
         .config
         .library
         .then(|| toolchain_of(&job.repo, &argv, &job.runtime));
-    if !job.run_build_command(&argv, &extra)? {
-        return Ok(false);
+    match &job.config.image {
+        // An image is put together by cidr itself: no command of the repository runs.
+        Some(image) => {
+            crate::image::build(image, crate::net::transport(crate::net::PAUSE), &files_dir)?
+        }
+        None if !job.run_build_command(&argv, &extra)? => return Ok(false),
+        None => {}
     }
     if let Some(toolchain) = &toolchain {
         write_toolchain(&files_dir, toolchain)?;
     }
     let files = collect(&files_dir)?;
     require_built_assets(&job, &files)?;
-    let needles = super::paths::Needles::new(&job.repo, |name| std::env::var_os(name));
-    super::paths::require_no_build_paths(&files, &needles)?;
+    // An image's files were built and checked by their own releases, elsewhere; a path there that looks like one of this
+    // machine would be a false alarm, and cidr writes no path of this machine into the image.
+    if job.config.image.is_none() {
+        let needles = super::paths::Needles::new(&job.repo, |name| std::env::var_os(name));
+        super::paths::require_no_build_paths(&files, &needles)?;
+    }
     fs::write(out.join("files.sums"), sums_text(&snapshot(&files_dir)?))?;
     write_json(
         &out.join("build.json"),
@@ -1553,6 +1589,9 @@ pub fn build_files_with(
 /// The argv of the program's build: the declared command, or this cidr with the built-in's arguments.
 fn build_argv(job: &Job) -> Result<Vec<String>> {
     let config = &job.config;
+    if config.image.is_some() {
+        return Ok(Vec::new());
+    }
     if let crate::decl::Build::Command(argv) = &config.build {
         return Ok(argv.clone());
     }
@@ -1995,23 +2034,20 @@ fn verify_public(
             "the {SUMS} of {public} does not cover its files"
         )));
     }
-    if job.config.library {
-        // A repeat must still hold exactly the declared package files.
+    if let Some(wanted) = exact_files(job)? {
+        // A repeat must still hold exactly the release's files.
         let names: Vec<String> = release.files.iter().map(|f| f.name.clone()).collect();
-        for name in library_files(job)? {
-            if name != TOOLCHAIN_FILE && !names.contains(&name) {
+        for name in &wanted {
+            if name != TOOLCHAIN_FILE && !names.contains(name) {
                 return Err(refused(format!(
-                    "the public release {public} does not hold {name}, a package file of this library release"
+                    "the public release {public} does not hold {name}, a file of this release"
                 )));
             }
         }
         for name in &names {
-            if name != SUMS
-                && name != RECORD
-                && !library_files(job)?.iter().any(|expected| expected == name)
-            {
+            if name != SUMS && name != RECORD && !wanted.contains(name) {
                 return Err(refused(format!(
-                    "the public release {public} holds {name}, which this library release does not"
+                    "the public release {public} holds {name}, which this release does not"
                 )));
             }
         }
@@ -2093,28 +2129,25 @@ pub fn stage(repo: &Path, program: Option<&str>, work: &Path, forge: &Forge) -> 
             }
         }
     }
-    if job.config.library {
-        // The draft must hold exactly the declared package files and the toolchain file, nothing else.
+    if let Some(wanted) = exact_files(&job)? {
+        // The draft must hold exactly the release's files, nothing else.
         let held: Vec<&str> = draft
             .release()
             .files
             .iter()
             .map(|file| file.name.as_str())
             .collect();
-        for name in library_files(&job)? {
+        for name in &wanted {
             if !held.contains(&name.as_str()) {
                 return Err(refused(format!(
-                    "the draft does not hold {name}, a package file of this library release: nothing is promoted"
+                    "the draft does not hold {name}, a file of this release: nothing is promoted"
                 )));
             }
         }
         for name in &held {
-            if !library_files(&job)?
-                .iter()
-                .any(|expected| expected == *name)
-            {
+            if !wanted.iter().any(|expected| expected == *name) {
                 return Err(refused(format!(
-                    "the draft holds {name}, which this library release does not: the assets are exactly the declared package files"
+                    "the draft holds {name}, which this release does not: the assets are exactly the declared files"
                 )));
             }
         }
@@ -2370,7 +2403,7 @@ pub fn preflight_command(
 ) -> Result<ExitCode> {
     let job = Job::load(repo, program, commit)?;
     preflight(&job, forge)?;
-    if job.config.library {
+    if !job.config.has_platforms() {
         println!("{} may proceed. It has no platforms.", describe(&job));
     } else {
         println!(
