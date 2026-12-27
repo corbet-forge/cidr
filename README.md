@@ -458,6 +458,10 @@ the staged draft's manifests, it does not build) is not wrapped. `CCID_SCRATCH_R
 runner slot provides, is allowlisted too, so the job scratch of a check a build runs lands there and not under a
 world-writable `/tmp`.
 
+Known limit: `seal`, and a leg's command, run as their own steps of a job whose other steps hold the token (`stage`,
+`promote`, `leg fetch`, `leg put`). Code they run could reach a later step of that job (through `GITHUB_ENV` or
+`GITHUB_PATH`, the fetched binary, or a process left behind). `build` and `upload` are separate jobs and do not share this.
+
 Removing a variable from a child's environment is not isolation: a child of the same user reads its parent's initial
 environment (`/proc/<pid>/environ`). So the process that runs repository code never holds the token, and the command it
 runs gets an **allowlisted** environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`,
