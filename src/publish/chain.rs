@@ -553,15 +553,7 @@ fn signature_of(text: &str) -> super::gates::Signature {
 }
 
 fn http_client() -> std::sync::Arc<dyn Http> {
-    std::sync::Arc::new(cidf::http::Retry::new(
-        cidf::http::Client::with(cidf::http::Settings {
-            user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
-            timeout: std::time::Duration::from_secs(3_600),
-            limit: u64::MAX,
-            ..cidf::http::Settings::default()
-        }),
-        std::time::Duration::from_secs(20),
-    ))
+    crate::net::transport(crate::net::PAUSE)
 }
 
 /// An in-process run that failed: the error is printed as `main` would print it, and the code is 1.
@@ -1222,11 +1214,7 @@ fn failed_mode(
 
 /// Run the chain from the environment, as the units invoke it: refusals print `release-chain: REFUSED: ...` and exit 2.
 pub fn run_from_env(mode: &str, commit: &str) -> ExitCode {
-    let http = cidf::http::Client::with(cidf::http::Settings {
-        user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
-        timeout: std::time::Duration::from_secs(30),
-        ..cidf::http::Settings::default()
-    });
+    let http = crate::net::transport(crate::net::PAUSE);
     match execute(mode, commit, &|name| std::env::var(name).ok(), &http) {
         Ok(code) => code,
         Err(Refused(message)) => {

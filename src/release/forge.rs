@@ -7,7 +7,7 @@
 //! `CIDR_RELEASE_RETRY_DELAY` (seconds) sets the pause between repeated attempts.
 use crate::{Error, Result};
 use cidf::draft::Draft;
-use cidf::http::{Client, Http, Method, Request, Retry, Settings};
+use cidf::http::{Http, Method, Request};
 use cidf::{Api, Kind, RepoId, StatusState, Token};
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,9 +62,6 @@ pub fn require_tokenless() -> Result<()> {
     }
     Ok(())
 }
-
-/// The seconds one exchange with the forge may take: a release file is large and the uplink slow.
-const EXCHANGE_TIMEOUT: u64 = 3_600;
 
 /// The release API of one repository on one forge.
 pub struct Forge {
@@ -125,21 +122,13 @@ impl Forge {
         let delay = variable("CIDR_RELEASE_RETRY_DELAY")
             .and_then(|value| value.parse().ok())
             .map_or(Duration::from_secs(20), Duration::from_secs);
-        let http = Retry::new(
-            Client::with(Settings {
-                user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
-                timeout: Duration::from_secs(EXCHANGE_TIMEOUT),
-                limit: u64::MAX,
-                ..Settings::default()
-            }),
-            delay,
-        );
+        let http = crate::net::transport(delay);
         Forge::with_http(
             &server,
             &repository,
             &token,
             read_token.as_deref(),
-            Arc::new(http),
+            http,
             delay,
         )
     }

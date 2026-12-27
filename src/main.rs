@@ -279,15 +279,7 @@ fn signature_arg(text: &str) -> cidr::Result<cidr::publish::gates::Signature> {
 }
 
 fn http_client() -> std::sync::Arc<dyn cidf::http::Http> {
-    std::sync::Arc::new(cidf::http::Retry::new(
-        cidf::http::Client::with(cidf::http::Settings {
-            user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
-            timeout: std::time::Duration::from_secs(3_600),
-            limit: u64::MAX,
-            ..cidf::http::Settings::default()
-        }),
-        std::time::Duration::from_secs(20),
-    ))
+    cidr::net::transport(cidr::net::PAUSE)
 }
 
 /// The command of the fetch unit: the gates that need the forge, with its read credential if it has one, and the gated commit.
@@ -516,15 +508,7 @@ fn publish_release(args: PublishArgs) -> cidr::Result<std::process::ExitCode> {
         identity,
         run: format!("{}-{}", cidr::publish::unix_now(), std::process::id()),
     };
-    let http = std::sync::Arc::new(cidf::http::Retry::new(
-        cidf::http::Client::with(cidf::http::Settings {
-            user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
-            timeout: Duration::from_secs(3_600),
-            limit: u64::MAX,
-            ..cidf::http::Settings::default()
-        }),
-        Duration::from_secs(20),
-    ));
+    let http = cidr::net::transport(cidr::net::PAUSE);
     // Before the credentials directory is even looked at.
     options.check_addresses()?;
     let report = cidr::publish::run(&options, &Credentials::from_env()?, http)?;
@@ -794,15 +778,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                         &repo,
                         &token,
                         None,
-                        std::sync::Arc::new(cidf::http::Retry::new(
-                            cidf::http::Client::with(cidf::http::Settings {
-                                user_agent: concat!("cidr/", env!("CARGO_PKG_VERSION")).to_owned(),
-                                timeout: std::time::Duration::from_secs(3_600),
-                                limit: u64::MAX,
-                                ..cidf::http::Settings::default()
-                            }),
-                            std::time::Duration::from_secs(20),
-                        )),
+                        cidr::net::transport(cidr::net::PAUSE),
                         std::time::Duration::from_secs(20),
                     )?;
                     cidr::deliver::publish(&forge, &out, &program, &commit)?;

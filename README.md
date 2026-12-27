@@ -426,6 +426,13 @@ The binary is the package's only one, else the one named as the program. With `p
 those arguments, with no variable of the job and for at most 20 seconds: it must end with 0, and when the only argument is
 `--version` its output must hold the released version. Without it the log says `built, never started`.
 
+### A connection which goes silent
+
+No transfer has a limit on how long it takes, only on silence. A connection attempt has 30 s. A read which gets no byte
+for 60 s is given up and asked again on a new connection, from the start. An exchange which sends gets 300 s, for what
+is written and not yet gone over the line looks like silence; an upload looks whether the file is there before it sends
+it again. After five attempts the command ends with the failure.
+
 ### Where the token lives
 
 The forge token exists only in the steps that are cidr's own code. A step that runs the repository's code (the build

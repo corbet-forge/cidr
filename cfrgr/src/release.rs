@@ -336,8 +336,11 @@ impl Uploader for Curl {
             "--globoff",
             "--connect-timeout",
             "10",
-            "--max-time",
-            "850",
+            // no byte for 60 s: given up; bytes which move may take as long as they need
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "60",
             "--proto",
             "=https",
             "--variable",

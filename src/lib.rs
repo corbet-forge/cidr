@@ -4,6 +4,7 @@
 pub mod decl;
 pub mod deliver;
 pub mod fixture;
+pub mod net;
 pub mod publish;
 pub mod release;
 pub mod store;

@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use crate::worker::pack::sha256_hex;
 use crate::{validate_commit, Error, Result};
@@ -95,14 +94,7 @@ impl ForgejoStore {
         }
         let forge = cidf::Forge::new(cidf::Kind::Forgejo, forge.trim_end_matches('/'))
             .map_err(|err| Error::Refused(format!("forge address: {err}")))?;
-        // A release may be larger than the client's default response cap; the size is the release's own.
-        let http = std::sync::Arc::new(
-            cidf::http::Client::new(
-                concat!("cidr/", env!("CARGO_PKG_VERSION")),
-                Duration::from_secs(300),
-            )
-            .with_limit(u64::MAX),
-        );
+        let http = crate::net::transport(crate::net::PAUSE);
         let api = cidf::connect(forge, http, Some(cidf::Token::new(token.into())));
         Ok(Self {
             owner: owner.to_owned(),
