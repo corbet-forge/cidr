@@ -3,10 +3,10 @@
 //! Called by [`super::build`]. It reads nothing and asks nobody, and it holds no time, owner or name of the machine, so
 //! that the same input gives the same bytes and therefore the same digest.
 
-use super::{digest_of, is_digest};
+use super::{digest_of, image_path, is_digest};
 use crate::{Error, Result};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
@@ -78,6 +78,50 @@ pub fn layers(manifest: &Value) -> Result<Vec<(String, String, u64)>> {
         .collect()
 }
 
+/// The files of a `.tar.gz`, below `directory` (without a leading `/`). A file is executable when the archive says so for
+/// its owner; its directories are not taken, as [`tar_of`] writes none. Anything else in it (a link, a device), a path
+/// that leaves the directory and an archive without a file are refused.
+pub fn unpack(directory: &str, archive: &[u8]) -> Result<Vec<File>> {
+    let mut files = Vec::new();
+    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(archive));
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let bytes = entry.path_bytes().into_owned();
+        let name = std::str::from_utf8(&bytes)
+            .map_err(|_| {
+                refused(format!(
+                    "the archive of /{directory} has a name that is no text"
+                ))
+            })?
+            .to_owned();
+        match entry.header().entry_type() {
+            tar::EntryType::Directory => continue,
+            tar::EntryType::Regular => {}
+            other => {
+                return Err(refused(format!(
+                "{name:?} in the archive of /{directory} is a {other:?}: only files are unpacked"
+            )))
+            }
+        }
+        let inside = name.strip_prefix("./").unwrap_or(&name);
+        let path = image_path(&format!("/{directory}/{inside}"))?.to_owned();
+        let executable = entry.header().mode()? & 0o100 != 0;
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        files.push(File {
+            path,
+            bytes,
+            executable,
+        });
+    }
+    if files.is_empty() {
+        return Err(refused(format!(
+            "the archive of /{directory} holds no file"
+        )));
+    }
+    Ok(files)
+}
+
 /// A tar of the files in the order of their paths, with fixed time, owner and modes. Parent directories are not listed:
 /// whoever unpacks the layer makes the missing ones, and a listed one would overwrite the base's own modes.
 fn tar_of(mut files: Vec<File>) -> Result<Vec<u8>> {
@@ -111,9 +155,20 @@ pub fn assemble(base: &BaseImage, files: Vec<File>, start: &Start) -> Result<Mad
             config["os"], config["architecture"], start.architecture
         )));
     }
+    let below = layers(&base.manifest)?;
+    if config["rootfs"]["type"] != "layers" {
+        return Err(refused("the base's configuration has no rootfs of layers"));
+    }
     let diff_ids = config["rootfs"]["diff_ids"]
         .as_array_mut()
         .ok_or_else(|| refused("the base's configuration lists no rootfs.diff_ids"))?;
+    if diff_ids.len() != below.len() {
+        return Err(refused(format!(
+            "the base's manifest has {} layers, its configuration {}",
+            below.len(),
+            diff_ids.len()
+        )));
+    }
     diff_ids.push(json!(digest_of(&tar)));
     config["created"] = json!(EPOCH);
     if let Some(history) = config["history"].as_array_mut() {
@@ -133,7 +188,7 @@ pub fn assemble(base: &BaseImage, files: Vec<File>, start: &Start) -> Result<Mad
     let config = serde_json::to_vec(&config)?;
 
     let mut all = Vec::new();
-    for (media, digest, size) in layers(&base.manifest)? {
+    for (media, digest, size) in below {
         all.push(json!({"mediaType": layer_type(&media)?, "digest": digest, "size": size}));
     }
     all.push(json!({"mediaType": OCI_LAYER, "digest": digest_of(&layer), "size": layer.len()}));

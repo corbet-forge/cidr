@@ -627,6 +627,14 @@ pub fn run(options: &Options, creds: &Credentials, http: Arc<dyn Http>) -> Resul
             ))
         })?
         .clone();
+    // Asked again here: the repository may have become private since its release was made.
+    if let Some(image) = &config.image {
+        let private = forge
+            .api
+            .repository(&forge.repo)?
+            .is_none_or(|repository| repository.private);
+        crate::image::check_visibility(image, private)?;
+    }
     // A library record must name exactly the table's packages, in declaration order, and hold exactly their files.
     if config.library {
         let declared: Vec<(String, String, String)> = config

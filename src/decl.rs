@@ -261,6 +261,10 @@ pub struct ImageDecl {
     pub user: String,
     /// The released files that go into the image.
     pub files: Vec<ImageFile>,
+    /// `"owner"`: the forge shows an image to everybody who may see its OWNER, also when the repository is private. Only
+    /// a private repository has to say it, see [`crate::image::check_visibility`].
+    #[serde(default)]
+    pub visibility: Option<String>,
     /// A file of the repository whose text is the body of the release, as a binary program's `notes`.
     #[serde(default)]
     pub notes: Option<String>,
@@ -276,17 +280,21 @@ pub struct ImageDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageFile {
-    /// Where the released file is read without a login; `{version}` stands for `version` below.
+    /// Where the released file is read; `{version}` stands for `version` below. A file on the release's own forge may
+    /// belong to a private repository the runner's read credential sees; any other is read without a login.
     pub url: String,
     /// The released version of the file.
     pub version: String,
     /// What its bytes must hash to, 64 lower-case hex digits.
     pub sha256: String,
-    /// Its absolute path inside the image.
+    /// Its absolute path inside the image; of an unpacked archive the directory its files go below.
     pub path: String,
     /// Mode 0755 when true, else 0644.
     #[serde(default)]
     pub executable: bool,
+    /// The file is a `.tar.gz` whose files (not itself) go into the image, each with the mode the archive gives it.
+    #[serde(default)]
+    pub unpack: bool,
 }
 
 fn default_platform() -> String {

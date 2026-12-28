@@ -810,6 +810,13 @@ pub fn preflight(job: &Job, forge: &Forge) -> Result<()> {
     // the release is public.
     binding::context(&job.public_tag())?;
     require_current(forge, job)?;
+    if let Some(image) = &job.config.image {
+        let repository = forge
+            .api
+            .repository(&forge.repo)?
+            .ok_or_else(|| failed("the forge does not show this repository"))?;
+        crate::image::check_visibility(image, repository.private)?;
+    }
     if let Some(input) = inputs::unmatched_in_checkout(&job.config.inputs, &job.repo)? {
         return Err(refused(format!(
             "`inputs` names {input:?}, which is no file of the source"
@@ -851,6 +858,9 @@ struct BuildInfo {
     program: String,
     version: String,
     commit: String,
+    /// The image is put together by `upload`: a file of it cannot be read without a login, and the build holds none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    image_later: bool,
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -1550,10 +1560,17 @@ pub fn build_files_with(
         .config
         .library
         .then(|| toolchain_of(&job.repo, &argv, &job.runtime));
+    let mut image_later = false;
     match &job.config.image {
         // An image is put together by cidr itself: no command of the repository runs.
         Some(image) => {
-            crate::image::build(image, crate::net::transport(crate::net::PAUSE), &files_dir)?
+            let http = crate::net::transport(crate::net::PAUSE);
+            if let crate::image::Built::NeedsLogin(url) =
+                crate::image::build(image, http, None, &files_dir)?
+            {
+                eprintln!("cidr release: {url} is not there without a login: `upload` puts the image together");
+                image_later = true;
+            }
         }
         None if !job.run_build_command(&argv, &extra)? => return Ok(false),
         None => {}
@@ -1561,8 +1578,13 @@ pub fn build_files_with(
     if let Some(toolchain) = &toolchain {
         write_toolchain(&files_dir, toolchain)?;
     }
-    let files = collect(&files_dir)?;
-    require_built_assets(&job, &files)?;
+    let files = if image_later {
+        BTreeMap::new()
+    } else {
+        let files = collect(&files_dir)?;
+        require_built_assets(&job, &files)?;
+        files
+    };
     // An image's files were built and checked by their own releases, elsewhere; a path there that looks like one of this
     // machine would be a false alarm, and cidr writes no path of this machine into the image.
     if job.config.image.is_none() {
@@ -1576,6 +1598,7 @@ pub fn build_files_with(
             program: job.config.name.clone(),
             version: job.plan.version.to_string(),
             commit: job.sha.clone(),
+            image_later,
         },
     )?;
     eprintln!(
@@ -1626,8 +1649,8 @@ fn build_argv(job: &Job) -> Result<Vec<String>> {
 }
 
 /// The files of a build directory, after checking that they are what `build` left: the commit, the program and the
-/// version it was built for, and exactly the files and sums it recorded.
-fn checked_build(job: &Job, from: &Path) -> Result<BTreeMap<String, PathBuf>> {
+/// version it was built for, and exactly the files and sums it recorded; `None` for an image left to `upload`.
+fn checked_build(job: &Job, from: &Path) -> Result<Option<BTreeMap<String, PathBuf>>> {
     let info: BuildInfo = read_json(&from.join("build.json"))?;
     if info.commit != job.sha
         || info.program != job.config.name
@@ -1644,6 +1667,10 @@ fn checked_build(job: &Job, from: &Path) -> Result<BTreeMap<String, PathBuf>> {
             job.sha
         )));
     }
+    // Whatever lies there is of an `upload` that stopped while it put the image together: it starts from nothing again.
+    if info.image_later {
+        return Ok(None);
+    }
     let files_dir = from.join("files");
     let held = sums_text(&snapshot(&files_dir)?);
     let recorded = fs::read_to_string(from.join("files.sums"))
@@ -1656,16 +1683,56 @@ fn checked_build(job: &Job, from: &Path) -> Result<BTreeMap<String, PathBuf>> {
     }
     let files = collect(&files_dir)?;
     require_built_assets(job, &files)?;
-    Ok(files)
+    Ok(Some(files))
+}
+
+/// Put together the image [`build_files_with`] left to this step, because a file of it is private: with the read
+/// credential of the runner, given to this forge alone. No code of the repository runs here. What is left in `from` is
+/// what a build that could read everything would have left, so that the step can be started again.
+fn build_image_later(job: &Job, from: &Path, forge: &Forge) -> Result<()> {
+    let image = job
+        .config
+        .image
+        .as_ref()
+        .ok_or_else(|| refused(format!("{} is not an image program", job.config.name)))?;
+    let login = forge.file_login().ok_or_else(|| {
+        refused(
+            "a file of the image cannot be read without a login, and this step has no read credential \
+             (CIDR_FORGE_READ_TOKEN_FILE, or forgejo-ci-read of the credentials directory)",
+        )
+    })?;
+    let files_dir = from.join("files");
+    fs::remove_dir_all(&files_dir)?;
+    fs::create_dir(&files_dir)?;
+    // With a login every answer but the file itself is an error, so an image is what comes back.
+    crate::image::build(image, forge.transport(), Some(&login), &files_dir)?;
+    fs::write(from.join("files.sums"), sums_text(&snapshot(&files_dir)?))?;
+    let record = from.join("build.json");
+    let mut info: BuildInfo = read_json(&record)?;
+    info.image_later = false;
+    // The record last and in one move: until it says so, the next start puts the image together again.
+    let next = from.join("build.json.new");
+    write_json(&next, &info)?;
+    fs::rename(&next, &record)?;
+    Ok(())
 }
 
 /// `cidr release upload --from DIR`: preflight, then the draft with every file of a build, size-checked and resumable.
 /// The only code that runs here is cidr's own, on files whose sums it has checked.
 pub fn upload(repo: &Path, program: Option<&str>, from: &Path, forge: &Forge) -> Result<ExitCode> {
     let job = Job::load(repo, program, None)?;
-    let files = checked_build(&job, from)?;
+    // The files are judged before the forge is asked anything. An image left to this step has none yet: the forge is
+    // asked first whether the release may be made at all.
+    let built = checked_build(&job, from)?;
     eprintln!("cidr release: {}", describe(&job));
     preflight(&job, forge)?;
+    let files = match built {
+        Some(files) => files,
+        None => {
+            build_image_later(&job, from, forge)?;
+            checked_build(&job, from)?.ok_or_else(|| failed("the image was not put together"))?
+        }
+    };
     let mut draft = forge.ensure_draft(
         &job.config.draft_prefix(),
         &job.sha,

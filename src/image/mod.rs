@@ -12,6 +12,7 @@ use crate::publish::require_https;
 use crate::worker::pack::sha256_hex;
 use crate::{Error, Result};
 use cidf::http::{Http, Method, Request};
+use std::collections::BTreeSet;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -133,7 +134,7 @@ pub fn image_path(path: &str) -> Result<&str> {
     let plain = !inside.is_empty()
         && !inside.ends_with('/')
         && !inside.contains("//")
-        && !inside.chars().any(char::is_control)
+        && !inside.chars().any(|c| c.is_control() || c == '\\')
         && inside.split('/').all(|part| part != "." && part != "..")
         && Path::new(inside)
             .components()
@@ -145,6 +146,42 @@ pub fn image_path(path: &str) -> Result<&str> {
     } else {
         Err(wrong())
     }
+}
+
+/// Add a file's path to those of the image: refused when it is there already, or when one of the two would have to be a
+/// file and a directory at once.
+fn add_path(paths: &mut BTreeSet<String>, path: &str) -> Result<()> {
+    if paths.contains(path) {
+        return Err(refused(format!("the path \"/{path}\" is named twice")));
+    }
+    let above = path
+        .match_indices('/')
+        .any(|(at, _)| paths.contains(&path[..at]));
+    let directory = format!("{path}/");
+    let below = paths
+        .range(directory.clone()..)
+        .next()
+        .is_some_and(|next| next.starts_with(&directory));
+    if above || below {
+        return Err(refused(format!(
+            "the path \"/{path}\" is both a file and a directory"
+        )));
+    }
+    paths.insert(path.to_owned());
+    Ok(())
+}
+
+/// Refuse the image of a private repository whose table does not say that it knows who will see it: a forge gives an
+/// image the visibility of its owner, so below a public organisation anybody can pull what a private repository holds.
+pub fn check_visibility(image: &ImageDecl, private_repository: bool) -> Result<()> {
+    if private_repository && image.visibility.is_none() {
+        return Err(refused(format!(
+            "image program {}: the repository is private, but its image is as visible as its OWNER: below a public \
+             organisation anybody can pull it without a login. If that is meant, the table says `visibility = \"owner\"`",
+            image.name
+        )));
+    }
+    Ok(())
 }
 
 /// The table's own rules for an `image` program: everything that can be refused without asking anybody.
@@ -173,22 +210,24 @@ pub fn validate(image: &ImageDecl) -> Result<()> {
     if image.files.is_empty() {
         return Err(wrong("files is empty".into()));
     }
-    let mut paths: Vec<&str> = Vec::new();
+    if let Some(other) = image.visibility.as_deref().filter(|v| *v != "owner") {
+        return Err(wrong(format!(
+            "visibility {other:?} is not one: \"owner\" is the only one a forge's registry has"
+        )));
+    }
+    let mut paths = BTreeSet::new();
     for file in &image.files {
         let inside = image_path(&file.path).map_err(|e| wrong(e.to_string()))?;
-        for other in &paths {
-            let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
-            if *other == inside {
-                return Err(wrong(format!("the path {:?} is named twice", file.path)));
-            }
-            if below(other, inside) || below(inside, other) {
-                return Err(wrong(format!(
-                    "the path {:?} is both a file and a directory",
-                    file.path
-                )));
-            }
+        if file.unpack && file.executable {
+            return Err(wrong(format!(
+                "{:?} is unpacked: its files have the modes of the archive, not `executable`",
+                file.path
+            )));
         }
-        paths.push(inside);
+        // What an archive puts below its directory is known when it is here: `build` checks all paths again.
+        if !file.unpack {
+            add_path(&mut paths, inside).map_err(|e| wrong(e.to_string()))?;
+        }
         if file.version.is_empty() {
             return Err(wrong(format!("the file {:?} names no version", file.path)));
         }
@@ -204,35 +243,88 @@ pub fn validate(image: &ImageDecl) -> Result<()> {
     Ok(())
 }
 
-/// Fetch every named file (without any login: released files are read as anybody reads them) and the base's manifest and
-/// configuration, and write [`ASSETS`] into `out`. The same table gives the same bytes. An error means nothing to
-/// publish: a file or the base could not be read, or its bytes are not the ones the table names.
-pub fn build(image: &ImageDecl, http: Arc<dyn Http>, out: &Path) -> Result<()> {
+/// The login released files of one forge are read with, and that forge's address: it is given to no other one.
+pub struct Login {
+    pub origin: String,
+    pub authorization: String,
+}
+
+/// How [`build`] ended without an error.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Built {
+    /// [`ASSETS`] are written.
+    Image,
+    /// Nothing is written: the file at this address is not there for a reader without a login. The step that holds the
+    /// read credential puts the image together ([`crate::release::flow::upload`]).
+    NeedsLogin(String),
+}
+
+/// The bytes of one named file, checked against the table; `None` when there was no login and the answer says that one
+/// could help (a forge hides a private file as "not found").
+fn fetch(
+    file: &crate::decl::ImageFile,
+    http: &dyn Http,
+    login: Option<&Login>,
+) -> Result<Option<Vec<u8>>> {
+    let url = address(&file.url, &file.version);
+    let request = Request::new(Method::Get, url.as_str());
+    let request = match login {
+        Some(login) if cidf::url::origin(&url) == cidf::url::origin(&login.origin) => {
+            request.header("Authorization", login.authorization.as_str())
+        }
+        _ => request,
+    };
+    let answer = http
+        .send(&request)
+        .map_err(|error| Error::Failed(format!("GET {url}: {error}")))?;
+    if login.is_none() && matches!(answer.status, 401 | 403 | 404) {
+        return Ok(None);
+    }
+    if answer.status != 200 {
+        return Err(Error::Failed(format!(
+            "GET {url}: answered {}",
+            answer.status
+        )));
+    }
+    let found = sha256_hex(&answer.body);
+    if found != file.sha256 {
+        return Err(refused(format!(
+            "{url} has the sha256 {found}, the table names {}",
+            file.sha256
+        )));
+    }
+    Ok(Some(answer.body))
+}
+
+/// Fetch every named file and the base's manifest and configuration, and write [`ASSETS`] into `out`. The same table
+/// gives the same bytes. The base is read without a login, and so are the files unless `login` is of their forge. An
+/// error means nothing to publish: a file or the base could not be read, or its bytes are not the ones the table names.
+pub fn build(
+    image: &ImageDecl,
+    http: Arc<dyn Http>,
+    login: Option<&Login>,
+    out: &Path,
+) -> Result<Built> {
     validate(image)?;
     let mut files = Vec::new();
     for file in &image.files {
-        let url = address(&file.url, &file.version);
-        let answer = http
-            .send(&Request::new(Method::Get, url.as_str()))
-            .map_err(|error| Error::Failed(format!("GET {url}: {error}")))?;
-        if answer.status != 200 {
-            return Err(Error::Failed(format!(
-                "GET {url}: answered {}",
-                answer.status
-            )));
+        let Some(bytes) = fetch(file, &*http, login)? else {
+            return Ok(Built::NeedsLogin(address(&file.url, &file.version)));
+        };
+        let path = image_path(&file.path)?;
+        if file.unpack {
+            files.extend(assemble::unpack(path, &bytes)?);
+        } else {
+            files.push(assemble::File {
+                path: path.to_owned(),
+                bytes,
+                executable: file.executable,
+            });
         }
-        let found = sha256_hex(&answer.body);
-        if found != file.sha256 {
-            return Err(refused(format!(
-                "{url} has the sha256 {found}, the table names {}",
-                file.sha256
-            )));
-        }
-        files.push(assemble::File {
-            path: image_path(&file.path)?.to_owned(),
-            bytes: answer.body,
-            executable: file.executable,
-        });
+    }
+    let mut paths = BTreeSet::new();
+    for file in &files {
+        add_path(&mut paths, &file.path)?;
     }
     let base = Base::parse(&image.base)?;
     let fetched = registry::Registry::pull(http, &base)
@@ -250,7 +342,7 @@ pub fn build(image: &ImageDecl, http: Arc<dyn Http>, out: &Path) -> Result<()> {
     std::fs::write(out.join(CONFIG), &made.config)?;
     std::fs::write(out.join(MANIFEST), &made.manifest)?;
     eprintln!("cidr release: image {}", digest_of(&made.manifest));
-    Ok(())
+    Ok(Built::Image)
 }
 
 #[cfg(test)]
@@ -277,7 +369,7 @@ mod tests {
     fn a_path_that_leaves_the_image_or_deletes_is_refused() {
         assert_eq!(image_path("/usr/bin/x").unwrap(), "usr/bin/x");
         for bad in [
-            "x", "/", "/a/", "/a//b", "/a/../b", "/./a", "/a/.wh.b", "/a\nb",
+            "x", "/", "/a/", "/a//b", "/a/../b", "/./a", "/a/.wh.b", "/a\nb", "/a\\b",
         ] {
             assert!(image_path(bad).is_err(), "{bad:?}");
         }

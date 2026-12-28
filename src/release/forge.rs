@@ -69,6 +69,8 @@ pub struct Forge {
     http: Arc<dyn Http>,
     pub api: Box<dyn Api>,
     pub reader: Option<Box<dyn Api>>,
+    /// The `Authorization` value of the reading credential, for released files read by their address.
+    reader_authorization: Option<String>,
     pub repo: RepoId,
     /// The `Authorization` value of the job token, for what the release API does not offer.
     authorization: Option<String>,
@@ -188,14 +190,15 @@ impl Forge {
         })?;
         let address = cidf::Forge::new(Kind::Forgejo, server)?;
         let api = cidf::connect(address.clone(), http.clone(), token.map(Token::new));
+        let read_token = read_token.filter(|token| plain_token(token));
         let reader = read_token
-            .filter(|token| plain_token(token))
             .map(|token| cidf::connect(address.clone(), http.clone(), Some(Token::new(token))));
         Ok(Forge {
             address,
             http,
             api,
             reader,
+            reader_authorization: read_token.map(|token| format!("Bearer {token}")),
             repo,
             authorization: token.map(|token| format!("Bearer {token}")),
             retry_delay,
@@ -272,6 +275,21 @@ impl Forge {
     /// Whether a credential that can read the files of a draft is configured.
     pub fn can_read_drafts(&self) -> bool {
         self.reader.is_some()
+    }
+
+    /// The login released files of this forge are read with; `None` without a reading credential.
+    pub fn file_login(&self) -> Option<crate::image::Login> {
+        self.reader_authorization
+            .as_ref()
+            .map(|value| crate::image::Login {
+                origin: self.base().to_owned(),
+                authorization: value.clone(),
+            })
+    }
+
+    /// The transport every request to this forge goes through.
+    pub fn transport(&self) -> Arc<dyn Http> {
+        self.http.clone()
     }
 
     fn tuned<'a>(&'a self, mut draft: Draft<'a>) -> Draft<'a> {

@@ -16,13 +16,21 @@ const MANIFEST_TYPES: &str = "application/vnd.oci.image.manifest.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json, \
     application/vnd.docker.distribution.manifest.list.v2+json";
 
+/// The types an image's own manifest and its configuration have, in the words of OCI and of Docker.
+const IMAGE_MANIFESTS: [&str; 2] = [
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+];
+const IMAGE_CONFIGS: [&str; 2] = [
+    "application/vnd.oci.image.config.v1+json",
+    "application/vnd.docker.container.image.v1+json",
+];
+
 /// One repository of one registry.
 pub struct Registry {
     http: Arc<dyn Http>,
     origin: String,
     repository: String,
-    /// `pull`, or `pull,push`: what a token is asked for.
-    actions: &'static str,
     /// The user and token; none for a base, which is read as anybody reads it.
     login: Option<(String, String)>,
     bearer: Mutex<Option<String>>,
@@ -50,7 +58,6 @@ impl Registry {
             http,
             origin: base.origin.clone(),
             repository: base.repository.clone(),
-            actions: "pull",
             login: None,
             bearer: Mutex::new(None),
         }
@@ -70,7 +77,6 @@ impl Registry {
             http,
             origin,
             repository: repository.to_owned(),
-            actions: "pull,push",
             login: Some((user.to_owned(), token.to_owned())),
             bearer: Mutex::new(None),
         })
@@ -89,71 +95,57 @@ impl Registry {
         })
     }
 
-    /// One exchange. When the registry asks for a login (401), get what it asks for and ask once more.
-    pub fn send(&self, request: &Request) -> cidf::Result<Response> {
+    /// One exchange. The forge's login goes along from the first request, and to the registry's own address alone: the
+    /// address a registry names for a token (its `realm`) is the one it calls itself, which need not be the one the
+    /// publishing host reaches it by. A base is read without a login, by the token its registry hands to anybody.
+    pub fn send(&self, request: Request) -> cidf::Result<Response> {
+        let request = request.header("User-Agent", crate::publish::dest::USER_AGENT);
+        if let Some(basic) = self.basic() {
+            return self.http.send(&request.header("Authorization", basic));
+        }
         let held = self.bearer.lock().map(|b| b.clone()).unwrap_or(None);
-        let with = |authorization: &Option<String>| {
-            let mut request = request
-                .clone()
-                .header("User-Agent", crate::publish::dest::USER_AGENT);
-            if let Some(value) = authorization {
-                request = request.header("Authorization", value.clone());
-            }
-            request
-        };
-        let first = self.http.send(&with(&held))?;
+        let first = self.http.send(&match held {
+            Some(bearer) => request.clone().header("Authorization", bearer),
+            None => request.clone(),
+        })?;
         if first.status != 401 {
             return Ok(first);
         }
         let Some(challenge) = first.header("www-authenticate").map(str::to_owned) else {
             return Ok(first);
         };
-        let authorization = if challenge.starts_with("Basic") {
-            self.basic()
-        } else {
-            self.token(&challenge)?
-        };
-        let Some(authorization) = authorization else {
+        let Some(bearer) = self.token(&challenge)? else {
             return Ok(first);
         };
-        if let Ok(mut bearer) = self.bearer.lock() {
-            *bearer = Some(authorization.clone());
+        if let Ok(mut held) = self.bearer.lock() {
+            *held = Some(bearer.clone());
         }
-        self.http.send(&with(&Some(authorization)))
+        self.http.send(&request.header("Authorization", bearer))
     }
 
-    /// The `Bearer` value the challenge's token service hands out.
+    /// The `Bearer` value the challenge's token service hands to anybody who wants to read.
     fn token(&self, challenge: &str) -> cidf::Result<Option<String>> {
         let Some(realm) = challenge_value(challenge, "realm") else {
             return Ok(None);
         };
-        // The forge's token goes to the forge alone, wherever a registry's answer points.
-        let trusted = if self.login.is_some() {
-            cidf::url::origin(&realm) == Some(self.origin.clone())
-        } else {
-            crate::publish::require_https("realm", &realm, &[]).is_ok()
-        };
-        if !trusted {
+        // A registry elsewhere must not send this machine to a service of its own network.
+        let local = self.origin.starts_with("http://");
+        if !(realm.starts_with("https://") || local)
+            || crate::publish::require_https("realm", &realm, &[]).is_err()
+        {
             return Err(cidf::Error::Answer(format!(
-                "the registry sends to {realm:?} for a token, which is not {}",
-                if self.login.is_some() {
-                    "the forge's own address (give --forge the address the forge calls itself)"
-                } else {
-                    "an https address"
-                }
+                "the registry sends to {realm:?} for a token, which is not an https address"
             )));
         }
         let service = challenge_value(challenge, "service").unwrap_or_default();
+        let separator = if realm.contains('?') { '&' } else { '?' };
         let url = format!(
-            "{realm}?service={}&scope={}",
+            "{realm}{separator}service={}&scope={}",
             cidf::url::encode(&service),
-            cidf::url::encode(&format!("repository:{}:{}", self.repository, self.actions))
+            cidf::url::encode(&format!("repository:{}:pull", self.repository))
         );
-        let mut request =
+        let request =
             Request::new(Method::Get, url).header("User-Agent", crate::publish::dest::USER_AGENT);
-        if let Some(basic) = self.basic() {
-            request = request.header("Authorization", basic);
-        }
         let answer = self.http.send(&request)?;
         if answer.status != 200 {
             return Ok(None);
@@ -171,7 +163,7 @@ impl Registry {
         if let Some(accept) = accept {
             request = request.header("Accept", accept);
         }
-        self.send(&request)
+        self.send(request)
             .map_err(|error| failed(format!("GET {url}: {error}")))
     }
 
@@ -228,6 +220,21 @@ impl Registry {
                 .to_owned();
             manifest = serde_json::from_slice(&self.by_digest("manifests", &chosen)?)?;
         }
+        for (part, found, known) in [
+            ("manifest", &manifest["mediaType"], &IMAGE_MANIFESTS),
+            (
+                "configuration",
+                &manifest["config"]["mediaType"],
+                &IMAGE_CONFIGS,
+            ),
+        ] {
+            // A manifest may leave its own type out (OCI); one that is there must be an image's.
+            if !(found.is_null() || known.iter().any(|known| found == known)) {
+                return Err(refused(format!(
+                    "the base {digest} has a {part} of the type {found}, which is not an image's"
+                )));
+            }
+        }
         let config = manifest["config"]["digest"]
             .as_str()
             .ok_or_else(|| refused(format!("the base {digest} names no configuration")))?;
@@ -237,7 +244,7 @@ impl Registry {
 
     /// Whether the registry holds the blob.
     pub fn holds_blob(&self, digest: &str) -> cidf::Result<bool> {
-        let answer = self.send(&Request::new(
+        let answer = self.send(Request::new(
             Method::Head,
             self.url(&format!("blobs/{digest}")),
         ))?;
@@ -247,7 +254,7 @@ impl Registry {
     /// Open an upload: the registry answers 202 with the address to send the blob to.
     pub fn open_upload(&self) -> cidf::Result<Response> {
         self.send(
-            &Request::new(Method::Post, self.url("blobs/uploads/"))
+            Request::new(Method::Post, self.url("blobs/uploads/"))
                 .bytes("application/octet-stream", Vec::new()),
         )
     }
@@ -268,7 +275,7 @@ impl Registry {
             })?;
         let separator = if url.contains('?') { '&' } else { '?' };
         let url = format!("{url}{separator}digest={}", cidf::url::encode(digest));
-        self.send(&Request::new(Method::Put, url).bytes("application/octet-stream", bytes))
+        self.send(Request::new(Method::Put, url).bytes("application/octet-stream", bytes))
     }
 
     /// Store the manifest under `tag`.
@@ -279,7 +286,7 @@ impl Registry {
         bytes: Vec<u8>,
     ) -> cidf::Result<Response> {
         self.send(
-            &Request::new(Method::Put, self.url(&format!("manifests/{tag}")))
+            Request::new(Method::Put, self.url(&format!("manifests/{tag}")))
                 .bytes(media_type, bytes),
         )
     }

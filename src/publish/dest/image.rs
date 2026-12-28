@@ -132,11 +132,20 @@ impl Destination for Image {
         let mut layers =
             assemble::layers(&document).map_err(|e| UploadError::Refused(e.to_string()))?;
         let top = layers.pop();
-        for (_, digest, _) in layers {
+        for (_, digest, size) in layers {
             self.send_blob(&digest, || {
-                self.base
+                let bytes = self
+                    .base
                     .blob(&digest)
-                    .map_err(|e| UploadError::Refused(format!("the base's layer: {e}")))
+                    .map_err(|e| UploadError::Refused(format!("the base's layer: {e}")))?;
+                if bytes.len() as u64 == size {
+                    Ok(bytes)
+                } else {
+                    Err(UploadError::Refused(format!(
+                        "the base's layer {digest} has {} bytes, its manifest names {size}",
+                        bytes.len()
+                    )))
+                }
             })?;
         }
         if let Some((_, digest, _)) = top {

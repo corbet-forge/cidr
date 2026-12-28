@@ -15,6 +15,11 @@ const SETTINGS: &[u8] = b"released settings";
 const BASE_LAYER: &[u8] = b"the base's layer";
 const TAG: &str = "v1.2.0";
 
+/// [`digest`] under a name a method with an argument `digest` can use.
+fn digest_of(bytes: &[u8]) -> String {
+    digest(bytes)
+}
+
 fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
@@ -188,12 +193,17 @@ files = [
     }
 
     fn publish(&self) -> Output {
+        self.publish_permitted("image")
+    }
+
+    /// Publish with a permit for one channel alone.
+    fn publish_permitted(&self, channel: &str) -> Output {
         let creds = self.dir("creds");
         std::fs::create_dir_all(&creds).unwrap();
         std::fs::write(creds.join("forge-write"), WRITE).unwrap();
         std::fs::write(
             self.dir("permit.toml"),
-            "schema = 1\n[[repository]]\nname = \"o/r\"\nchannels = [\"image\"]\n",
+            format!("schema = 1\n[[repository]]\nname = \"o/r\"\nchannels = [\"{channel}\"]\n"),
         )
         .unwrap();
         Command::new(env!("CARGO_BIN_EXE_cidr"))
@@ -227,6 +237,37 @@ files = [
                 .manifests
                 .get(&("o/server".into(), "1.2.0".into()))
                 .cloned()
+        })
+    }
+
+    /// The table with `from` replaced by `to`, which must be in it.
+    fn change(&self, from: &str, to: &str) -> String {
+        let table = self.table();
+        assert!(table.contains(from), "{from}");
+        table.replacen(from, to, 1)
+    }
+
+    /// The digest of the base's manifest for this test's processor, which its index names second.
+    fn manifest(&self) -> String {
+        self.fake.with(|s| {
+            let index = &s.oci.manifests[&("base/os".to_owned(), self.base.clone())];
+            let index: Value = serde_json::from_slice(index).unwrap();
+            index["manifests"][1]["digest"].as_str().unwrap().to_owned()
+        })
+    }
+
+    /// The document at `digest` in the base's repository, changed and stored again; its new digest.
+    fn rebase(&self, digest: &str, change: impl FnOnce(&mut Value)) -> String {
+        self.fake.with(|s| {
+            let old = s.oci.manifests[&("base/os".to_owned(), digest.to_owned())].clone();
+            let mut document: Value = serde_json::from_slice(&old).unwrap();
+            change(&mut document);
+            let bytes = document.to_string().into_bytes();
+            let new = digest_of(&bytes);
+            s.oci
+                .manifests
+                .insert(("base/os".into(), new.clone()), bytes);
+            new
         })
     }
 
@@ -340,4 +381,340 @@ fn a_wrong_checksum_a_base_without_digest_and_a_path_twice_are_refused() {
         let refusal = rig.refusal();
         assert!(refusal.contains(said), "{said}: {refusal}");
     }
+}
+
+/// A `.tar.gz` of `(name, mode, bytes)`; a name that ends with `/` is a directory.
+fn archive(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (name, mode, bytes) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(if name.ends_with('/') {
+            tar::EntryType::Directory
+        } else {
+            tar::EntryType::Regular
+        });
+        // Written into the header as it is: `append_data` would refuse the names a test wants refused by cidr.
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_size(bytes.len() as u64);
+        header.set_mode(*mode);
+        header.set_mtime(1_234_567);
+        header.set_uid(1000);
+        header.set_cksum();
+        tar.append(&header, *bytes).unwrap();
+    }
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gzip, &tar.into_inner().unwrap()).unwrap();
+    gzip.finish().unwrap()
+}
+
+/// `(path, mode, bytes)` of every entry of the layer in `dir`, each checked to be a plain file of nobody at time 0.
+fn layer_of(dir: &Path) -> Vec<(String, u32, Vec<u8>)> {
+    let layer = read(dir, cidr::image::LAYER);
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(layer.as_slice()));
+    tar.entries()
+        .unwrap()
+        .map(|entry| {
+            let mut entry = entry.unwrap();
+            let header = entry.header().clone();
+            assert_eq!(header.entry_type(), tar::EntryType::Regular);
+            assert_eq!((header.uid().unwrap(), header.gid().unwrap()), (0, 0));
+            assert_eq!(header.mtime().unwrap(), 0);
+            let path = entry.path().unwrap().display().to_string();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+            (path, header.mode().unwrap(), bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn an_unpacked_archive_puts_its_files_below_its_path() {
+    let rig = Rig::new();
+    let folder = archive(&[
+        ("./", 0o755, b""),
+        ("./index.html", 0o600, b"page"),
+        ("./bin/", 0o755, b""),
+        ("./bin/run", 0o700, b"run"),
+    ]);
+    rig.fake.with(|s| {
+        s.oci.files.insert("settings".into(), folder.clone());
+    });
+    let table = rig.change(&hex_of(SETTINGS), &hex_of(&folder)).replace(
+        "path = \"/etc/server.toml\"",
+        "path = \"/srv/web\", unpack = true",
+    );
+    rig.declare(&table);
+    let made = rig.build_into("out");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    assert_eq!(
+        layer_of(&rig.dir("out")),
+        [
+            ("app/server".to_owned(), 0o755, SERVER.to_vec()),
+            ("srv/web/bin/run".to_owned(), 0o755, b"run".to_vec()),
+            ("srv/web/index.html".to_owned(), 0o644, b"page".to_vec()),
+        ]
+    );
+    // The configuration names the layer by the digest of the tar, not of the compressed file.
+    let layer = read(&rig.dir("out"), cidr::image::LAYER);
+    let mut tar = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(layer.as_slice()),
+        &mut tar,
+    )
+    .unwrap();
+    let config: Value =
+        serde_json::from_slice(&read(&rig.dir("out"), cidr::image::CONFIG)).unwrap();
+    assert_eq!(config["rootfs"]["diff_ids"][1], digest(&tar));
+
+    // An archive that leaves its directory, deletes, or meets a file the table names.
+    for (name, at, said) in [
+        ("../server", "/srv/web", "plain path"),
+        ("a/.wh.b", "/srv/web", "plain path"),
+        ("server", "/app", "named twice"),
+        ("server/x", "/app", "both a file and a directory"),
+        ("only/", "/srv/web", "holds no file"),
+    ] {
+        let folder = archive(&[(name, 0o644, b"")]);
+        rig.fake.with(|s| {
+            s.oci.files.insert("settings".into(), folder.clone());
+        });
+        let table = rig.change(&hex_of(SETTINGS), &hex_of(&folder)).replace(
+            "path = \"/etc/server.toml\"",
+            &format!("path = \"{at}\", unpack = true"),
+        );
+        rig.declare(&table);
+        let refusal = rig.refusal();
+        assert!(refusal.contains(said), "{name}: {refusal}");
+    }
+}
+
+#[test]
+fn a_private_file_is_read_by_the_upload_with_the_read_credential_and_by_nobody_else() {
+    let rig = Rig::new();
+    rig.fake.with(|s| {
+        s.oci.private_files.insert("settings".into());
+    });
+    // The build holds no login: it leaves the image to the upload and says so.
+    let made = rig.build_into("out");
+    let said = String::from_utf8_lossy(&made.stderr).into_owned();
+    assert!(
+        made.status.success() && said.contains("without a login"),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_dir(rig.dir("out").join("files"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let from = rig.dir("out").display().to_string();
+    // What an upload that was stopped while it wrote the image leaves: a part of a file, and the build's own record.
+    std::fs::write(rig.dir("out").join("files").join(cidr::image::CONFIG), b"{").unwrap();
+    for _ in 0..2 {
+        // A second start finds the image and the draft as the first one left them.
+        rig.ok(true, &["release", "upload", "--from", &from]);
+    }
+    assert_eq!(
+        layer_of(&rig.dir("out")),
+        [
+            ("app/server".to_owned(), 0o755, SERVER.to_vec()),
+            ("etc/server.toml".to_owned(), 0o644, SETTINGS.to_vec()),
+        ]
+    );
+    rig.fake.with(|s| {
+        let logins = &s.oci.logins;
+        // The files of the forge got the read credential, never the one that writes.
+        assert!(logins
+            .iter()
+            .filter(|(path, _)| path.starts_with("/files/"))
+            .all(|(_, auth)| *auth == format!("Bearer {READ}")));
+        assert!(logins.iter().any(|(path, _)| path == "/files/settings"));
+        // The base's registry got only the token it hands to anybody.
+        assert!(logins
+            .iter()
+            .filter(|(path, _)| path.starts_with("/v2/base/"))
+            .all(|(_, auth)| auth == "Bearer t:base/os"));
+    });
+
+    // The same image as from files anybody can read.
+    rig.fake.with(|s| s.oci.private_files.clear());
+    assert!(rig.build_into("open").status.success());
+    for name in cidr::image::ASSETS {
+        assert_eq!(
+            read(&rig.dir("out"), name),
+            read(&rig.dir("open"), name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_file_of_another_address_never_gets_the_read_credential() {
+    let (rig, other) = (Rig::new(), Fake::start());
+    other.with(|s| {
+        s.oci.files.insert("settings".into(), SETTINGS.to_vec());
+        s.oci.private_files.insert("settings".into());
+    });
+    let table = rig.change(
+        &format!("{}/files/settings", rig.fake.base()),
+        &format!("{}/files/settings", other.base()),
+    );
+    rig.declare(&table);
+    assert!(rig.build_into("out").status.success());
+    let from = rig.dir("out").display().to_string();
+    let out = rig.cidr(true, &["release", "upload", "--from", &from]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("answered 404"));
+    other.with(|s| assert!(s.oci.logins.is_empty()));
+}
+
+#[test]
+fn the_image_of_a_private_repository_says_that_its_owner_decides_who_sees_it() {
+    let rig = Rig::new();
+    rig.fake.with(|s| s.private = true);
+    assert!(rig.build_into("out").status.success());
+    let from = rig.dir("out").display().to_string();
+    let out = rig.cidr(true, &["release", "upload", "--from", &from]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("visible as its OWNER"));
+    assert!(rig.fake.with(|s| s.releases.is_empty()));
+
+    rig.declare(&rig.change("user = ", "visibility = \"owner\"\nuser = "));
+    rig.ok(true, &["release", "upload", "--from", &from]);
+    // A repository that became private after its release: the publication asks again, before it sends anything.
+    let later = Rig::new();
+    later.release();
+    later.fake.with(|s| s.private = true);
+    let out = later.publish();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && said.contains("visible as its OWNER"),
+        "{said}"
+    );
+    assert_eq!((later.uploads(), later.pushed_manifest()), (0, None));
+
+    rig.declare(&rig.change("user = ", "visibility = \"private\"\nuser = "));
+    assert!(rig.refusal().contains("is not one"));
+}
+
+#[test]
+fn a_base_that_is_not_a_whole_image_is_refused() {
+    let rig = Rig::new();
+    let manifest = rig.manifest();
+    let type_of = |value: &'static str| {
+        rig.rebase(&manifest, move |m| {
+            m["config"]["mediaType"] = json!(value);
+        })
+    };
+    let no_image = type_of("application/vnd.example.chart");
+    let layer_more = rig.rebase(&manifest, |m| {
+        let layer = m["layers"][0].clone();
+        m["layers"].as_array_mut().unwrap().push(layer);
+    });
+    let other = rig.rebase(&manifest, |m| m["mediaType"] = json!("text/plain"));
+    // Served under a digest that is not that of its bytes.
+    let lie = digest(b"another");
+    rig.fake.with(|s| {
+        let bytes = s.oci.manifests[&("base/os".to_owned(), manifest.clone())].clone();
+        s.oci
+            .manifests
+            .insert(("base/os".into(), lie.clone()), bytes);
+    });
+    for (base, said) in [
+        (no_image, "configuration of the type"),
+        (other, "manifest of the type"),
+        (layer_more, "2 layers"),
+        (lie, "under the digest"),
+    ] {
+        rig.declare(&rig.change(&rig.base, &base));
+        let refusal = rig.refusal();
+        assert!(refusal.contains(said), "{said}: {refusal}");
+    }
+    // Bytes of the configuration that are not its digest's.
+    rig.fake.with(|s| {
+        for ((_, key), bytes) in &mut s.oci.blobs {
+            if *key != digest(BASE_LAYER) {
+                *bytes = b"{}".to_vec();
+            }
+        }
+    });
+    rig.declare(&rig.table());
+    assert!(rig.refusal().contains("under the digest"));
+}
+
+#[test]
+fn an_address_a_registry_names_elsewhere_gets_nothing() {
+    let (rig, other) = (Rig::new(), Fake::start());
+    // The base sends to a place that is not https for its token.
+    rig.fake
+        .with(|s| s.oci.realm = "http://registry.example.org/token".into());
+    assert!(rig.refusal().contains("not an https address"));
+    // A realm that has a question of its own keeps it.
+    let realm = format!("{}/v2/token?a=b", rig.fake.base());
+    rig.fake.with(|s| s.oci.realm = realm);
+    rig.release();
+    // The forge names another address for the bytes of an upload: they are not sent there.
+    rig.fake.with(|s| s.oci.upload_origin = other.base());
+    let out = rig.publish();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("not its own address")
+            || String::from_utf8_lossy(&out.stderr).contains("not its own address")
+    );
+    assert_eq!(other.count(""), 0);
+    assert_eq!(rig.pushed_manifest(), None);
+}
+
+#[test]
+fn the_tag_is_written_last_and_only_with_a_permit() {
+    let rig = Rig::new();
+    rig.release();
+    let out = rig.publish_permitted("generic");
+    assert_eq!(rig.uploads(), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(rig.pushed_manifest(), None);
+
+    rig.published();
+    let writes = rig.fake.with(|s| {
+        let to_registry = |line: &&String| line.contains(" /v2/o/") && line.starts_with('P');
+        s.log
+            .iter()
+            .filter(to_registry)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let tag = "PUT /v2/o/server/manifests/1.2.0";
+    assert_eq!(writes.last().map(String::as_str), Some(tag));
+    assert_eq!(writes.iter().filter(|w| *w == tag).count(), 1);
+}
+
+#[test]
+fn a_layer_of_the_base_with_another_length_than_its_manifest_says_is_not_pushed() {
+    let mut rig = Rig::new();
+    let manifest = rig.manifest();
+    rig.base = rig.rebase(&manifest, |m| m["layers"][0]["size"] = json!(1));
+    rig.declare(&rig.table());
+    rig.release();
+    let out = rig.publish();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        !out.status.success() && said.contains("its manifest names 1"),
+        "{said}"
+    );
+    assert_eq!(rig.pushed_manifest(), None);
+}
+
+#[test]
+fn a_program_of_another_kind_has_no_image_channel() {
+    let rig = Rig::new();
+    rig.declare(
+        "schema = 1\n[[program]]\nname = \"server\"\nkind = \"binary\"\nversion = \"Cargo.toml\"\n\
+         platforms = [\"linux-x86_64\"]\nbuild = [\"true\"]\nchannels = [\"image\"]\n\
+         [program.artifacts]\nlinux-x86_64 = \"server-v{version}\"\n",
+    );
+    let refusal = rig.refusal();
+    assert!(refusal.contains("image"), "{refusal}");
 }

@@ -955,9 +955,12 @@ base = "registry.example.org/distroless/cc@sha256:<64 hex>"   # by digest only
 platform = "linux-x86_64"          # optional; or linux-arm64
 command = ["/usr/bin/server"]      # the start command (argv)
 user = "65532:65532"               # who the container runs as
+# visibility = "owner"             # only a private repository has to say it, see below
 files = [
   { url = "https://forge.example.org/o/r/releases/download/v{version}/server-v{version}-linux-x86_64",
     version = "1.2.0", sha256 = "<64 hex>", path = "/usr/bin/server", executable = true },
+  { url = "https://forge.example.org/o/web/releases/download/v{version}/web-v{version}.tar.gz",
+    version = "3.0.1", sha256 = "<64 hex>", path = "/srv/web", unpack = true },
 ]
 # notes, inputs and product as for a binary program
 ```
@@ -969,10 +972,16 @@ files = [
 | `base` | yes | `<host>/<repository>@sha256:<hex>`: an image, or an index of which the `platform`'s image is taken. |
 | `platform` | no | `linux-x86_64` (default) or `linux-arm64`. |
 | `command`, `user` | yes | The image's entry point (the base's default arguments are removed) and user. Its environment and working directory stay. |
-| `files` | yes | Each file: `url` (`{version}` is the file's own `version`), `version`, `sha256`, `path` in the image, `executable` (mode 0755, else 0644). |
+| `files` | yes | Each file: `url` (`{version}` is the file's own `version`), `version`, `sha256`, `path` in the image, `executable` (mode 0755, else 0644), or `unpack` for a `.tar.gz`: its files go below `path`, each executable when the archive says so. Links and other special entries in an archive are refused. |
+| `visibility` | for a private repository | `"owner"`: the image is as visible as its owner, not as its repository. |
 
-* The files and the base are read **without a login**: the files must be public releases, the base a registry that hands
-  anybody a pull token. A file whose bytes do not have the named `sha256` is refused.
+* The base is read **without a login**, from a registry that hands anybody a pull token. The files are read without a
+  login too; when one of them is not there for `cidr release build` (which never holds a login), `cidr release upload`
+  puts the image together instead, with the runner's read credential. That credential goes to the release's own forge
+  and to no other address. A file whose bytes do not have the named `sha256` is refused.
+* **Who can pull the image:** a forge gives a package the visibility of its OWNER. Below a public organisation anybody
+  can pull it without a login, also when the repository is private. The release of a private repository is therefore
+  refused until the table says `visibility = "owner"`.
 * The release's assets are `image-manifest.json`, `image-config.json` and `image-layer.tar.gz`, beside
   `release-record.json` and `SHA256SUMS`. **The image digest is the line of `image-manifest.json` in `SHA256SUMS`.** The
   base's layers are not in the release.
@@ -983,8 +992,8 @@ files = [
   repository, the credential is `forge-write`, and the commit status `release-sums/<tag>` must cover the release's
   files, as for the other binary channels. The base's layers are copied from the base's registry by digest. The tag is
   the version and is never moved: the same manifest under it is done, another one stops the destination. A blob the
-  registry holds is not sent again, so a push that stopped half way is completed by the next start. `--forge` must be
-  the address the forge calls itself: its token is given to no other one.
+  registry holds is not sent again, so a push that stopped half way is completed by the next start. The
+  credential is given to the address in `--forge` alone, not to one the registry names for a token.
 
 ## The release chain on a host: `cidr release chain`
 
