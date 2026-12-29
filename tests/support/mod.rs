@@ -67,6 +67,8 @@ pub struct StoredRelease {
 
 #[derive(Default)]
 pub struct State {
+    /// The address the forge gives as its own when it is not the one it is reached at.
+    pub public: Option<String>,
     pub releases: Vec<StoredRelease>,
     pub tags: BTreeMap<String, String>,
     /// The commits of `o/r`, newest first: (message, parents, touched paths, the tags that already hold it).
@@ -586,7 +588,8 @@ fn serve(mut stream: TcpStream, port: u16, state: Arc<Mutex<State>>) {
             &mut stream,
             200,
             json!({"full_name": "o/r", "private": s.private, "archived": false, "empty": false,
-                   "default_branch": "main", "description": "", "html_url": "http://127.0.0.1/o/r",
+                   "default_branch": "main", "description": "",
+                   "html_url": format!("{}/o/r", s.public.as_deref().unwrap_or("http://127.0.0.1")),
                    "clone_url": "http://127.0.0.1/o/r.git",
                    "permissions": {"admin": false, "push": true, "pull": true}})
             .to_string()

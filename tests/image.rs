@@ -573,6 +573,38 @@ fn a_private_image_is_put_together_though_its_empty_folder_got_lost_on_the_way()
     );
 }
 
+/// A runner reaches the forge at an address of its own network, the table names the forge's public one: it is one forge
+/// (first seen on 2026-12-29). Any other address still gets no login.
+#[test]
+fn a_private_file_at_the_address_the_forge_calls_its_own_is_read_with_the_login() {
+    for (own, read) in [(true, true), (false, false)] {
+        let (rig, public) = (Rig::new(), Fake::start());
+        for fake in [&rig.fake, &public] {
+            fake.with(|s| {
+                s.oci.private_files.insert("settings".into());
+            });
+        }
+        let files = rig.fake.with(|s| s.oci.files.clone());
+        public.with(|s| s.oci.files = files);
+        if own {
+            rig.fake.with(|s| s.public = Some(public.base()));
+        }
+        let settings = format!("{}/files/settings", rig.fake.base());
+        rig.declare(&rig.change(&settings, &format!("{}/files/settings", public.base())));
+        assert!(rig.build_into("out").status.success());
+        let from = rig.dir("out").display().to_string();
+        let out = rig.cidr(true, &["release", "upload", "--from", &from]);
+        assert_eq!(
+            out.status.success(),
+            read,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sent = public.with(|s| s.oci.logins.iter().any(|(_, auth)| !auth.is_empty()));
+        assert_eq!(sent, read);
+    }
+}
+
 #[test]
 fn a_file_of_another_address_never_gets_the_read_credential() {
     let (rig, other) = (Rig::new(), Fake::start());

@@ -243,9 +243,10 @@ pub fn validate(image: &ImageDecl) -> Result<()> {
     Ok(())
 }
 
-/// The login released files of one forge are read with, and that forge's address: it is given to no other one.
+/// The login released files of one forge are read with, and the addresses of that forge: it is given to no other one.
 pub struct Login {
-    pub origin: String,
+    /// Every address the forge is known by: the one this machine reaches it at, and the one it calls itself.
+    pub origins: Vec<String>,
     pub authorization: String,
 }
 
@@ -269,7 +270,12 @@ fn fetch(
     let url = address(&file.url, &file.version);
     let request = Request::new(Method::Get, url.as_str());
     let request = match login {
-        Some(login) if cidf::url::origin(&url) == cidf::url::origin(&login.origin) => {
+        Some(login)
+            if login
+                .origins
+                .iter()
+                .any(|origin| cidf::url::origin(&url) == cidf::url::origin(origin)) =>
+        {
             request.header("Authorization", login.authorization.as_str())
         }
         _ => request,

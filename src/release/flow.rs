@@ -1695,7 +1695,7 @@ fn build_image_later(job: &Job, from: &Path, forge: &Forge) -> Result<()> {
         .image
         .as_ref()
         .ok_or_else(|| refused(format!("{} is not an image program", job.config.name)))?;
-    let login = forge.file_login().ok_or_else(|| {
+    let login = forge.file_login()?.ok_or_else(|| {
         refused(
             "a file of the image cannot be read without a login, and this step has no read credential \
              (CIDR_FORGE_READ_TOKEN_FILE, or forgejo-ci-read of the credentials directory)",
