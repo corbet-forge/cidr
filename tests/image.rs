@@ -552,6 +552,27 @@ fn a_private_file_is_read_by_the_upload_with_the_read_credential_and_by_nobody_e
     }
 }
 
+/// Between the two jobs of a release the build lies in the forge's artifact store, which keeps files only: the empty
+/// folder the build leaves for a private image does not arrive (first seen on 2026-12-29).
+#[test]
+fn a_private_image_is_put_together_though_its_empty_folder_got_lost_on_the_way() {
+    let rig = Rig::new();
+    rig.fake.with(|s| {
+        s.oci.private_files.insert("settings".into());
+    });
+    assert!(rig.build_into("out").status.success());
+    std::fs::remove_dir(rig.dir("out").join("files")).unwrap();
+    let from = rig.dir("out").display().to_string();
+    rig.ok(true, &["release", "upload", "--from", &from]);
+    assert_eq!(
+        layer_of(&rig.dir("out")),
+        [
+            ("app/server".to_owned(), 0o755, SERVER.to_vec()),
+            ("etc/server.toml".to_owned(), 0o644, SETTINGS.to_vec()),
+        ]
+    );
+}
+
 #[test]
 fn a_file_of_another_address_never_gets_the_read_credential() {
     let (rig, other) = (Rig::new(), Fake::start());

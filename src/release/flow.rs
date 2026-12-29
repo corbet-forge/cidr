@@ -1702,7 +1702,12 @@ fn build_image_later(job: &Job, from: &Path, forge: &Forge) -> Result<()> {
         )
     })?;
     let files_dir = from.join("files");
-    fs::remove_dir_all(&files_dir)?;
+    // The folder may be missing: it was empty when the build was handed over, and an artifact store keeps files only.
+    if let Err(error) = fs::remove_dir_all(&files_dir) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
+    }
     fs::create_dir(&files_dir)?;
     // With a login every answer but the file itself is an error, so an image is what comes back.
     crate::image::build(image, forge.transport(), Some(&login), &files_dir)?;
