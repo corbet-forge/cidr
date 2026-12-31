@@ -982,15 +982,20 @@ files = [
 * **Who can pull the image:** a forge gives a package the visibility of its OWNER. Below a public organisation anybody
   can pull it without a login, also when the repository is private. The release of a private repository is therefore
   refused until the table says `visibility = "owner"`.
-* The release's assets are `image-manifest.json`, `image-config.json` and `image-layer.tar.gz`, beside
-  `release-record.json` and `SHA256SUMS`. **The image digest is the line of `image-manifest.json` in `SHA256SUMS`.** The
-  base's layers are not in the release.
-* The one layer holds the files only, sorted by path, with time 0, owner 0 and no directory entries (missing
+* The release's assets are `image-manifest.json` and `image-config.json`, beside `release-record.json` and `SHA256SUMS`.
+  **The image digest is the line of `image-manifest.json` in `SHA256SUMS`**, and the manifest names every layer by its
+  digest. The layers themselves are not in the release: they lie in the registry, and can be made again from the table.
+* **Each entry of `files` is a layer of its own.** An entry that did not change since the last version gives the same
+  layer, which the registry holds already: publishing a version in which one program changed carries that program and
+  nothing else, and so does a host that pulls it. Put what changes seldom and what changes often into different entries.
+* A layer holds the files only, sorted by path, with time 0, owner 0 and no directory entries (missing
   directories are made when the layer is unpacked, so the base's own directory modes stay). A path twice, a path that is
   also a directory of another, and a `.wh.` name (a deletion in a layer) are refused.
 * `cidr release publish` pushes it (the channel `image`, implied by the kind): the permit must list `image` for the
   repository, the credential is `forge-write`, and the commit status `release-sums/<tag>` must cover the release's
-  files, as for the other binary channels. The base's layers are copied from the base's registry by digest. The tag is
+  files, as for the other binary channels. The base's layers are copied from the base's registry by digest. A layer of
+  the table that the registry lacks is made again from its file, and refused when it is not the one the manifest names
+  (another version of `cidr` may compress differently: release the image again under a new version). The tag is
   the version and is never moved: the same manifest under it is done, another one stops the destination. A blob the
   registry holds is not sent again, so a push that stopped half way is completed by the next start. The
   credential is given to the address in `--forge` alone, not to one the registry names for a token.

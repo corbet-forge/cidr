@@ -281,9 +281,14 @@ impl Forge {
     /// forge at an address of its own network while a release table names the public one, so the address the forge itself
     /// gives for this repository counts as its own too.
     pub fn file_login(&self) -> Result<Option<crate::image::Login>> {
-        let Some(authorization) = self.reader_authorization.clone() else {
-            return Ok(None);
-        };
+        self.reader_authorization
+            .clone()
+            .map(|authorization| self.login_with(authorization))
+            .transpose()
+    }
+
+    /// The login `authorization` for the released files of this forge, at every address that is the forge's own.
+    pub fn login_with(&self, authorization: String) -> Result<crate::image::Login> {
         let mut origins = vec![self.base().to_owned()];
         if let Some(repository) = self.api.repository(&self.repo)? {
             // The login never goes over a plain connection because an answer said so.
@@ -291,10 +296,10 @@ impl Forge {
                 origins.push(repository.web_url);
             }
         }
-        Ok(Some(crate::image::Login {
+        Ok(crate::image::Login {
             origins,
             authorization,
-        }))
+        })
     }
 
     /// The transport every request to this forge goes through.

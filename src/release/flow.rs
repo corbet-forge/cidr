@@ -1446,7 +1446,7 @@ pub fn library_files(job: &Job) -> Result<Vec<String>> {
 }
 
 /// The files a release holds when its program names them all: a library's packages (and cidr's draft-only toolchain
-/// file), an image's three. `None` for a binary, whose build may leave more than its artifacts.
+/// file), an image's two. `None` for a binary, whose build may leave more than its artifacts.
 fn exact_files(job: &Job) -> Result<Option<Vec<String>>> {
     Ok(if job.config.library {
         Some(library_files(job)?)

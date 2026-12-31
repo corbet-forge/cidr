@@ -397,12 +397,11 @@ fn plan_channel<'a>(
                     &options.forge,
                     &options.repo.owner,
                     forge_token,
-                    &crate::image::Base::parse(&declared.base)?,
-                    &config.name,
+                    forge.login_with(format!("Bearer {forge_token}"))?,
+                    declared,
                     &record.version,
                     [
                         fetch(crate::image::CONFIG)?,
-                        fetch(crate::image::LAYER)?,
                         fetch(crate::image::MANIFEST)?,
                     ],
                 )

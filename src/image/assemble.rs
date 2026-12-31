@@ -1,4 +1,4 @@
-//! Writes the image from bytes that are already here: one layer with the files, the configuration and the manifest.
+//! Writes the image from bytes that are already here: a layer for each entry of the table, the configuration, the manifest.
 //!
 //! Called by [`super::build`]. It reads nothing and asks nobody, and it holds no time, owner or name of the machine, so
 //! that the same input gives the same bytes and therefore the same digest.
@@ -34,9 +34,25 @@ pub struct BaseImage {
     pub config: Value,
 }
 
-/// The three files of the image.
+/// One layer cidr writes: the files of one entry of the table.
+pub struct Layer {
+    /// The layer as the registry holds it, compressed.
+    pub bytes: Vec<u8>,
+    pub named: Named,
+}
+
+/// What the manifest and the configuration say about a layer. It is all [`assemble`] needs, so nobody has to hold the
+/// bytes of every layer at once.
+pub struct Named {
+    /// The digest of the compressed bytes, the name of the layer on the registry.
+    pub digest: String,
+    pub size: usize,
+    /// The digest of the tar inside.
+    pub diff_id: String,
+}
+
+/// The two documents of the image.
 pub struct Made {
-    pub layer: Vec<u8>,
     pub config: Vec<u8>,
     pub manifest: Vec<u8>,
 }
@@ -140,14 +156,24 @@ fn tar_of(mut files: Vec<File>) -> Result<Vec<u8>> {
     Ok(tar.into_inner()?)
 }
 
-/// The image: the base's layers, one layer of `files` on top, and the base's configuration with `start` in it. An error
-/// means the base is not one this can be built on (another processor, an unknown layer, an incomplete document).
-pub fn assemble(base: &BaseImage, files: Vec<File>, start: &Start) -> Result<Made> {
+/// The layer of `files`. The same files give the same bytes; another version of the compressor may not, so a layer that
+/// is made again is always compared with the digest its manifest names.
+pub fn layer(files: Vec<File>) -> Result<Layer> {
     let tar = tar_of(files)?;
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(&tar)?;
-    let layer = gzip.finish()?;
+    let bytes = gzip.finish()?;
+    let named = Named {
+        digest: digest_of(&bytes),
+        size: bytes.len(),
+        diff_id: digest_of(&tar),
+    };
+    Ok(Layer { bytes, named })
+}
 
+/// The image: the base's layers, `tops` on them in their order, and the base's configuration with `start` in it. An error
+/// means the base is not one this can be built on (another processor, an unknown layer, an incomplete document).
+pub fn assemble(base: &BaseImage, tops: &[Named], start: &Start) -> Result<Made> {
     let mut config = base.config.clone();
     if config["os"] != "linux" || config["architecture"] != start.architecture {
         return Err(refused(format!(
@@ -169,10 +195,13 @@ pub fn assemble(base: &BaseImage, files: Vec<File>, start: &Start) -> Result<Mad
             diff_ids.len()
         )));
     }
-    diff_ids.push(json!(digest_of(&tar)));
+    diff_ids.extend(tops.iter().map(|top| json!(top.diff_id)));
     config["created"] = json!(EPOCH);
     if let Some(history) = config["history"].as_array_mut() {
-        history.push(json!({"created": EPOCH, "created_by": "cidr release build (image)"}));
+        // One entry for each layer: a reader pairs the two lists by their place.
+        for _ in tops {
+            history.push(json!({"created": EPOCH, "created_by": "cidr release build (image)"}));
+        }
     }
     // What the base sets besides (its environment, its working directory) stays.
     if !config["config"].is_object() {
@@ -191,18 +220,16 @@ pub fn assemble(base: &BaseImage, files: Vec<File>, start: &Start) -> Result<Mad
     for (media, digest, size) in below {
         all.push(json!({"mediaType": layer_type(&media)?, "digest": digest, "size": size}));
     }
-    all.push(json!({"mediaType": OCI_LAYER, "digest": digest_of(&layer), "size": layer.len()}));
+    for top in tops {
+        all.push(json!({"mediaType": OCI_LAYER, "digest": top.digest, "size": top.size}));
+    }
     let manifest = serde_json::to_vec(&json!({
         "schemaVersion": 2,
         "mediaType": OCI_MANIFEST,
         "config": {"mediaType": OCI_CONFIG, "digest": digest_of(&config), "size": config.len()},
         "layers": all,
     }))?;
-    Ok(Made {
-        layer,
-        config,
-        manifest,
-    })
+    Ok(Made { config, manifest })
 }
 
 #[cfg(test)]
@@ -248,31 +275,40 @@ mod tests {
     }
 
     #[test]
-    fn the_same_input_gives_the_same_digest() {
-        let first = assemble(&base(), files(false), &start()).unwrap();
-        // Another order of the table and another moment change nothing.
+    fn the_same_files_give_the_same_layer() {
+        let first = layer(files(false)).unwrap();
+        // Another order of the files and another moment change nothing.
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let second = assemble(&base(), files(true), &start()).unwrap();
-        assert_eq!(digest_of(&first.manifest), digest_of(&second.manifest));
-        assert_eq!(first.layer, second.layer);
-        assert_eq!(first.config, second.config);
+        let second = layer(files(true)).unwrap();
+        assert_eq!(first.bytes, second.bytes);
+        assert_eq!(first.named.digest, digest_of(&second.bytes));
     }
 
     #[test]
-    fn the_layer_lies_on_the_base_and_the_start_is_the_tables() {
-        let made = assemble(&base(), files(false), &start()).unwrap();
+    fn the_layers_lie_on_the_base_and_the_start_is_the_tables() {
+        let mut all = files(false);
+        let settings = layer(all.split_off(1)).unwrap();
+        let program = layer(all).unwrap();
+        let bytes = program.bytes.clone();
+        let tops = [program.named, settings.named];
+        let made = assemble(&base(), &tops, &start()).unwrap();
         let config: Value = serde_json::from_slice(&made.config).unwrap();
         assert_eq!(config["config"]["Entrypoint"], json!(["/app/prog"]));
         assert_eq!(config["config"]["User"], "65532");
         assert_eq!(config["config"]["Env"], json!(["PATH=/bin"]));
         assert!(config["config"].get("Cmd").is_none());
         let manifest: Value = serde_json::from_slice(&made.manifest).unwrap();
-        let layers = layers(&manifest).unwrap();
-        assert_eq!(layers.len(), 2);
-        assert_eq!(layers[0].0, OCI_LAYER);
-        assert_eq!(layers[1].1, digest_of(&made.layer));
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(made.layer.as_slice()));
-        let mut bytes = Vec::new();
+        let named = layers(&manifest).unwrap();
+        assert_eq!(named.len(), 3);
+        assert_eq!(named[0].0, OCI_LAYER);
+        // The manifest, the list of the uncompressed layers and the history name the same layers in the same order.
+        for (at, top) in tops.iter().enumerate() {
+            assert_eq!(named[at + 1].1, top.digest);
+            assert_eq!(config["rootfs"]["diff_ids"][at + 1], json!(top.diff_id));
+        }
+        assert_eq!(config["history"].as_array().unwrap().len(), 3);
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        let mut held = Vec::new();
         let seen: Vec<(String, u32, u64)> = tar
             .entries()
             .unwrap()
@@ -284,24 +320,18 @@ mod tests {
                     header.mode().unwrap(),
                     header.mtime().unwrap(),
                 );
-                std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                std::io::Read::read_to_end(&mut entry, &mut held).unwrap();
                 one
             })
             .collect();
-        assert_eq!(
-            seen,
-            [
-                ("app/prog".to_owned(), 0o755, 0),
-                ("etc/prog.conf".to_owned(), 0o644, 0)
-            ]
-        );
-        assert_eq!(bytes, b"progconf");
+        assert_eq!(seen, [("app/prog".to_owned(), 0o755, 0)]);
+        assert_eq!(held, b"prog");
     }
 
     #[test]
     fn a_base_of_another_processor_is_refused() {
         let mut other = base();
         other.config["architecture"] = json!("arm64");
-        assert!(assemble(&other, files(false), &start()).is_err());
+        assert!(assemble(&other, &[], &start()).is_err());
     }
 }

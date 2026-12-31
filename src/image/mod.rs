@@ -2,7 +2,11 @@
 //!
 //! `cidr release build` calls [`build`] instead of a build command; `cidr release publish` sends the result to the
 //! forge's registry ([`crate::publish::dest::image`]). Nothing is compiled, no container engine runs and no command of the
-//! repository runs: the three files of the release are derived from the table, the named files and the named base.
+//! repository runs: the two documents of the release are derived from the table, the named files and the named base.
+//!
+//! Each entry of the table is a layer of its own, and the layers are not files of the release. A layer that did not change
+//! has the digest it had in the last image, the registry holds it already, and nobody carries it again; one that is missing
+//! is made again from the table ([`layer_of`]) and must have the digest that the released manifest names.
 
 pub mod assemble;
 pub mod registry;
@@ -20,10 +24,8 @@ use std::sync::Arc;
 pub const MANIFEST: &str = "image-manifest.json";
 /// The image's configuration (command, user, the layers' uncompressed digests), a file of the release.
 pub const CONFIG: &str = "image-config.json";
-/// The one layer cidr writes, with the named files, a file of the release. The base's layers are not copied into it.
-pub const LAYER: &str = "image-layer.tar.gz";
 /// The files an image release holds besides cidr's own record and sums.
-pub const ASSETS: [&str; 3] = [CONFIG, LAYER, MANIFEST];
+pub const ASSETS: [&str; 2] = [CONFIG, MANIFEST];
 
 fn refused(message: impl Into<String>) -> Error {
     Error::Refused(message.into())
@@ -302,6 +304,59 @@ fn fetch(
     Ok(Some(answer.body))
 }
 
+/// The entries of the table in the order of their layers: by path, so that the order they are written in changes nothing.
+pub fn in_layer_order(image: &ImageDecl) -> Vec<&crate::decl::ImageFile> {
+    let mut files: Vec<_> = image.files.iter().collect();
+    files.sort_by(|a, b| (&a.path, &a.sha256).cmp(&(&b.path, &b.sha256)));
+    files
+}
+
+/// The files one entry of the table puts into the image; `None` as [`fetch`] says.
+fn files_of(
+    file: &crate::decl::ImageFile,
+    http: &dyn Http,
+    login: Option<&Login>,
+) -> Result<Option<Vec<assemble::File>>> {
+    let Some(bytes) = fetch(file, http, login)? else {
+        return Ok(None);
+    };
+    let path = image_path(&file.path)?;
+    Ok(Some(if file.unpack {
+        assemble::unpack(path, &bytes)?
+    } else {
+        vec![assemble::File {
+            path: path.to_owned(),
+            bytes,
+            executable: file.executable,
+        }]
+    }))
+}
+
+/// The layer of one entry, made again for the registry, which must be the one `digest` names: the released manifest
+/// decides what is pushed, not what lies at the address today.
+pub fn layer_of(
+    file: &crate::decl::ImageFile,
+    http: &dyn Http,
+    login: &Login,
+    digest: &str,
+) -> Result<Vec<u8>> {
+    let files = files_of(file, http, Some(login))?.ok_or_else(|| {
+        Error::Failed(format!(
+            "{} is not there",
+            address(&file.url, &file.version)
+        ))
+    })?;
+    let made = assemble::layer(files)?;
+    if made.named.digest != digest {
+        return Err(refused(format!(
+            "the layer of {} is {} when it is made again, the released manifest names {digest}: another version of cidr \
+             made the release, so release the image again under a new version",
+            file.path, made.named.digest
+        )));
+    }
+    Ok(made.bytes)
+}
+
 /// Fetch every named file and the base's manifest and configuration, and write [`ASSETS`] into `out`. The same table
 /// gives the same bytes. The base is read without a login, and so are the files unless `login` is of their forge. An
 /// error means nothing to publish: a file or the base could not be read, or its bytes are not the ones the table names.
@@ -312,39 +367,30 @@ pub fn build(
     out: &Path,
 ) -> Result<Built> {
     validate(image)?;
-    let mut files = Vec::new();
-    for file in &image.files {
-        let Some(bytes) = fetch(file, &*http, login)? else {
+    let mut paths = BTreeSet::new();
+    let mut tops = Vec::new();
+    for file in in_layer_order(image) {
+        let Some(files) = files_of(file, &*http, login)? else {
             return Ok(Built::NeedsLogin(address(&file.url, &file.version)));
         };
-        let path = image_path(&file.path)?;
-        if file.unpack {
-            files.extend(assemble::unpack(path, &bytes)?);
-        } else {
-            files.push(assemble::File {
-                path: path.to_owned(),
-                bytes,
-                executable: file.executable,
-            });
+        // Over all layers: a path in two of them would hide the lower one without a word.
+        for file in &files {
+            add_path(&mut paths, &file.path)?;
         }
-    }
-    let mut paths = BTreeSet::new();
-    for file in &files {
-        add_path(&mut paths, &file.path)?;
+        tops.push(assemble::layer(files)?.named);
     }
     let base = Base::parse(&image.base)?;
     let fetched = registry::Registry::pull(http, &base)
         .base_image(&base.digest, architecture(&image.platform)?)?;
     let made = assemble::assemble(
         &fetched,
-        files,
+        &tops,
         &assemble::Start {
             command: image.command.clone(),
             user: image.user.clone(),
             architecture: architecture(&image.platform)?,
         },
     )?;
-    std::fs::write(out.join(LAYER), &made.layer)?;
     std::fs::write(out.join(CONFIG), &made.config)?;
     std::fs::write(out.join(MANIFEST), &made.manifest)?;
     eprintln!("cidr release: image {}", digest_of(&made.manifest));

@@ -47,7 +47,9 @@ pub fn serve(
         s.oci.logins.push((path.to_owned(), auth.to_owned()));
     }
     if let Some(name) = path.strip_prefix("/files/") {
-        let hidden = s.oci.private_files.contains(name) && auth != format!("Bearer {READ}");
+        // Both credentials of the forge read; the tests look at `logins` for which one was used.
+        let hidden = s.oci.private_files.contains(name)
+            && ![READ, WRITE].iter().any(|t| auth == format!("Bearer {t}"));
         match s.oci.files.get(name).filter(|_| !hidden) {
             Some(bytes) => respond(stream, 200, bytes),
             None => respond(stream, 404, b""),

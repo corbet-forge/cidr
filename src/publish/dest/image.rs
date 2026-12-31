@@ -1,12 +1,15 @@
 //! The `image` channel: the released image in the forge's container registry, tagged with the version.
 //!
-//! The configuration, the layer and the manifest are the release's own files, byte for byte; the base's layers are copied
-//! from the base's registry by their digests. A tag is never moved: the same digest under it is done, another one stops.
-//! A blob the registry holds is not sent again, so a push that stopped half way is completed by the next start.
+//! The configuration and the manifest are the release's own files, byte for byte. The manifest names every layer by its
+//! digest: the base's are copied from the base's registry, those of the table are made again from the released files.
+//! A tag is never moved: the same digest under it is done, another one stops. A blob the registry holds is neither
+//! fetched nor sent, so an image in which one program changed costs that program, and a push that stopped half way is
+//! completed by the next start.
 
 use super::{rejection, upload_error, Arc};
+use crate::decl::{ImageDecl, ImageFile};
 use crate::image::registry::Registry;
-use crate::image::{assemble, digest_of, Base};
+use crate::image::{assemble, digest_of, in_layer_order, layer_of, Base, Login};
 use crate::publish::engine::{Destination, Observed, UploadError};
 use crate::publish::secret::{Secret, FORGE_WRITE};
 use crate::{Error, Result};
@@ -20,44 +23,51 @@ pub struct Image {
     pub version: String,
     pub manifest: Vec<u8>,
     pub config: Vec<u8>,
-    pub layer: Vec<u8>,
+    /// The entries of the table, in the order of their layers: the manifest's last ones.
+    pub files: Vec<ImageFile>,
+    pub http: Arc<dyn Http>,
+    /// What the released files are read with, at the forge's own addresses alone.
+    pub login: Login,
 }
 
 impl Image {
-    /// The destination of a release's image. The three files must belong together (the manifest names the other two),
-    /// else the release is refused.
+    /// The destination of a release's image. The two documents must belong together and to the table (the manifest
+    /// names the configuration, and has a layer for each entry), else the release is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         http: Arc<dyn Http>,
         forge: &str,
         owner: &str,
         token: &str,
-        base: &Base,
-        name: &str,
+        login: Login,
+        declared: &ImageDecl,
         version: &str,
-        files: [Vec<u8>; 3],
+        documents: [Vec<u8>; 2],
     ) -> Result<Image> {
-        let [config, layer, manifest] = files;
+        let [config, manifest] = documents;
         let document: serde_json::Value = serde_json::from_slice(&manifest)?;
-        let top = assemble::layers(&document)?.pop();
         if document["config"]["digest"] != digest_of(&config).as_str()
-            || top.map(|(_, digest, _)| digest) != Some(digest_of(&layer))
+            || assemble::layers(&document)?.len() < declared.files.len()
         {
             return Err(Error::Refused(
-                "the release's image manifest does not name the release's configuration and layer"
+                "the release's image manifest does not name the release's configuration and a layer for each file \
+                 of the table"
                     .into(),
             ));
         }
+        let name = &declared.name;
         // A registry's names are lower case; the forge takes its owners in either.
         let repository = format!("{}/{name}", owner.to_ascii_lowercase());
         Ok(Image {
             target: Registry::push(http.clone(), forge, &repository, owner, token)?,
-            base: Registry::pull(http, base),
-            name: name.to_owned(),
+            base: Registry::pull(http.clone(), &Base::parse(&declared.base)?),
+            name: name.clone(),
             version: version.to_owned(),
             manifest,
             config,
-            layer,
+            files: in_layer_order(declared).into_iter().cloned().collect(),
+            http,
+            login,
         })
     }
 
@@ -131,7 +141,8 @@ impl Destination for Image {
             .map_err(|e| UploadError::Refused(e.to_string()))?;
         let mut layers =
             assemble::layers(&document).map_err(|e| UploadError::Refused(e.to_string()))?;
-        let top = layers.pop();
+        // `new` has checked that the table has no more entries than the manifest has layers.
+        let tops = layers.split_off(layers.len().saturating_sub(self.files.len()));
         for (_, digest, size) in layers {
             self.send_blob(&digest, || {
                 let bytes = self
@@ -148,8 +159,11 @@ impl Destination for Image {
                 }
             })?;
         }
-        if let Some((_, digest, _)) = top {
-            self.send_blob(&digest, || Ok(self.layer.clone()))?;
+        for (file, (_, digest, _)) in self.files.iter().zip(tops) {
+            self.send_blob(&digest, || {
+                layer_of(file, &*self.http, &self.login, &digest)
+                    .map_err(|e| UploadError::Refused(e.to_string()))
+            })?;
         }
         self.send_blob(&digest_of(&self.config), || Ok(self.config.clone()))?;
         // The registry would move a tag that appeared meanwhile: look once more right before it is written.

@@ -179,7 +179,7 @@ files = [
         self.ok(false, &["release", "seal", "--work", &work]);
         self.ok(true, &["release", "promote", "--work", &work]);
         // What the publication gates ask for besides: a signed tag on main and a green commit.
-        let table = self.table();
+        let table = std::fs::read(self.repo.path().join(".ci/release.toml")).unwrap();
         self.fake.with(|s| {
             s.tags.insert(TAG.into(), SHA.into());
             s.annotated
@@ -187,8 +187,7 @@ files = [
             s.ancestors.insert(SHA.into());
             s.statuses
                 .insert("ci".into(), vec![("success".into(), String::new())]);
-            s.repo_files
-                .insert(".ci/release.toml".into(), table.into_bytes());
+            s.repo_files.insert(".ci/release.toml".into(), table);
         });
     }
 
@@ -329,13 +328,13 @@ fn a_released_image_is_pushed_once_completed_when_half_there_and_its_tag_never_m
                 .count()
         })
     };
-    // The base's layer, ours and the configuration.
-    assert_eq!(blobs(&rig), 3);
-    assert_eq!(rig.uploads(), 3);
+    // The base's layer, one for each of the two files, and the configuration.
+    assert_eq!(blobs(&rig), 4);
+    assert_eq!(rig.uploads(), 4);
 
     // A second start finds the image and sends nothing.
     rig.published();
-    assert_eq!(rig.uploads(), 3);
+    assert_eq!(rig.uploads(), 4);
 
     // Half there: the manifest and one blob are gone. Only what is missing is sent.
     rig.fake.with(|s| {
@@ -343,7 +342,7 @@ fn a_released_image_is_pushed_once_completed_when_half_there_and_its_tag_never_m
         s.oci.blobs.remove(&("o/server".into(), digest(BASE_LAYER)));
     });
     rig.published();
-    assert_eq!(rig.uploads(), 4);
+    assert_eq!(rig.uploads(), 5);
     assert_eq!(rig.pushed_manifest(), Some(manifest));
 
     // Another image under the tag: nothing is written over it.
@@ -356,7 +355,7 @@ fn a_released_image_is_pushed_once_completed_when_half_there_and_its_tag_never_m
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("stopped"));
     assert_eq!(rig.pushed_manifest(), Some(b"{}".to_vec()));
-    assert_eq!(rig.uploads(), 4);
+    assert_eq!(rig.uploads(), 5);
 }
 
 #[test]
@@ -407,13 +406,29 @@ fn archive(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
     gzip.finish().unwrap()
 }
 
-/// `(path, mode, bytes)` of every entry of the layer in `dir`, each checked to be a plain file of nobody at time 0.
-fn layer_of(dir: &Path) -> Vec<(String, u32, Vec<u8>)> {
-    let layer = read(dir, cidr::image::LAYER);
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(layer.as_slice()));
-    tar.entries()
-        .unwrap()
-        .map(|entry| {
+/// The layers of the pushed image that lie on the base's one, as the registry holds them.
+fn tops(rig: &Rig) -> Vec<(String, Vec<u8>)> {
+    let manifest: Value = serde_json::from_slice(&rig.pushed_manifest().unwrap()).unwrap();
+    let layers = manifest["layers"].as_array().unwrap();
+    layers[1..]
+        .iter()
+        .map(|layer| {
+            let name = layer["digest"].as_str().unwrap().to_owned();
+            let held = rig
+                .fake
+                .with(|s| s.oci.blobs[&("o/server".to_owned(), name.clone())].clone());
+            assert_eq!(layer["size"], held.len());
+            (name, held)
+        })
+        .collect()
+}
+
+/// `(path, mode, bytes)` of every file cidr put on the base, each checked to be a plain file of nobody at time 0.
+fn pushed_files(rig: &Rig) -> Vec<(String, u32, Vec<u8>)> {
+    let mut files = Vec::new();
+    for (_, layer) in tops(rig) {
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(layer.as_slice()));
+        for entry in tar.entries().unwrap() {
             let mut entry = entry.unwrap();
             let header = entry.header().clone();
             assert_eq!(header.entry_type(), tar::EntryType::Regular);
@@ -422,9 +437,72 @@ fn layer_of(dir: &Path) -> Vec<(String, u32, Vec<u8>)> {
             let path = entry.path().unwrap().display().to_string();
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
-            (path, header.mode().unwrap(), bytes)
-        })
-        .collect()
+            files.push((path, header.mode().unwrap(), bytes));
+        }
+    }
+    files
+}
+
+/// What several versions a day live from: the program changed, the settings did not. (The registry is brought into the
+/// state that the version before has left: everything is there but the program's layer and the tag.)
+#[test]
+fn an_unchanged_file_is_neither_fetched_nor_sent_again() {
+    let rig = Rig::new();
+    rig.release();
+    rig.published();
+    let program = tops(&rig)[0].0.clone();
+    rig.fake.with(|s| {
+        s.oci.manifests.remove(&("o/server".into(), "1.2.0".into()));
+        s.oci.blobs.remove(&("o/server".into(), program));
+        s.log.clear();
+    });
+    rig.published();
+    assert_eq!(rig.uploads(), 1);
+    assert_eq!(rig.fake.count("GET /files/server-v1.0.0"), 1);
+    assert_eq!(rig.fake.count("GET /files/settings"), 0);
+}
+
+/// The order of the entries in the table is no part of the image.
+#[test]
+fn another_order_of_the_table_gives_the_same_image() {
+    let rig = Rig::new();
+    assert!(rig.build_into("one").status.success());
+    let table = rig.table();
+    let mut lines: Vec<&str> = table.lines().collect();
+    let first = lines
+        .iter()
+        .position(|l| l.contains("/app/server\""))
+        .unwrap();
+    let first = if lines[first].contains("url") {
+        first
+    } else {
+        lines.iter().position(|l| l.contains("url")).unwrap()
+    };
+    lines.swap(first, first + 1);
+    rig.declare(&lines.join("\n"));
+    assert!(rig.build_into("two").status.success());
+    let name = cidr::image::MANIFEST;
+    assert_eq!(read(&rig.dir("one"), name), read(&rig.dir("two"), name));
+}
+
+/// The manifest of the release decides what is pushed. A layer that comes out differently (as with another compressor)
+/// is refused, and the tag is not written.
+#[test]
+fn a_layer_that_is_not_the_one_the_manifest_names_is_refused() {
+    let rig = Rig::new();
+    rig.release();
+    let changed = rig.change("/etc/server.toml\" }", "/etc/other.toml\" }");
+    rig.fake.with(|s| {
+        s.repo_files
+            .insert(".ci/release.toml".into(), changed.into_bytes());
+    });
+    let out = rig.publish();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        !out.status.success() && said.contains("when it is made again"),
+        "{said}"
+    );
+    assert_eq!(rig.pushed_manifest(), None);
 }
 
 #[test]
@@ -444,14 +522,10 @@ fn an_unpacked_archive_puts_its_files_below_its_path() {
         "path = \"/srv/web\", unpack = true",
     );
     rig.declare(&table);
-    let made = rig.build_into("out");
-    assert!(
-        made.status.success(),
-        "{}",
-        String::from_utf8_lossy(&made.stderr)
-    );
+    rig.release();
+    rig.published();
     assert_eq!(
-        layer_of(&rig.dir("out")),
+        pushed_files(&rig),
         [
             ("app/server".to_owned(), 0o755, SERVER.to_vec()),
             ("srv/web/bin/run".to_owned(), 0o755, b"run".to_vec()),
@@ -459,7 +533,7 @@ fn an_unpacked_archive_puts_its_files_below_its_path() {
         ]
     );
     // The configuration names the layer by the digest of the tar, not of the compressed file.
-    let layer = read(&rig.dir("out"), cidr::image::LAYER);
+    let layer = tops(&rig)[1].1.clone();
     let mut tar = Vec::new();
     std::io::Read::read_to_end(
         &mut flate2::read::GzDecoder::new(layer.as_slice()),
@@ -468,7 +542,7 @@ fn an_unpacked_archive_puts_its_files_below_its_path() {
     .unwrap();
     let config: Value =
         serde_json::from_slice(&read(&rig.dir("out"), cidr::image::CONFIG)).unwrap();
-    assert_eq!(config["rootfs"]["diff_ids"][1], digest(&tar));
+    assert_eq!(config["rootfs"]["diff_ids"][2], digest(&tar));
 
     // An archive that leaves its directory, deletes, or meets a file the table names.
     for (name, at, said) in [
@@ -518,13 +592,6 @@ fn a_private_file_is_read_by_the_upload_with_the_read_credential_and_by_nobody_e
         // A second start finds the image and the draft as the first one left them.
         rig.ok(true, &["release", "upload", "--from", &from]);
     }
-    assert_eq!(
-        layer_of(&rig.dir("out")),
-        [
-            ("app/server".to_owned(), 0o755, SERVER.to_vec()),
-            ("etc/server.toml".to_owned(), 0o644, SETTINGS.to_vec()),
-        ]
-    );
     rig.fake.with(|s| {
         let logins = &s.oci.logins;
         // The files of the forge got the read credential, never the one that writes.
@@ -564,13 +631,38 @@ fn a_private_image_is_put_together_though_its_empty_folder_got_lost_on_the_way()
     std::fs::remove_dir(rig.dir("out").join("files")).unwrap();
     let from = rig.dir("out").display().to_string();
     rig.ok(true, &["release", "upload", "--from", &from]);
+    rig.fake.with(|s| s.oci.private_files.clear());
+    assert!(rig.build_into("open").status.success());
+    let name = cidr::image::MANIFEST;
+    assert_eq!(read(&rig.dir("out"), name), read(&rig.dir("open"), name));
+}
+
+/// The publication makes the layers again, so it reads the private files too: with its own credential, at the forge alone.
+#[test]
+fn the_publication_reads_a_private_file_with_its_own_credential() {
+    let rig = Rig::new();
+    rig.fake.with(|s| {
+        s.oci.private_files.insert("settings".into());
+    });
+    rig.release();
+    rig.fake.with(|s| s.oci.logins.clear());
+    rig.published();
     assert_eq!(
-        layer_of(&rig.dir("out")),
+        pushed_files(&rig),
         [
             ("app/server".to_owned(), 0o755, SERVER.to_vec()),
             ("etc/server.toml".to_owned(), 0o644, SETTINGS.to_vec()),
         ]
     );
+    rig.fake.with(|s| {
+        let read = |path: &str, auth: String| s.oci.logins.contains(&(path.to_owned(), auth));
+        assert!(read("/files/settings", format!("Bearer {WRITE}")));
+        assert!(!s
+            .oci
+            .logins
+            .iter()
+            .any(|(path, auth)| path.starts_with("/v2/base/") && auth.contains(WRITE)));
+    });
 }
 
 /// A runner reaches the forge at an address of its own network, the table names the forge's public one: it is one forge
